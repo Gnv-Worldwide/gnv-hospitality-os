@@ -1,0 +1,255 @@
+import { cookies } from 'next/headers';
+import { NextRequest } from 'next/server';
+import { getDb, newId } from '@/lib/db/client';
+import { generateToken, hashToken, signSessionCookie, verifySessionCookie } from './crypto';
+import { AuthError } from './errors';
+import { isManagementRole, Permission, PERMISSIONS } from './permissions';
+
+export { AuthError };
+export const SESSION_COOKIE_NAME = 'hos_session';
+
+export interface AuthSession {
+  sessionId: string;
+  userId: string;
+  email: string;
+  fullName: string;
+  portalType: 'customer' | 'staff' | 'ceo';
+  businessId: string | null;
+  branchId: string | null;
+  departmentId: string | null;
+  departmentType: string | null;
+  departmentName: string | null;
+  employeeId: string | null;
+  role: string | null;
+  permissions: string[];
+  customerId: string | null;
+}
+
+export async function createUserSession(params: {
+  userId: string;
+  businessId?: string | null;
+  branchId?: string | null;
+  deviceInfo?: string;
+  ipAddress?: string;
+  ttlHours?: number;
+}): Promise<{ rawToken: string; signedCookie: string; expiresAt: string; sessionId: string }> {
+  const db = await getDb();
+  const rawToken = generateToken(32);
+  const tokenHash = hashToken(rawToken);
+  const sessionId = newId('sess');
+  const expiresAt = new Date(Date.now() + (params.ttlHours ?? 72) * 3600 * 1000).toISOString();
+
+  await db
+    .prepare(
+      `INSERT INTO sessions (id, token_hash, user_id, business_id, branch_id, device_info, ip_address, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      sessionId,
+      tokenHash,
+      params.userId,
+      params.businessId ?? null,
+      params.branchId ?? null,
+      params.deviceInfo ?? '',
+      params.ipAddress ?? '',
+      expiresAt
+    );
+
+  return {
+    rawToken,
+    signedCookie: signSessionCookie(rawToken),
+    expiresAt,
+    sessionId,
+  };
+}
+
+export async function resolveSessionFromRawToken(rawToken: string): Promise<AuthSession | null> {
+  const db = await getDb();
+  const tokenHash = hashToken(rawToken);
+  const row = (await db
+    .prepare(
+      `SELECT s.id AS session_id, s.user_id, s.business_id AS session_business_id, s.branch_id AS session_branch_id,
+              s.expires_at, s.revoked_at,
+              u.email, u.full_name, u.portal_type, u.is_active AS user_active,
+              e.id AS employee_id, e.business_id AS emp_business_id, e.branch_id AS emp_branch_id,
+              e.department_id, e.role, e.permissions_json, e.status AS emp_status,
+              d.type AS department_type, d.name AS department_name,
+              c.id AS customer_id
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       LEFT JOIN employees e ON e.user_id = u.id
+       LEFT JOIN departments d ON d.id = e.department_id
+       LEFT JOIN customers c ON c.user_id = u.id
+       WHERE s.token_hash = ?`
+    )
+    .get(tokenHash)) as Record<string, unknown> | undefined;
+
+  if (!row) return null;
+  if (row.revoked_at) return null;
+  if (!row.user_active) return null;
+  if (new Date(String(row.expires_at)).getTime() <= Date.now()) return null;
+
+  if (row.employee_id && row.emp_status !== 'active') {
+    return null;
+  }
+
+  let permissions: string[] = [];
+  if (typeof row.permissions_json === 'string') {
+    try {
+      const parsed = JSON.parse(row.permissions_json);
+      if (Array.isArray(parsed)) permissions = parsed;
+    } catch {
+      permissions = [];
+    }
+  }
+
+  return {
+    sessionId: String(row.session_id),
+    userId: String(row.user_id),
+    email: String(row.email),
+    fullName: String(row.full_name),
+    portalType: row.portal_type as 'customer' | 'staff' | 'ceo',
+    businessId: (row.emp_business_id || row.session_business_id || null) as string | null,
+    branchId: (row.emp_branch_id || row.session_branch_id || null) as string | null,
+    departmentId: (row.department_id || null) as string | null,
+    departmentType: (row.department_type || null) as string | null,
+    departmentName: (row.department_name || null) as string | null,
+    employeeId: (row.employee_id || null) as string | null,
+    role: (row.role || null) as string | null,
+    permissions,
+    customerId: (row.customer_id || null) as string | null,
+  };
+}
+
+export async function getCurrentSession(req?: NextRequest): Promise<AuthSession | null> {
+  let cookieVal: string | undefined;
+  if (req) {
+    cookieVal = req.cookies.get(SESSION_COOKIE_NAME)?.value;
+    if (!cookieVal) {
+      const authHeader = req.headers.get('authorization');
+      if (authHeader?.startsWith('Bearer ')) {
+        cookieVal = authHeader.slice(7).trim();
+      }
+    }
+  } else {
+    const cookieStore = await cookies();
+    cookieVal = cookieStore.get(SESSION_COOKIE_NAME)?.value;
+  }
+
+  const rawToken = verifySessionCookie(cookieVal);
+  if (!rawToken) return null;
+  return resolveSessionFromRawToken(rawToken);
+}
+
+export async function requireSession(req?: NextRequest): Promise<AuthSession> {
+  const session = await getCurrentSession(req);
+  if (!session) {
+    throw new AuthError('Authentication required', 401, 'UNAUTHORIZED');
+  }
+  return session;
+}
+
+export function requireTenantStaffSession(session: AuthSession): AuthSession & { businessId: string } {
+  if (session.portalType === 'customer' || !session.businessId || !session.employeeId) {
+    throw new AuthError('Staff or management access required', 403, 'FORBIDDEN_PORTAL');
+  }
+  return session as AuthSession & { businessId: string };
+}
+
+export function requireManagementSession(session: AuthSession): AuthSession & { businessId: string } {
+  const tenantSession = requireTenantStaffSession(session);
+  if (session.portalType !== 'ceo' && !isManagementRole(session.role)) {
+    throw new AuthError('CEO or manager authorization required', 403, 'FORBIDDEN_ROLE');
+  }
+  return tenantSession;
+}
+
+export function requireAccountantSession(session: AuthSession): AuthSession & { businessId: string } {
+  const tenantSession = requireTenantStaffSession(session);
+  const allowed =
+    session.portalType === 'ceo' ||
+    isManagementRole(session.role) ||
+    session.role === 'accountant' ||
+    session.permissions.includes(PERMISSIONS.ACCOUNTANT_PORTAL) ||
+    session.permissions.includes(PERMISSIONS.ACCOUNTING_MANAGE);
+  if (!allowed) {
+    throw new AuthError('Accountant or management authorization required', 403, 'FORBIDDEN_PORTAL');
+  }
+  return tenantSession;
+}
+
+export function hasPermission(session: AuthSession, permission: Permission): boolean {
+  if (session.portalType === 'ceo' || session.role === 'ceo') return true;
+  return session.permissions.includes(permission);
+}
+
+export function requirePermission(session: AuthSession, permission: Permission): void {
+  if (!hasPermission(session, permission)) {
+    throw new AuthError(`Missing required permission: ${permission}`, 403, 'FORBIDDEN_PERMISSION');
+  }
+}
+
+export async function assertSameBusinessOrAlert(
+  session: AuthSession,
+  targetBusinessId: string,
+  contextDescription: string
+): Promise<void> {
+  if (!session.businessId || session.businessId === targetBusinessId) {
+    if (!session.businessId) {
+      throw new AuthError('Tenant context missing', 403, 'FORBIDDEN_TENANT');
+    }
+    return;
+  }
+
+  const db = await getDb();
+  await db
+    .prepare(
+      `INSERT INTO loss_prevention_alerts
+       (id, business_id, branch_id, department_id, employee_user_id, alert_type, risk_level, explanation)
+       VALUES (?, ?, ?, ?, ?, 'cross_tenant_attempt', 'critical', ?)`
+    )
+    .run(
+      newId('lpa'),
+      session.businessId,
+      session.branchId,
+      session.departmentId,
+      session.userId,
+      `Staff member ${session.fullName} attempted cross-tenant access (${contextDescription}) targeting business ${targetBusinessId}.`
+    );
+
+  throw new AuthError('Cross-business data access is strictly prohibited', 403, 'FORBIDDEN_TENANT');
+}
+
+export async function assertDepartmentAccessOrAlert(
+  session: AuthSession,
+  targetDepartmentId: string,
+  contextDescription: string
+): Promise<void> {
+  if (isManagementRole(session.role) || session.portalType === 'ceo') return;
+  if (session.departmentId === targetDepartmentId) return;
+
+  if (session.businessId) {
+    const db = await getDb();
+    await db
+      .prepare(
+        `INSERT INTO loss_prevention_alerts
+         (id, business_id, branch_id, department_id, employee_user_id, alert_type, risk_level, explanation)
+         VALUES (?, ?, ?, ?, ?, 'cross_department_attempt', 'high', ?)`
+      )
+      .run(
+        newId('lpa'),
+        session.businessId,
+        session.branchId,
+        session.departmentId,
+        session.userId,
+        `Employee ${session.fullName} (Dept: ${session.departmentId ?? 'none'}) attempted unauthorized access to department ${targetDepartmentId} (${contextDescription}).`
+      );
+  }
+
+  throw new AuthError('Access restricted to your assigned department', 403, 'FORBIDDEN_DEPARTMENT');
+}
+
+export async function revokeSessionById(sessionId: string): Promise<void> {
+  const db = await getDb();
+  await db.prepare(`UPDATE sessions SET revoked_at = datetime('now') WHERE id = ?`).run(sessionId);
+}

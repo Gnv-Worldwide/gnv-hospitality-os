@@ -1,0 +1,830 @@
+import type { DbClient } from '@/lib/db/client';
+import { newId } from '@/lib/db/client';
+import { DomainError, generateRef, roundMoney } from '@/lib/utils/format';
+import { createNotification, notifyDepartmentStaff, notifyManagement, recordAuditLog } from './audit';
+import { deductInventoryForSaleItem, ProductRow } from './inventory';
+import { createLossPreventionAlert, evaluateRefundFrequencyAlert } from './loss-prevention';
+import { getOrCreateOpenShift } from './shifts';
+import { findOpenCashierSessionId } from './cashier';
+import { addChargeToFolio, getOrCreateCustomerFolio, LocationType, recalculateFolioTotals } from './folios';
+import { emitBusinessEvent } from '@/lib/events/bus';
+
+export interface OrderLineInput {
+  productId: string;
+  quantity: number;
+  servingUnit?: string;
+  servingVolumeMl?: number;
+  isComplimentary?: boolean;
+}
+
+export interface PaymentSplitInput {
+  method: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'flutterwave' | 'online';
+  amount: number;
+  providerRef?: string;
+}
+
+export async function createAndRouteOrder(
+  db: DbClient,
+  params: {
+    businessId: string;
+    branchId: string;
+    folioId?: string | null;
+    customerId?: string | null;
+    customerUserId?: string | null;
+    customerName?: string;
+    customerPhone?: string;
+    orderType: 'dine_in' | 'takeaway' | 'delivery' | 'room_service' | 'service';
+    locationType?: LocationType;
+    tableId?: string | null;
+    roomId?: string | null;
+    tableOrRoomLabel?: string;
+    deliveryAddress?: string;
+    deliveryInstructions?: string;
+    deliveryFee?: number;
+    paymentChoice?: string;
+    gatewayRef?: string;
+    gatewayProvider?: string;
+    verifyRoomAccessForCustomer?: boolean;
+    specialInstructions?: string;
+    items: OrderLineInput[];
+    discountAmount?: number;
+    payments?: PaymentSplitInput[];
+    createdByUserId?: string | null;
+    createdByName?: string;
+    clientTxId?: string | null;
+    isStaffDiscountAuthorized?: boolean;
+  }
+): Promise<{
+  orderId: string;
+  orderRef: string;
+  folioId: string;
+  folioRef: string;
+  subtotal: number;
+  taxAmount: number;
+  serviceCharge: number;
+  deliveryFee: number;
+  totalAmount: number;
+  amountPaid: number;
+  departmentOrders: Array<{ id: string; departmentId: string; departmentName: string; departmentType: string; subtotal: number }>;
+  deduplicated?: boolean;
+}> {
+  if (params.clientTxId) {
+    const existingSync = (await db
+      .prepare(
+        `SELECT server_entity_id, response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`
+      )
+      .get(params.businessId, params.clientTxId)) as { server_entity_id: string; response_json: string } | undefined;
+    if (existingSync) {
+      const parsed = JSON.parse(existingSync.response_json);
+      return { ...parsed, deduplicated: true };
+    }
+  }
+
+  if (!params.items || params.items.length === 0) {
+    throw new DomainError('Order must contain at least one item', 400);
+  }
+
+  const business = (await db
+    .prepare(`SELECT tax_rate, service_charge_rate, supports_delivery, delivery_fee FROM businesses WHERE id = ? AND status = 'active'`)
+    .get(params.businessId)) as
+    | { tax_rate: number; service_charge_rate: number; supports_delivery: number; delivery_fee: number }
+    | undefined;
+
+  if (!business) {
+    throw new DomainError('Business not found or inactive', 404);
+  }
+
+  if (params.orderType === 'delivery') {
+    if (business.supports_delivery === 0) {
+      throw new DomainError('Delivery service is not enabled for this venue', 400, 'DELIVERY_NOT_SUPPORTED');
+    }
+    if (!params.deliveryAddress?.trim()) {
+      throw new DomainError('Delivery address is required for delivery orders', 400, 'DELIVERY_ADDRESS_REQUIRED');
+    }
+  }
+
+  const branch = (await db
+    .prepare(`SELECT id FROM branches WHERE id = ? AND business_id = ? AND is_active = 1`)
+    .get(params.branchId, params.businessId)) as { id: string } | undefined;
+  if (!branch) {
+    throw new DomainError('Branch not found or inactive', 404);
+  }
+
+  const grouped = new Map<
+    string,
+    Array<{
+      product: ProductRow;
+      quantity: number;
+      servingUnit: string;
+      servingVolumeMl?: number;
+      unitPrice: number;
+      lineTotal: number;
+      isComplimentary: boolean;
+    }>
+  >();
+
+  let subtotal = 0;
+
+  for (const item of params.items) {
+    if (item.quantity <= 0) {
+      throw new DomainError('Item quantity must be positive', 400);
+    }
+
+    const product = (await db
+      .prepare(`SELECT * FROM products WHERE id = ? AND business_id = ? AND is_active = 1`)
+      .get(item.productId, params.businessId)) as ProductRow | undefined;
+
+    if (!product) {
+      throw new DomainError(`Product ${item.productId} not found`, 404);
+    }
+    if (!product.is_available) {
+      throw new DomainError(`Product "${product.name}" is currently unavailable`, 409, 'PRODUCT_UNAVAILABLE');
+    }
+
+    if (
+      product.product_type !== 'service' &&
+      product.is_recipe_item !== 1 &&
+      product.is_fractional !== 1 &&
+      product.current_qty < item.quantity
+    ) {
+      throw new DomainError(
+        `Insufficient stock for "${product.name}". Only ${product.current_qty} ${product.unit} left.`,
+        409,
+        'INSUFFICIENT_STOCK'
+      );
+    }
+
+    const servingUnit = item.servingUnit || product.unit;
+    let unitPrice = product.selling_price;
+    if (
+      product.is_fractional === 1 &&
+      servingUnit === 'bottle' &&
+      product.bottle_volume_ml > 0 &&
+      product.serving_size_ml > 0
+    ) {
+      const servingsPerBottle = product.bottle_volume_ml / product.serving_size_ml;
+      unitPrice = roundMoney(product.selling_price * servingsPerBottle);
+    }
+
+    const isComplimentary = Boolean(item.isComplimentary);
+    const lineTotal = isComplimentary ? 0 : roundMoney(unitPrice * item.quantity);
+    subtotal = roundMoney(subtotal + lineTotal);
+
+    const bucket = grouped.get(product.department_id) ?? [];
+    bucket.push({
+      product,
+      quantity: item.quantity,
+      servingUnit,
+      servingVolumeMl: item.servingVolumeMl,
+      unitPrice,
+      lineTotal,
+      isComplimentary,
+    });
+    grouped.set(product.department_id, bucket);
+  }
+
+  const discountAmount = roundMoney(Math.max(0, params.discountAmount ?? 0));
+  if (discountAmount > 0 && !params.isStaffDiscountAuthorized) {
+    if (params.createdByUserId) {
+      await createLossPreventionAlert(db, {
+        businessId: params.businessId,
+        branchId: params.branchId,
+        employeeUserId: params.createdByUserId,
+        alertType: 'unauthorized_discount',
+        riskLevel: 'high',
+        expectedValue: subtotal,
+        actualValue: subtotal - discountAmount,
+        difference: discountAmount,
+        explanation: `Unauthorized discount of ${discountAmount} applied by ${params.createdByName || 'Staff'} on order subtotal ${subtotal}.`,
+      });
+    }
+    throw new DomainError('You are not authorized to apply order discounts', 403, 'UNAUTHORIZED_DISCOUNT');
+  }
+
+  const taxableBase = Math.max(0, subtotal - discountAmount);
+  const taxAmount = roundMoney(taxableBase * (business.tax_rate / 100));
+  const serviceCharge = roundMoney(taxableBase * (business.service_charge_rate / 100));
+  const deliveryFee =
+    params.orderType === 'delivery'
+      ? roundMoney(Math.max(0, params.deliveryFee ?? business.delivery_fee ?? 0))
+      : 0;
+  const totalAmount = roundMoney(taxableBase + taxAmount + serviceCharge + deliveryFee);
+
+  const paymentsList = params.payments ?? [];
+  const amountPaid = roundMoney(paymentsList.reduce((acc, p) => acc + Math.max(0, p.amount), 0));
+  const paymentStatus =
+    amountPaid <= 0 ? 'unpaid' : amountPaid + 0.01 >= totalAmount ? 'paid' : 'partial';
+
+  const orderId = newId('ord');
+  const orderRef = generateRef('ORD');
+
+  let resolvedPhone = params.customerPhone || '';
+  if (!resolvedPhone && params.customerId) {
+    const cust = (await db
+      .prepare(`SELECT phone FROM customers WHERE id = ?`)
+      .get(params.customerId)) as { phone: string } | undefined;
+    resolvedPhone = cust?.phone || '';
+  }
+
+  let resolvedRoomId = params.roomId ?? null;
+  let resolvedFolioId = params.folioId ?? null;
+  let resolvedLabel = params.tableOrRoomLabel || '';
+
+  if (params.paymentChoice === 'charge_to_room' || (params.orderType === 'room_service' && params.verifyRoomAccessForCustomer)) {
+    const roomQueryNum = resolvedLabel.replace(/^Room\s+/i, '').trim();
+    const resRow = (await db
+      .prepare(
+        `SELECT r.id AS reservation_id, r.room_id, r.folio_id, rm.room_number
+         FROM reservations r
+         JOIN rooms rm ON rm.id = r.room_id
+         WHERE r.business_id = ?
+           AND r.status IN ('confirmed', 'checked_in')
+           AND (? = '' OR r.customer_id = ?)
+           AND ((? != '' AND r.room_id = ?) OR (? != '' AND LOWER(rm.room_number) = LOWER(?)))
+         ORDER BY CASE WHEN r.status = 'checked_in' THEN 0 ELSE 1 END, r.created_at DESC
+         LIMIT 1`
+      )
+      .get(
+        params.businessId,
+        params.customerId || '',
+        params.customerId || '',
+        resolvedRoomId || '',
+        resolvedRoomId || '',
+        roomQueryNum,
+        roomQueryNum
+      )) as { reservation_id: string; room_id: string; folio_id: string | null; room_number: string } | undefined;
+
+    if (!resRow) {
+      throw new DomainError(
+        'Room account verification failed: an active reservation or checked-in stay for this room is required.',
+        403,
+        'ROOM_ACCOUNT_NOT_VERIFIED'
+      );
+    }
+    resolvedRoomId = resRow.room_id;
+    resolvedFolioId = resRow.folio_id || resolvedFolioId;
+    resolvedLabel = resolvedLabel || `Room ${resRow.room_number}`;
+  }
+
+  const folio = await getOrCreateCustomerFolio(db, {
+    businessId: params.businessId,
+    branchId: params.branchId,
+    folioId: resolvedFolioId,
+    customerId: params.customerId,
+    customerName: params.customerName || 'Guest',
+    customerPhone: resolvedPhone,
+    folioType: resolvedRoomId ? 'room_folio' : params.tableId ? 'table_bill' : 'walk_in_bill',
+    locationType:
+      params.locationType ||
+      (resolvedRoomId ? 'hotel_room' : params.tableId ? 'restaurant_table' : params.orderType === 'takeaway' ? 'takeaway' : 'walk_in'),
+    roomId: resolvedRoomId,
+    tableId: params.tableId,
+    locationLabel: resolvedLabel,
+    createdByUserId: params.createdByUserId,
+  });
+
+  await db
+    .prepare(
+      `INSERT INTO orders
+       (id, order_ref, business_id, branch_id, customer_id, customer_name, order_type, table_id, room_id, table_or_room_label,
+        special_instructions, subtotal, discount_amount, tax_amount, service_charge, delivery_fee, delivery_address, delivery_instructions,
+        total_amount, amount_paid, payment_status, payment_choice, gateway_ref, gateway_provider, status, folio_id, client_tx_id, created_by_user_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', ?, ?, ?)`
+    )
+    .run(
+      orderId,
+      orderRef,
+      params.businessId,
+      params.branchId,
+      params.customerId ?? null,
+      params.customerName || 'Guest',
+      params.orderType,
+      params.tableId ?? null,
+      resolvedRoomId,
+      resolvedLabel,
+      params.specialInstructions ?? '',
+      subtotal,
+      discountAmount,
+      taxAmount,
+      serviceCharge,
+      deliveryFee,
+      params.deliveryAddress ?? '',
+      params.deliveryInstructions ?? '',
+      totalAmount,
+      amountPaid,
+      paymentStatus,
+      params.paymentChoice ?? '',
+      params.gatewayRef ?? '',
+      params.gatewayProvider ?? '',
+      folio.id,
+      params.clientTxId ?? null,
+      params.createdByUserId ?? null
+    );
+
+  const deptOrderSummaries: Array<{
+    id: string;
+    departmentId: string;
+    departmentName: string;
+    departmentType: string;
+    subtotal: number;
+  }> = [];
+
+  for (const [departmentId, lines] of grouped.entries()) {
+    const dept = (await db
+      .prepare(`SELECT id, name, type FROM departments WHERE id = ? AND business_id = ?`)
+      .get(departmentId, params.businessId)) as { id: string; name: string; type: string } | undefined;
+
+    if (!dept) {
+      throw new DomainError(`Department ${departmentId} not found`, 404);
+    }
+
+    const shift = await getOrCreateOpenShift(db, {
+      businessId: params.businessId,
+      branchId: params.branchId,
+      departmentId,
+      openedByUserId: params.createdByUserId,
+    });
+
+    const deptOrderId = newId('dord');
+    const deptSubtotal = roundMoney(lines.reduce((acc, l) => acc + l.lineTotal, 0));
+
+    await db
+      .prepare(
+        `INSERT INTO department_orders (id, order_id, business_id, branch_id, department_id, shift_id, status, subtotal)
+         VALUES (?, ?, ?, ?, ?, ?, 'received', ?)`
+      )
+      .run(deptOrderId, orderId, params.businessId, params.branchId, departmentId, shift.id, deptSubtotal);
+
+    for (const line of lines) {
+      const { unitCost, lineCost } = await deductInventoryForSaleItem(db, {
+        businessId: params.businessId,
+        branchId: params.branchId,
+        departmentId,
+        product: line.product,
+        quantity: line.quantity,
+        servingUnit: line.servingUnit,
+        servingVolumeMl: line.servingVolumeMl,
+        shiftId: shift.id,
+        orderId,
+        performedByUserId: params.createdByUserId,
+        performedByName: params.createdByName,
+        clientTxId: params.clientTxId,
+      });
+
+      await db
+        .prepare(
+          `INSERT INTO order_items
+           (id, order_id, department_order_id, product_id, product_name, quantity, serving_unit, unit_price, unit_cost, line_total, line_cost, status, is_complimentary)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', ?)`
+        )
+        .run(
+          newId('oi'),
+          orderId,
+          deptOrderId,
+          line.product.id,
+          line.product.name,
+          line.quantity,
+          line.servingUnit,
+          line.unitPrice,
+          unitCost,
+          line.lineTotal,
+          lineCost,
+          line.isComplimentary ? 1 : 0
+        );
+    }
+
+    const ratio = subtotal > 0 ? deptSubtotal / subtotal : 1 / grouped.size;
+    const deptTax = roundMoney(taxAmount * ratio);
+    const deptService = roundMoney(serviceCharge * ratio);
+    const deptDelivery = roundMoney(deliveryFee * ratio);
+    const deptDiscount = roundMoney(discountAmount * ratio);
+    const deptGrossTotal = roundMoney(Math.max(0, deptSubtotal - deptDiscount + deptTax + deptService + deptDelivery));
+    const deptPaid = roundMoney(amountPaid * ratio);
+
+    await addChargeToFolio(db, {
+      businessId: params.businessId,
+      branchId: params.branchId,
+      folioId: folio.id,
+      departmentId,
+      departmentName: dept.name,
+      sourceType: 'order',
+      sourceId: orderId,
+      description: `${lines.map((l) => `${l.quantity}x ${l.product.name}`).join(', ')}${deptDelivery > 0 ? ' (+ Delivery)' : ''}`,
+      quantity: lines.reduce((acc, l) => acc + l.quantity, 0),
+      unitPrice: roundMoney(deptSubtotal / Math.max(1, lines.reduce((acc, l) => acc + l.quantity, 0))),
+      taxAmount: deptTax,
+      serviceCharge: roundMoney(deptService + deptDelivery),
+      discountAmount: deptDiscount,
+      totalAmount: deptGrossTotal + deptDiscount,
+      amountPaid: deptPaid,
+      locationLabel: resolvedLabel || params.orderType.replace('_', ' '),
+      notes: params.specialInstructions || params.deliveryAddress || '',
+      employeeUserId: params.createdByUserId,
+      employeeName: params.createdByName || params.customerName || 'Staff',
+      clientTxId: params.clientTxId,
+    });
+
+    deptOrderSummaries.push({
+      id: deptOrderId,
+      departmentId,
+      departmentName: dept.name,
+      departmentType: dept.type,
+      subtotal: deptSubtotal,
+    });
+
+    await notifyDepartmentStaff(db, params.businessId, departmentId, {
+      category: 'new_order',
+      title: `New ${dept.name} Order: ${orderRef}`,
+      message: `${lines.length} item(s) (${params.orderType.replace('_', ' ')}${params.tableOrRoomLabel ? ` • ${params.tableOrRoomLabel}` : ''}).`,
+      linkUrl: '/staff',
+    });
+  }
+
+  if (paymentsList.length > 0 && deptOrderSummaries.length > 0) {
+    const primaryDeptId = deptOrderSummaries[0].departmentId;
+    const primaryShift = await getOrCreateOpenShift(db, {
+      businessId: params.businessId,
+      branchId: params.branchId,
+      departmentId: primaryDeptId,
+    });
+
+    const cashierSessionId = await findOpenCashierSessionId(db, params.businessId, params.createdByUserId, primaryDeptId);
+    const receiptNum = generateRef('RCP');
+    for (const pay of paymentsList) {
+      if (pay.amount <= 0) continue;
+      await db
+        .prepare(
+          `INSERT INTO payments
+           (id, payment_ref, business_id, branch_id, department_id, shift_id, order_id, folio_id, receipt_number, payment_method, payment_type, amount, status, provider_ref, recorded_by_user_id, recorded_by_name, cashier_session_id, client_tx_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'payment', ?, 'completed', ?, ?, ?, ?, ?)`
+        )
+        .run(
+          newId('pay'),
+          generateRef('PAY'),
+          params.businessId,
+          params.branchId,
+          primaryDeptId,
+          primaryShift.id,
+          orderId,
+          folio.id,
+          receiptNum,
+          pay.method,
+          roundMoney(pay.amount),
+          pay.providerRef ?? '',
+          params.createdByUserId ?? null,
+          params.createdByName || params.customerName || 'Staff',
+          cashierSessionId,
+          params.clientTxId ?? null
+        );
+    }
+    await recalculateFolioTotals(db, folio.id);
+    emitBusinessEvent({
+      type: 'payment',
+      businessId: params.businessId,
+      branchId: params.branchId,
+      departmentName: deptOrderSummaries[0].departmentName,
+      reference: receiptNum,
+      amount: amountPaid,
+      summary: `Payment ${receiptNum} (${amountPaid}) recorded on order ${orderRef}`,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  if (params.customerUserId) {
+    await createNotification(db, {
+      businessId: params.businessId,
+      recipientUserId: params.customerUserId,
+      recipientRole: 'customer',
+      category: 'order_confirmed',
+      title: `Order ${orderRef} Received`,
+      message: `Your order has been routed to ${deptOrderSummaries.map((d) => d.departmentName).join(', ')}. Total: ${totalAmount}.`,
+      linkUrl: '/customer?tab=orders',
+    });
+  }
+
+  await recordAuditLog(db, {
+    businessId: params.businessId,
+    branchId: params.branchId,
+    actorUserId: params.createdByUserId,
+    actorName: params.createdByName || params.customerName || 'Customer',
+    action: 'order_created',
+    entityType: 'order',
+    entityId: orderId,
+    newValue: { orderRef, totalAmount, departments: deptOrderSummaries.map((d) => d.departmentName) },
+  });
+
+  const result = {
+    orderId,
+    orderRef,
+    folioId: folio.id,
+    folioRef: folio.folio_ref,
+    subtotal,
+    taxAmount,
+    serviceCharge,
+    deliveryFee,
+    totalAmount,
+    amountPaid,
+    departmentOrders: deptOrderSummaries,
+  };
+
+  if (params.clientTxId) {
+    await db
+      .prepare(
+        `INSERT INTO sync_receipts (id, business_id, client_tx_id, entity_type, server_entity_id, response_json)
+         VALUES (?, ?, ?, 'order', ?, ?)`
+      )
+      .run(newId('syn'), params.businessId, params.clientTxId, orderId, JSON.stringify(result));
+  }
+
+  return result;
+}
+
+export async function updateDepartmentOrderStatus(
+  db: DbClient,
+  params: {
+    businessId: string;
+    departmentOrderId: string;
+    newStatus: 'received' | 'accepted' | 'preparing' | 'ready' | 'out_for_delivery' | 'served' | 'completed' | 'cancelled';
+    actorUserId: string;
+    actorName: string;
+    reason?: string;
+  }
+): Promise<{ masterStatus: string }> {
+  const deptOrder = (await db
+    .prepare(
+      `SELECT dq.*, o.order_ref, o.payment_status, o.amount_paid, o.customer_id, c.user_id AS customer_user_id, d.name AS dept_name
+       FROM department_orders dq
+       JOIN orders o ON o.id = dq.order_id
+       JOIN departments d ON d.id = dq.department_id
+       LEFT JOIN customers c ON c.id = o.customer_id
+       WHERE dq.id = ? AND dq.business_id = ?`
+    )
+    .get(params.departmentOrderId, params.businessId)) as Record<string, unknown> | undefined;
+
+  if (!deptOrder) {
+    throw new DomainError('Department order not found', 404);
+  }
+
+  const prevStatus = String(deptOrder.status);
+  if (prevStatus === 'cancelled') {
+    throw new DomainError('Cancelled orders cannot be modified', 409);
+  }
+
+  const dbStatus = params.newStatus === 'out_for_delivery' ? 'ready' : params.newStatus;
+
+  await db
+    .prepare(`UPDATE department_orders SET status = ?, handled_by_user_id = ?, updated_at = datetime('now') WHERE id = ?`)
+    .run(dbStatus, params.actorUserId, params.departmentOrderId);
+
+  await db
+    .prepare(`UPDATE order_items SET status = ? WHERE department_order_id = ?`)
+    .run(dbStatus, params.departmentOrderId);
+
+  if (params.newStatus === 'cancelled') {
+    if (!params.reason?.trim()) {
+      throw new DomainError('A cancellation reason is required', 400, 'REASON_REQUIRED');
+    }
+    if (['preparing', 'ready', 'served', 'completed'].includes(prevStatus)) {
+      throw new DomainError(
+        `Order is already "${prevStatus}". Prepared or served charges cannot be cancelled directly — submit a Management Sale Reversal approval request.`,
+        409,
+        'REVERSAL_APPROVAL_REQUIRED'
+      );
+    }
+    if (Number(deptOrder.amount_paid) <= 0) {
+      await db
+        .prepare(
+          `UPDATE folio_charges SET payment_status = 'reversed', notes = COALESCE(notes, '') || ?, updated_at = datetime('now')
+           WHERE source_type = 'order' AND source_id = ? AND department_id = ? AND payment_status = 'unpaid'`
+        )
+        .run(` [Cancelled: ${params.reason}]`, String(deptOrder.order_id), String(deptOrder.department_id));
+
+      const ordRow = (await db
+        .prepare(`SELECT folio_id FROM orders WHERE id = ?`)
+        .get(String(deptOrder.order_id))) as { folio_id: string | null } | undefined;
+      if (ordRow?.folio_id) {
+        await recalculateFolioTotals(db, ordRow.folio_id);
+      }
+    }
+  }
+
+  if (params.newStatus === 'cancelled' && Number(deptOrder.amount_paid) > 0) {
+    await createLossPreventionAlert(db, {
+      businessId: params.businessId,
+      branchId: String(deptOrder.branch_id),
+      departmentId: String(deptOrder.department_id),
+      employeeUserId: params.actorUserId,
+      alertType: 'cancelled_after_payment',
+      riskLevel: 'high',
+      transactionRef: String(deptOrder.order_ref),
+      expectedValue: Number(deptOrder.amount_paid),
+      actualValue: 0,
+      difference: Number(deptOrder.amount_paid),
+      explanation: `Order ${deptOrder.order_ref} (${deptOrder.dept_name}) was cancelled by ${params.actorName} after payment of ${deptOrder.amount_paid} had been recorded. Reason: ${params.reason || 'Not specified'}.`,
+    });
+  }
+
+  const siblingStatuses = (await db
+    .prepare(`SELECT status FROM department_orders WHERE order_id = ?`)
+    .all(String(deptOrder.order_id))) as Array<{ status: string }>;
+
+  const statusOrder = ['received', 'accepted', 'preparing', 'ready', 'served', 'completed'];
+  let masterStatus = params.newStatus;
+  if (siblingStatuses.every((s) => s.status === 'cancelled')) {
+    masterStatus = 'cancelled';
+  } else {
+    const activeStatuses = siblingStatuses.filter((s) => s.status !== 'cancelled');
+    let minIdx = statusOrder.length - 1;
+    for (const s of activeStatuses) {
+      const idx = statusOrder.indexOf(s.status);
+      if (idx !== -1 && idx < minIdx) minIdx = idx;
+    }
+    masterStatus = statusOrder[minIdx] as typeof params.newStatus;
+  }
+
+  const nextStage =
+    params.newStatus === 'out_for_delivery'
+      ? 'out_for_delivery'
+      : ['served', 'completed', 'cancelled'].includes(params.newStatus)
+        ? ''
+        : null;
+
+  if (nextStage !== null) {
+    await db
+      .prepare(`UPDATE orders SET status = ?, fulfillment_stage = ?, updated_at = datetime('now') WHERE id = ?`)
+      .run(masterStatus, nextStage, String(deptOrder.order_id));
+  } else {
+    await db
+      .prepare(`UPDATE orders SET status = ?, updated_at = datetime('now') WHERE id = ?`)
+      .run(masterStatus, String(deptOrder.order_id));
+  }
+
+  if (deptOrder.customer_user_id) {
+    await createNotification(db, {
+      businessId: params.businessId,
+      recipientUserId: String(deptOrder.customer_user_id),
+      recipientRole: 'customer',
+      category: 'order_status',
+      title: `Order ${deptOrder.order_ref} Update`,
+      message: `${deptOrder.dept_name} status changed to "${params.newStatus.toUpperCase()}".`,
+      linkUrl: '/customer?tab=orders',
+    });
+  }
+
+  await recordAuditLog(db, {
+    businessId: params.businessId,
+    branchId: String(deptOrder.branch_id),
+    departmentId: String(deptOrder.department_id),
+    actorUserId: params.actorUserId,
+    actorName: params.actorName,
+    action: 'department_order_status_updated',
+    entityType: 'department_order',
+    entityId: params.departmentOrderId,
+    previousValue: { status: prevStatus },
+    newValue: { status: params.newStatus, reason: params.reason || '' },
+  });
+
+  return { masterStatus };
+}
+
+export async function processOrderPaymentOrRefund(
+  db: DbClient,
+  params: {
+    businessId: string;
+    orderId: string;
+    departmentId: string;
+    paymentMethod: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'flutterwave' | 'online';
+    paymentType: 'payment' | 'refund';
+    amount: number;
+    actorUserId: string;
+    actorName: string;
+    notes?: string;
+  }
+): Promise<{ paymentRef: string; newAmountPaid: number; paymentStatus: string }> {
+  if (params.amount <= 0) {
+    throw new DomainError('Amount must be greater than zero', 400);
+  }
+
+  const order = (await db
+    .prepare(`SELECT * FROM orders WHERE id = ? AND business_id = ?`)
+    .get(params.orderId, params.businessId)) as Record<string, unknown> | undefined;
+
+  if (!order) {
+    throw new DomainError('Order not found', 404);
+  }
+
+  const shift = await getOrCreateOpenShift(db, {
+    businessId: params.businessId,
+    branchId: String(order.branch_id),
+    departmentId: params.departmentId,
+    openedByUserId: params.actorUserId,
+  });
+
+  const paymentRef = generateRef(params.paymentType === 'refund' ? 'RFD' : 'PAY');
+  const signedAmount = params.paymentType === 'refund' ? -roundMoney(params.amount) : roundMoney(params.amount);
+  const cashierSessionId = await findOpenCashierSessionId(db, params.businessId, params.actorUserId, params.departmentId);
+  const orderFolioId = order.folio_id ? String(order.folio_id) : null;
+  const receiptNum = generateRef('RCP');
+
+  await db
+    .prepare(
+      `INSERT INTO payments
+       (id, payment_ref, business_id, branch_id, department_id, shift_id, order_id, folio_id, receipt_number, payment_method, payment_type, amount, status, notes, recorded_by_user_id, recorded_by_name, cashier_session_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?)`
+    )
+    .run(
+      newId('pay'),
+      paymentRef,
+      params.businessId,
+      String(order.branch_id),
+      params.departmentId,
+      shift.id,
+      params.orderId,
+      orderFolioId,
+      receiptNum,
+      params.paymentMethod,
+      params.paymentType,
+      Math.abs(signedAmount),
+      params.notes ?? '',
+      params.actorUserId,
+      params.actorName,
+      cashierSessionId
+    );
+
+  const newAmountPaid = roundMoney(Math.max(0, Number(order.amount_paid) + signedAmount));
+  const totalAmount = Number(order.total_amount);
+  const paymentStatus =
+    params.paymentType === 'refund' && newAmountPaid === 0
+      ? 'refunded'
+      : newAmountPaid + 0.01 >= totalAmount
+        ? 'paid'
+        : newAmountPaid > 0
+          ? 'partial'
+          : 'unpaid';
+
+  await db
+    .prepare(`UPDATE orders SET amount_paid = ?, payment_status = ?, updated_at = datetime('now') WHERE id = ?`)
+    .run(newAmountPaid, paymentStatus, params.orderId);
+
+  if (orderFolioId) {
+    const chgs = (await db
+      .prepare(`SELECT id, total_amount, discount_amount, amount_paid FROM folio_charges WHERE folio_id = ? AND source_type = 'order' AND source_id = ?`)
+      .all(orderFolioId, params.orderId)) as Array<{ id: string; total_amount: number; discount_amount: number; amount_paid: number }>;
+    let rem = signedAmount;
+    for (const c of chgs) {
+      if (Math.abs(rem) < 0.01) break;
+      const cap = rem > 0 ? Math.max(0, c.total_amount - c.discount_amount - c.amount_paid) : c.amount_paid;
+      const delta = rem > 0 ? Math.min(cap, rem) : -Math.min(cap, Math.abs(rem));
+      const np = roundMoney(Math.max(0, c.amount_paid + delta));
+      const ns = params.paymentType === 'refund' && np <= 0 ? 'refunded' : np + 0.01 >= c.total_amount - c.discount_amount ? 'paid' : np > 0 ? 'partial' : 'unpaid';
+      await db
+        .prepare(`UPDATE folio_charges SET amount_paid = ?, payment_status = ?, updated_at = datetime('now') WHERE id = ?`)
+        .run(np, ns, c.id);
+      rem = roundMoney(rem - delta);
+    }
+    await recalculateFolioTotals(db, orderFolioId);
+  }
+
+  emitBusinessEvent({
+    type: params.paymentType === 'refund' ? 'refund' : 'payment',
+    businessId: params.businessId,
+    branchId: String(order.branch_id),
+    reference: paymentRef,
+    amount: Math.abs(signedAmount),
+    summary: `${params.paymentType === 'refund' ? 'Refund' : 'Payment'} ${paymentRef} (${Math.abs(signedAmount)}) on ${order.order_ref} by ${params.actorName}`,
+    timestamp: new Date().toISOString(),
+  });
+
+  if (params.paymentType === 'refund') {
+    await evaluateRefundFrequencyAlert(db, {
+      businessId: params.businessId,
+      branchId: String(order.branch_id),
+      departmentId: params.departmentId,
+      employeeUserId: params.actorUserId,
+      employeeName: params.actorName,
+      transactionRef: paymentRef,
+      refundAmount: params.amount,
+    });
+    await notifyManagement(db, params.businessId, {
+      category: 'refund',
+      title: `Refund Issued: ${paymentRef}`,
+      message: `${params.actorName} refunded ${params.amount} on order ${order.order_ref}.`,
+      linkUrl: '/manager?tab=sales',
+    });
+  }
+
+  await recordAuditLog(db, {
+    businessId: params.businessId,
+    branchId: String(order.branch_id),
+    departmentId: params.departmentId,
+    actorUserId: params.actorUserId,
+    actorName: params.actorName,
+    action: params.paymentType === 'refund' ? 'order_refund_issued' : 'order_payment_recorded',
+    entityType: 'order',
+    entityId: params.orderId,
+    previousValue: { amountPaid: order.amount_paid, paymentStatus: order.payment_status },
+    newValue: { amountPaid: newAmountPaid, paymentStatus, paymentRef },
+  });
+
+  return { paymentRef, newAmountPaid, paymentStatus };
+}

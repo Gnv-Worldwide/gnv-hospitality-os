@@ -1,0 +1,66 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getDb, withTransaction } from '@/lib/db/client';
+import { requireManagementSession, requireSession } from '@/lib/auth/session';
+import { reviewApprovalRequest } from '@/lib/domain/approvals';
+import { handleApiError } from '@/lib/utils/format';
+
+export async function GET(req: NextRequest) {
+  try {
+    const rawSession = await requireSession(req);
+    const session = requireManagementSession(rawSession);
+    const { searchParams } = new URL(req.url);
+    const branchId = searchParams.get('branchId') || null;
+    const status = searchParams.get('status') || null;
+
+    const db = await getDb();
+    const conditions = ['ar.business_id = ?'];
+    const args: string[] = [session.businessId];
+    if (branchId) {
+      conditions.push('ar.branch_id = ?');
+      args.push(branchId);
+    }
+    if (status) {
+      conditions.push('ar.status = ?');
+      args.push(status);
+    }
+
+    const requests = await db
+      .prepare(
+        `SELECT ar.*, b.name AS branch_name, d.name AS department_name
+         FROM approval_requests ar
+         JOIN branches b ON b.id = ar.branch_id
+         LEFT JOIN departments d ON d.id = ar.department_id
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY CASE ar.status WHEN 'pending' THEN 1 ELSE 2 END, ar.created_at DESC
+         LIMIT 100`
+      )
+      .all(...args);
+
+    return NextResponse.json({ requests });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const rawSession = await requireSession(req);
+    const session = requireManagementSession(rawSession);
+    const body = await req.json();
+
+    const result = await withTransaction((tx) =>
+      reviewApprovalRequest(tx, {
+        businessId: session.businessId,
+        requestId: String(body.requestId || ''),
+        decision: body.decision === 'approved' ? 'approved' : 'rejected',
+        reviewedByUserId: session.userId,
+        reviewedByName: session.fullName,
+        reviewNotes: String(body.reviewNotes || ''),
+      })
+    );
+
+    return NextResponse.json(result);
+  } catch (err) {
+    return handleApiError(err);
+  }
+}

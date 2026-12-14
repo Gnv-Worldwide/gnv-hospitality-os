@@ -1,0 +1,134 @@
+'use client';
+
+import React, { Suspense, useState } from 'react';
+import Link from 'next/link';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { Lock, Mail } from 'lucide-react';
+
+function LoginForm() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const nextUrl = searchParams.get('next');
+
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setLoading(true);
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Sign in failed');
+        return;
+      }
+      router.push(nextUrl || data.redirectTo || '/customer');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[var(--bg-app)] flex items-center justify-center p-4">
+      <div className="w-full max-w-md rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-7 space-y-6 shadow-2xl">
+        <div className="space-y-1">
+          <Link href="/" className="text-xs font-semibold text-sky-400 hover:underline">
+            ← Back to HOSPITALITY OS
+          </Link>
+          <h1 className="text-2xl font-bold tracking-tight pt-1">Sign In</h1>
+          <p className="text-xs text-[var(--text-secondary)]">
+            Customers, Managers & CEOs are automatically routed to their authorized portal.
+          </p>
+        </div>
+
+        {error && (
+          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-400">
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="space-y-4 text-sm">
+          <div>
+            <label className="block text-xs text-[var(--text-secondary)] mb-1">Email Address</label>
+            <div className="relative">
+              <Mail className="w-4 h-4 text-[var(--text-secondary)] absolute left-3 top-3" />
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@example.com"
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] pl-9 pr-3 py-2.5"
+              />
+            </div>
+          </div>
+
+          <div>
+            <div className="flex justify-between items-center mb-1">
+              <label className="text-xs text-[var(--text-secondary)]">Password</label>
+              <Link href="/forgot-password" className="text-xs text-sky-400 hover:underline">
+                Forgot password?
+              </Link>
+            </div>
+            <div className="relative">
+              <Lock className="w-4 h-4 text-[var(--text-secondary)] absolute left-3 top-3" />
+              <input
+                type="password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] pl-9 pr-3 py-2.5"
+              />
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full rounded-xl bg-sky-600 hover:bg-sky-500 text-white py-2.5 font-semibold disabled:opacity-50"
+          >
+            {loading ? 'Signing in...' : 'Sign In'}
+          </button>
+        </form>
+
+        <div className="pt-4 border-t border-[var(--border-subtle)] flex flex-col gap-2 text-xs text-[var(--text-secondary)]">
+          <div className="flex justify-between">
+            <span>New guest?</span>
+            <Link href="/register" className="text-sky-400 font-semibold hover:underline">
+              Create Customer Account
+            </Link>
+          </div>
+          <div className="flex justify-between">
+            <span>Own a hotel, bar, or restaurant?</span>
+            <Link href="/register-business" className="text-emerald-400 font-semibold hover:underline">
+              Register Business
+            </Link>
+          </div>
+          <div className="flex justify-between">
+            <span>Department employee?</span>
+            <Link href="/staff/login" className="text-amber-400 font-semibold hover:underline">
+              Dedicated Staff Login →
+            </Link>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default function LoginPage() {
+  return (
+    <Suspense fallback={<div className="min-h-screen bg-[var(--bg-app)]" />}>
+      <LoginForm />
+    </Suspense>
+  );
+}

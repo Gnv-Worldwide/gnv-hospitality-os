@@ -1,0 +1,275 @@
+'use client';
+
+import React, { useState } from 'react';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { Building2, Upload } from 'lucide-react';
+
+const BUSINESS_CATEGORIES = [
+  'Hotels',
+  'Restaurants',
+  'Bars',
+  'Clubs',
+  'Lounges',
+  'Resorts',
+  'Guest houses',
+  'Event centres',
+  'Hospitality businesses with multiple departments',
+];
+
+export default function RegisterBusinessPage() {
+  const router = useRouter();
+  const [form, setForm] = useState({
+    businessName: '',
+    category: 'Hotels',
+    logoUrl: '',
+    description: '',
+    address: '',
+    city: '',
+    state: '',
+    country: 'Nigeria',
+    phone: '',
+    businessEmail: '',
+    website: '',
+    operatingHours: '24/7',
+    currency: 'NGN',
+    taxRate: '7.5',
+    serviceChargeRate: '5.0',
+    defaultClosingTime: '00:00',
+    timezone: 'Africa/Lagos',
+    branchCount: '1',
+    ownerName: '',
+    ownerEmail: '',
+    ownerPhone: '',
+    ownerPassword: '',
+  });
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch('/api/upload', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (res.ok && data.url) {
+      setForm((prev) => ({ ...prev, logoUrl: data.url }));
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setLoading(true);
+    try {
+      const res = await fetch('/api/businesses/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...form,
+          taxRate: Number(form.taxRate),
+          serviceChargeRate: Number(form.serviceChargeRate),
+          branchCount: Number(form.branchCount),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Business registration failed');
+        return;
+      }
+      router.push(data.redirectTo || '/manager');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const setField = (key: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) =>
+    setForm((prev) => ({ ...prev, [key]: e.target.value }));
+
+  return (
+    <div className="min-h-screen bg-[var(--bg-app)] py-8 px-4">
+      <div className="max-w-4xl mx-auto rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 sm:p-8 space-y-6 shadow-2xl">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
+          <div>
+            <Link href="/" className="text-xs font-semibold text-sky-400 hover:underline">
+              ← Back to HOSPITALITY OS
+            </Link>
+            <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2 pt-1">
+              <Building2 className="w-6 h-6 text-sky-400" />
+              Register Hospitality Business (Multi-Tenant Onboarding)
+            </h1>
+            <p className="text-xs text-[var(--text-secondary)]">
+              Provisions your isolated database workspace, public directory page, branches, starter departments, and CEO account.
+            </p>
+          </div>
+        </div>
+
+        {error && (
+          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-400">
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="space-y-6 text-sm">
+          <div className="space-y-4">
+            <h2 className="text-xs font-bold uppercase tracking-wider text-sky-400">1. Business Identity & Profile</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Business Name *</label>
+                <input
+                  required
+                  value={form.businessName}
+                  onChange={setField('businessName')}
+                  placeholder="e.g. Royal Palm Hotel & Lounge"
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Business Category *</label>
+                <select
+                  value={form.category}
+                  onChange={setField('category')}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                >
+                  {BUSINESS_CATEGORIES.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Business Description</label>
+                <textarea
+                  rows={2}
+                  value={form.description}
+                  onChange={setField('description')}
+                  placeholder="Describe your hotel rooms, dining cuisine, lounge vibe, and services..."
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Business Logo</label>
+                <label className="flex items-center gap-2 rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 cursor-pointer text-xs">
+                  <Upload className="w-4 h-4 text-sky-400" />
+                  <span>{form.logoUrl ? 'Logo uploaded ✓' : 'Upload PNG/JPG/SVG logo'}</span>
+                  <input type="file" accept="image/*" onChange={handleLogoUpload} className="hidden" />
+                </label>
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Operating Hours</label>
+                <input
+                  value={form.operatingHours}
+                  onChange={setField('operatingHours')}
+                  placeholder="e.g. 24/7 or 12:00 PM - 04:00 AM"
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-4">
+            <h2 className="text-xs font-bold uppercase tracking-wider text-sky-400">2. Location, Contact & Financial Rules</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="sm:col-span-3">
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Street Address *</label>
+                <input
+                  required
+                  value={form.address}
+                  onChange={setField('address')}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">City *</label>
+                <input required value={form.city} onChange={setField('city')} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">State / Region</label>
+                <input value={form.state} onChange={setField('state')} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Country</label>
+                <input value={form.country} onChange={setField('country')} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Business Phone</label>
+                <input value={form.phone} onChange={setField('phone')} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Business Email</label>
+                <input type="email" value={form.businessEmail} onChange={setField('businessEmail')} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Website</label>
+                <input value={form.website} onChange={setField('website')} placeholder="https://" className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Currency</label>
+                <select value={form.currency} onChange={setField('currency')} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2">
+                  <option value="NGN">NGN (₦)</option>
+                  <option value="USD">USD ($)</option>
+                  <option value="GBP">GBP (£)</option>
+                  <option value="EUR">EUR (€)</option>
+                  <option value="GHS">GHS (₵)</option>
+                  <option value="KES">KES (KSh)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Tax / VAT (%)</label>
+                <input type="number" step="0.1" value={form.taxRate} onChange={setField('taxRate')} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Service Charge (%)</label>
+                <input type="number" step="0.1" value={form.serviceChargeRate} onChange={setField('serviceChargeRate')} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Auto Shift Close Time</label>
+                <input type="time" value={form.defaultClosingTime} onChange={setField('defaultClosingTime')} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Timezone</label>
+                <input value={form.timezone} onChange={setField('timezone')} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Number of Branches</label>
+                <input type="number" min="1" max="20" value={form.branchCount} onChange={setField('branchCount')} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-4">
+            <h2 className="text-xs font-bold uppercase tracking-wider text-emerald-400">3. Business Owner / CEO Account</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Owner Full Name *</label>
+                <input required value={form.ownerName} onChange={setField('ownerName')} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Owner Email *</label>
+                <input type="email" required value={form.ownerEmail} onChange={setField('ownerEmail')} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Owner Phone</label>
+                <input value={form.ownerPhone} onChange={setField('ownerPhone')} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              </div>
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">CEO Password (min 6 chars) *</label>
+                <input type="password" required minLength={6} value={form.ownerPassword} onChange={setField('ownerPassword')} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full rounded-xl bg-sky-600 hover:bg-sky-500 text-white py-3 font-bold text-sm disabled:opacity-50"
+          >
+            {loading ? 'Provisioning Multi-Tenant Workspace...' : 'Create Business Workspace & Enter CEO Portal'}
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}

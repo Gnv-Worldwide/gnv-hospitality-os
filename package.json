@@ -1,0 +1,37 @@
+{
+  "name": "hospitality-os",
+  "version": "1.0.0",
+  "private": true,
+  "description": "HOSPITALITY OS — Multi-Tenant Hotel, Restaurant, Bar, Lounge & Club Management Platform",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "db:seed": "esbuild src/lib/db/seed-cli.ts --bundle --platform=node --format=esm --external:node:sqlite --external:pg --outfile=.next/seed-cli.mjs && node .next/seed-cli.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@types/pg": "^8.23.1",
+    "@types/qrcode": "^1.5.6",
+    "exceljs": "^4.4.0",
+    "jspdf": "^2.5.2",
+    "jspdf-autotable": "^3.8.4",
+    "lucide-react": "^0.511.0",
+    "next": "^15.3.3",
+    "pg": "^8.23.1",
+    "qrcode": "^1.5.4",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.1.8",
+    "@types/node": "^22.15.29",
+    "@types/react": "^19.1.6",
+    "@types/react-dom": "^19.1.5",
+    "tailwindcss": "^4.1.8",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.3"
+  }
+}

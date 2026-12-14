@@ -1,0 +1,25 @@
+# Dependencies
+/node_modules
+/.pnp
+.pnp.js
+
+# Next.js build & cache
+/.next/
+/out/
+
+# Local SQLite database & uploads
+/data/*.db
+/data/*.db-wal
+/data/*.db-shm
+
+# Environment files (never commit Supabase passwords or secret keys)
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# OS & logs
+.DS_Store
+*.log
+npm-debug.log*

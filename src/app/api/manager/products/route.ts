@@ -1,0 +1,400 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getDb, newId, withTransaction } from '@/lib/db/client';
+import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
+import { PERMISSIONS } from '@/lib/auth/permissions';
+import { recordAuditLog } from '@/lib/domain/audit';
+import { recordStockMovement } from '@/lib/domain/inventory';
+import { handleApiError } from '@/lib/utils/format';
+
+export async function GET(req: NextRequest) {
+  try {
+    const rawSession = await requireSession(req);
+    const session = requireManagementSession(rawSession);
+    const db = await getDb();
+
+    const { searchParams } = new URL(req.url);
+    const branchId = searchParams.get('branchId') || null;
+    const args = branchId ? [session.businessId, branchId] : [session.businessId];
+    const brClause = branchId ? 'AND p.branch_id = ?' : '';
+
+    const products = await db
+      .prepare(
+        `SELECT p.*, d.name AS department_name, d.type AS department_type, b.name AS branch_name, s.name AS supplier_name,
+                pc.name AS category_name,
+                COALESCE(u_pc.full_name, u_dc.full_name, 'Unassigned') AS custodian_name
+         FROM products p
+         JOIN departments d ON d.id = p.department_id
+         JOIN branches b ON b.id = p.branch_id
+         LEFT JOIN product_categories pc ON pc.id = p.category_id
+         LEFT JOIN suppliers s ON s.id = p.supplier_id
+         LEFT JOIN users u_pc ON u_pc.id = p.custodian_user_id
+         LEFT JOIN users u_dc ON u_dc.id = d.custodian_user_id
+         WHERE p.business_id = ? ${brClause}
+         ORDER BY p.is_active DESC, d.name ASC, p.name ASC`
+      )
+      .all(...args);
+
+    const productCategories = await db
+      .prepare(
+        `SELECT pc.*, d.name AS department_name, d.type AS department_type
+         FROM product_categories pc
+         JOIN departments d ON d.id = pc.department_id
+         WHERE pc.business_id = ?
+         ORDER BY pc.name ASC`
+      )
+      .all(session.businessId);
+
+    const recipes = await db
+      .prepare(
+        `SELECT r.*, prod.name AS product_name, ing.name AS ingredient_name, ing.unit AS ingredient_stock_unit
+         FROM recipes r
+         JOIN products prod ON prod.id = r.product_id
+         JOIN products ing ON ing.id = r.ingredient_product_id
+         WHERE r.business_id = ?`
+      )
+      .all(session.businessId);
+
+    const roomCategories = await db
+      .prepare(`SELECT * FROM room_categories WHERE business_id = ? ${branchId ? 'AND branch_id = ?' : ''}`)
+      .all(...args);
+
+    const rooms = await db
+      .prepare(
+        `SELECT rm.*, rc.name AS category_name, b.name AS branch_name
+         FROM rooms rm
+         JOIN room_categories rc ON rc.id = rm.category_id
+         JOIN branches b ON b.id = rm.branch_id
+         WHERE rm.business_id = ? ${branchId ? 'AND rm.branch_id = ?' : ''}
+         ORDER BY rm.room_number ASC`
+      )
+      .all(...args);
+
+    const tables = await db
+      .prepare(
+        `SELECT t.*, b.name AS branch_name FROM tables t JOIN branches b ON b.id = t.branch_id
+         WHERE t.business_id = ? ${branchId ? 'AND t.branch_id = ?' : ''}`
+      )
+      .all(...args);
+
+    return NextResponse.json({ products, productCategories, recipes, roomCategories, rooms, tables });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const rawSession = await requireSession(req);
+    const session = requireManagementSession(rawSession);
+    const body = await req.json();
+    const kind = String(body.kind || 'product');
+    const db = await getDb();
+
+    if (kind === 'product_category') {
+      requirePermission(session, PERMISSIONS.PRODUCTS_CREATE);
+      const departmentId = String(body.departmentId || '');
+      const name = String(body.name || '').trim();
+      if (!departmentId || !name) {
+        return NextResponse.json({ error: 'Department and category name are required' }, { status: 400 });
+      }
+      const id = newId('pcat');
+      await db
+        .prepare(`INSERT INTO product_categories (id, business_id, department_id, name) VALUES (?, ?, ?, ?)`)
+        .run(id, session.businessId, departmentId, name);
+      return NextResponse.json({ id, name }, { status: 201 });
+    }
+
+    if (kind === 'room_category') {
+      requirePermission(session, PERMISSIONS.ROOMS_MANAGE);
+      const id = newId('rcat');
+      await db
+        .prepare(
+          `INSERT INTO room_categories (id, business_id, branch_id, name, description, base_price, max_occupancy, amenities_json, image_url)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          session.businessId,
+          String(body.branchId || session.branchId),
+          String(body.name),
+          String(body.description || ''),
+          Number(body.basePrice || 0),
+          Number(body.maxOccupancy || 2),
+          JSON.stringify(body.amenities || []),
+          String(body.imageUrl || '')
+        );
+      return NextResponse.json({ id }, { status: 201 });
+    }
+
+    if (kind === 'room') {
+      requirePermission(session, PERMISSIONS.ROOMS_MANAGE);
+      const id = newId('rm');
+      const qrToken = `qr_rm_${crypto.randomUUID().slice(0, 12)}`;
+      await db
+        .prepare(
+          `INSERT INTO rooms (id, business_id, branch_id, category_id, room_number, floor, price_per_night, description, images_json, qr_token, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          session.businessId,
+          String(body.branchId || session.branchId),
+          String(body.categoryId),
+          String(body.roomNumber),
+          String(body.floor || '1'),
+          Number(body.pricePerNight || 0),
+          String(body.description || ''),
+          JSON.stringify(body.images || []),
+          qrToken,
+          String(body.status || 'available')
+        );
+      await recordAuditLog(db, {
+        businessId: session.businessId,
+        branchId: String(body.branchId || session.branchId),
+        actorUserId: session.userId,
+        actorName: session.fullName,
+        action: 'room_created',
+        entityType: 'room',
+        entityId: id,
+        newValue: { roomNumber: body.roomNumber, pricePerNight: body.pricePerNight, qrToken },
+      });
+      return NextResponse.json({ id, qrToken }, { status: 201 });
+    }
+
+    if (kind === 'table') {
+      requirePermission(session, PERMISSIONS.DEPARTMENTS_MANAGE);
+      const id = newId('tbl');
+      const qrToken = `qr_tbl_${crypto.randomUUID().slice(0, 12)}`;
+      await db
+        .prepare(
+          `INSERT INTO tables (id, business_id, branch_id, table_number, zone, capacity, qr_token) VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          session.businessId,
+          String(body.branchId || session.branchId),
+          String(body.tableNumber),
+          String(body.zone || 'Main Hall'),
+          Number(body.capacity || 4),
+          qrToken
+        );
+      return NextResponse.json({ id, qrToken }, { status: 201 });
+    }
+
+    if (kind === 'recipe') {
+      requirePermission(session, PERMISSIONS.PRODUCTS_CREATE);
+      const productId = String(body.productId);
+      const ingredients = (body.ingredients || []) as Array<{
+        ingredientProductId: string;
+        quantityRequired: number;
+        unit: string;
+      }>;
+      await withTransaction(async (tx) => {
+        await tx.prepare(`DELETE FROM recipes WHERE product_id = ? AND business_id = ?`).run(
+          productId,
+          session.businessId
+        );
+        for (const ing of ingredients) {
+          await tx
+            .prepare(
+              `INSERT INTO recipes (id, business_id, product_id, ingredient_product_id, quantity_required, unit)
+               VALUES (?, ?, ?, ?, ?, ?)`
+            )
+            .run(newId('rcp'), session.businessId, productId, ing.ingredientProductId, ing.quantityRequired, ing.unit);
+        }
+        await tx
+          .prepare(`UPDATE products SET is_recipe_item = 1 WHERE id = ? AND business_id = ?`)
+          .run(productId, session.businessId);
+      });
+      return NextResponse.json({ ok: true }, { status: 201 });
+    }
+
+    requirePermission(session, PERMISSIONS.PRODUCTS_CREATE);
+    const departmentId = String(body.departmentId || '');
+    const dept = (await db
+      .prepare(`SELECT id, branch_id FROM departments WHERE id = ? AND business_id = ?`)
+      .get(departmentId, session.businessId)) as { id: string; branch_id: string } | undefined;
+    if (!dept) {
+      return NextResponse.json({ error: 'Department not found' }, { status: 404 });
+    }
+
+    const id = newId('prd');
+    const sku = String(body.sku || `SKU-${Math.floor(10000 + Math.random() * 90000)}`).trim().toUpperCase();
+    const openingQty = Number(body.openingQty ?? body.currentQty ?? 0);
+
+    await withTransaction(async (tx) => {
+      await tx
+        .prepare(
+          `INSERT INTO products
+           (id, business_id, branch_id, department_id, category_id, name, sku, barcode, image_url, description, product_type, unit,
+            purchase_price, selling_price, original_price, opening_qty, current_qty, min_stock_level, supplier_id, batch_number, expiry_date, date_received,
+            is_recipe_item, is_fractional, bottle_volume_ml, serving_size_ml, is_popular, special_offer_label, is_available, is_active, custodian_user_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+        )
+        .run(
+          id,
+          session.businessId,
+          dept.branch_id,
+          dept.id,
+          body.categoryId || null,
+          String(body.name || '').trim(),
+          sku,
+          String(body.barcode || ''),
+          String(body.imageUrl || ''),
+          String(body.description || ''),
+          String(body.productType || 'retail'),
+          String(body.unit || 'pcs'),
+          Number(body.purchasePrice || 0),
+          Number(body.sellingPrice || 0),
+          Number(body.originalPrice || 0),
+          openingQty,
+          openingQty,
+          Number(body.minStockLevel ?? 5),
+          body.supplierId || null,
+          String(body.batchNumber || ''),
+          String(body.expiryDate || ''),
+          String(body.dateReceived || new Date().toISOString().slice(0, 10)),
+          body.isRecipeItem ? 1 : 0,
+          body.isFractional ? 1 : 0,
+          Number(body.bottleVolumeMl || 0),
+          Number(body.servingSizeMl || 0),
+          body.isPopular ? 1 : 0,
+          String(body.specialOfferLabel || ''),
+          body.isAvailable !== false ? 1 : 0,
+          body.custodianUserId || null
+        );
+
+      if (openingQty > 0) {
+        await tx
+          .prepare(
+            `INSERT INTO stock_movements
+             (id, business_id, branch_id, department_id, product_id, movement_type, quantity_delta, previous_qty, new_qty, unit_cost, reason, approved_by_user_id, performed_by_user_id)
+             VALUES (?, ?, ?, ?, ?, 'received', ?, 0, ?, ?, 'Initial opening stock', ?, ?)`
+          )
+          .run(
+            newId('stk'),
+            session.businessId,
+            dept.branch_id,
+            dept.id,
+            id,
+            openingQty,
+            openingQty,
+            Number(body.purchasePrice || 0),
+            session.userId,
+            session.userId
+          );
+      }
+
+      await recordAuditLog(tx, {
+        businessId: session.businessId,
+        branchId: dept.branch_id,
+        departmentId: dept.id,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+        action: 'product_created',
+        entityType: 'product',
+        entityId: id,
+        newValue: { name: body.name, sku, sellingPrice: body.sellingPrice, openingQty },
+      });
+    });
+
+    return NextResponse.json({ id, sku }, { status: 201 });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}
+
+export async function PATCH(req: NextRequest) {
+  try {
+    const rawSession = await requireSession(req);
+    const session = requireManagementSession(rawSession);
+    const body = await req.json();
+    const id = String(body.id || '');
+    const db = await getDb();
+
+    if (body.kind === 'room') {
+      requirePermission(session, PERMISSIONS.ROOMS_MANAGE);
+      const room = await db.prepare(`SELECT * FROM rooms WHERE id = ? AND business_id = ?`).get(id, session.businessId);
+      if (!room) return NextResponse.json({ error: 'Room not found' }, { status: 404 });
+      await db
+        .prepare(
+          `UPDATE rooms SET price_per_night = COALESCE(?, price_per_night), status = COALESCE(?, status), description = COALESCE(?, description)
+           WHERE id = ? AND business_id = ?`
+        )
+        .run(body.pricePerNight ?? null, body.status ?? null, body.description ?? null, id, session.businessId);
+      return NextResponse.json({ ok: true });
+    }
+
+    requirePermission(session, PERMISSIONS.PRODUCTS_MANAGE_PRICES);
+    const existing = (await db
+      .prepare(`SELECT * FROM products WHERE id = ? AND business_id = ?`)
+      .get(id, session.businessId)) as Record<string, unknown> | undefined;
+    if (!existing) {
+      return NextResponse.json({ error: 'Product not found' }, { status: 404 });
+    }
+
+    await withTransaction(async (tx) => {
+      await tx
+        .prepare(
+          `UPDATE products SET
+             name = COALESCE(?, name),
+             purchase_price = COALESCE(?, purchase_price),
+             selling_price = COALESCE(?, selling_price),
+             min_stock_level = COALESCE(?, min_stock_level),
+             is_available = COALESCE(?, is_available),
+             is_active = COALESCE(?, is_active),
+             custodian_user_id = COALESCE(?, custodian_user_id),
+             updated_at = datetime('now')
+           WHERE id = ? AND business_id = ?`
+        )
+        .run(
+          body.name ?? null,
+          body.purchasePrice ?? null,
+          body.sellingPrice ?? null,
+          body.minStockLevel ?? null,
+          body.isAvailable !== undefined ? (body.isAvailable ? 1 : 0) : null,
+          body.isActive !== undefined ? (body.isActive ? 1 : 0) : null,
+          body.custodianUserId !== undefined ? body.custodianUserId : null,
+          id,
+          session.businessId
+        );
+
+      if (body.stockAdjustmentDelta && Number(body.stockAdjustmentDelta) !== 0) {
+        await recordStockMovement(tx, {
+          businessId: session.businessId,
+          branchId: String(existing.branch_id),
+          departmentId: String(existing.department_id),
+          productId: id,
+          movementType: (body.movementType || 'adjusted') as 'adjusted' | 'received' | 'damaged' | 'expired',
+          quantityDelta: Number(body.stockAdjustmentDelta),
+          reason: String(body.reason || 'Management stock correction'),
+          performedByUserId: session.userId,
+          performedByName: session.fullName,
+          approvedByUserId: session.userId,
+        });
+      }
+
+      await recordAuditLog(tx, {
+        businessId: session.businessId,
+        branchId: String(existing.branch_id),
+        departmentId: String(existing.department_id),
+        actorUserId: session.userId,
+        actorName: session.fullName,
+        action: 'product_updated',
+        entityType: 'product',
+        entityId: id,
+        previousValue: {
+          purchasePrice: existing.purchase_price,
+          sellingPrice: existing.selling_price,
+          currentQty: existing.current_qty,
+          isActive: existing.is_active,
+        },
+        newValue: body,
+      });
+    });
+
+    return NextResponse.json({ ok: true });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 400" width="640" height="400">
+  <defs>
+    <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#422006"/>
+      <stop offset="55%" stop-color="#eab308" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#bef264" stop-opacity="0.65"/>
+    </linearGradient>
+    <radialGradient id="r" cx="75%" cy="25%" r="55%">
+      <stop offset="0%" stop-color="#bef264" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#422006" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="640" height="400" fill="url(#g)"/>
+  <rect width="640" height="400" fill="url(#r)"/>
+  <circle cx="520" cy="90" r="140" fill="#bef264" fill-opacity="0.12"/>
+  <circle cx="110" cy="330" r="110" fill="#ffffff" fill-opacity="0.06"/>
+  <text x="320" y="205" text-anchor="middle" font-size="96">🧃</text>
+  <rect x="24" y="328" width="290" height="44" rx="14" fill="#000000" fill-opacity="0.45"/>
+  <text x="42" y="356" fill="#ffffff" font-family="system-ui,Segoe UI,sans-serif" font-size="18" font-weight="700">Fresh Pressed Juices</text>
+</svg>

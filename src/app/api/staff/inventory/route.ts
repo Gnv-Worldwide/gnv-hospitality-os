@@ -1,0 +1,154 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getDb, withTransaction } from '@/lib/db/client';
+import {
+  assertDepartmentAccessOrAlert,
+  assertSameBusinessOrAlert,
+  hasPermission,
+  requirePermission,
+  requireSession,
+  requireTenantStaffSession,
+} from '@/lib/auth/session';
+import { PERMISSIONS } from '@/lib/auth/permissions';
+import { MovementType, recordStockMovement } from '@/lib/domain/inventory';
+import { createLossPreventionAlert } from '@/lib/domain/loss-prevention';
+import { getOrCreateOpenShift } from '@/lib/domain/shifts';
+import { handleApiError } from '@/lib/utils/format';
+
+export async function GET(req: NextRequest) {
+  try {
+    const rawSession = await requireSession(req);
+    const session = requireTenantStaffSession(rawSession);
+    requirePermission(session, PERMISSIONS.INVENTORY_VIEW);
+
+    const { searchParams } = new URL(req.url);
+    const departmentId = searchParams.get('departmentId') || session.departmentId;
+    if (!departmentId) {
+      return NextResponse.json({ error: 'Department ID required' }, { status: 400 });
+    }
+    await assertDepartmentAccessOrAlert(session, departmentId, 'view department inventory');
+
+    const db = await getDb();
+    const products = await db
+      .prepare(
+        `SELECT * FROM products WHERE business_id = ? AND department_id = ? AND is_active = 1 ORDER BY name ASC`
+      )
+      .all(session.businessId, departmentId);
+
+    const movements = await db
+      .prepare(
+        `SELECT sm.*, p.name AS product_name, p.unit, u.full_name AS performed_by_name
+         FROM stock_movements sm
+         JOIN products p ON p.id = sm.product_id
+         LEFT JOIN users u ON u.id = sm.performed_by_user_id
+         WHERE sm.business_id = ? AND sm.department_id = ?
+         ORDER BY sm.created_at DESC LIMIT 80`
+      )
+      .all(session.businessId, departmentId);
+
+    return NextResponse.json({ products, movements });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const rawSession = await requireSession(req);
+    const session = requireTenantStaffSession(rawSession);
+    const body = await req.json();
+
+    const db = await getDb();
+    const product = (await db
+      .prepare(`SELECT id, business_id, branch_id, department_id, name FROM products WHERE id = ?`)
+      .get(String(body.productId || ''))) as
+      | { id: string; business_id: string; branch_id: string; department_id: string; name: string }
+      | undefined;
+
+    if (!product) {
+      return NextResponse.json({ error: 'Product not found' }, { status: 404 });
+    }
+
+    await assertSameBusinessOrAlert(session, product.business_id, 'staff inventory movement');
+    await assertDepartmentAccessOrAlert(session, product.department_id, 'staff inventory movement');
+
+    if (body.action === 'toggle_availability') {
+      requirePermission(session, PERMISSIONS.POS_ORDERS_MANAGE);
+      const isAvail = body.isAvailable ? 1 : 0;
+      await db.prepare(`UPDATE products SET is_available = ?, updated_at = datetime('now') WHERE id = ?`).run(
+        isAvail,
+        product.id
+      );
+      return NextResponse.json({ ok: true, isAvailable: Boolean(isAvail) });
+    }
+
+    const movementType = String(body.movementType || 'wastage') as MovementType;
+    const rawQty = Number(body.quantity || 0);
+    if (rawQty <= 0) {
+      return NextResponse.json({ error: 'Quantity must be positive' }, { status: 400 });
+    }
+
+    if (movementType === 'received') {
+      if (!hasPermission(session, PERMISSIONS.INVENTORY_RECEIVE)) {
+        await createLossPreventionAlert(db, {
+          businessId: session.businessId,
+          branchId: product.branch_id,
+          departmentId: product.department_id,
+          employeeUserId: session.userId,
+          alertType: 'unauthorized_stock_change_attempt',
+          riskLevel: 'high',
+          explanation: `${session.fullName} attempted to record stock received for ${product.name} without INVENTORY_RECEIVE permission.`,
+        });
+        return NextResponse.json({ error: 'You are not authorized to receive stock' }, { status: 403 });
+      }
+    } else if (movementType === 'adjusted') {
+      if (!hasPermission(session, PERMISSIONS.INVENTORY_ADJUST) && !hasPermission(session, PERMISSIONS.INVENTORY_APPROVE)) {
+        await createLossPreventionAlert(db, {
+          businessId: session.businessId,
+          branchId: product.branch_id,
+          departmentId: product.department_id,
+          employeeUserId: session.userId,
+          alertType: 'unauthorized_stock_change_attempt',
+          riskLevel: 'high',
+          explanation: `${session.fullName} attempted an unauthorized stock adjustment on ${product.name}.`,
+        });
+        return NextResponse.json({ error: 'Management authorization required to adjust stock' }, { status: 403 });
+      }
+    } else {
+      requirePermission(session, PERMISSIONS.INVENTORY_WASTAGE);
+    }
+
+    const isPositive =
+      movementType === 'received' ||
+      movementType === 'returned' ||
+      (movementType === 'adjusted' && body.direction === 'increase');
+    const quantityDelta = isPositive ? rawQty : -rawQty;
+
+    const result = await withTransaction(async (tx) => {
+      const shift = await getOrCreateOpenShift(tx, {
+        businessId: session.businessId,
+        branchId: product.branch_id,
+        departmentId: product.department_id,
+        openedByUserId: session.userId,
+      });
+
+      return recordStockMovement(tx, {
+        businessId: session.businessId,
+        branchId: product.branch_id,
+        departmentId: product.department_id,
+        productId: product.id,
+        shiftId: shift.id,
+        movementType,
+        quantityDelta,
+        reason: String(body.reason || `${movementType} logged by ${session.fullName}`),
+        performedByUserId: session.userId,
+        performedByName: session.fullName,
+        approvedByUserId: hasPermission(session, PERMISSIONS.INVENTORY_APPROVE) ? session.userId : null,
+        clientTxId: body.clientTxId || null,
+      });
+    });
+
+    return NextResponse.json(result, { status: 201 });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}

@@ -1,0 +1,99 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getDb } from '@/lib/db/client';
+import { verifyPassword } from '@/lib/auth/crypto';
+import { createUserSession, SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { checkRateLimit } from '@/lib/utils/rate-limit';
+import { handleApiError } from '@/lib/utils/format';
+
+export async function POST(req: NextRequest) {
+  try {
+    const ip = req.headers.get('x-forwarded-for') || 'local';
+    if (!checkRateLimit(`login:${ip}`, 30, 60_000).allowed) {
+      return NextResponse.json({ error: 'Too many login attempts. Please wait a minute.' }, { status: 429 });
+    }
+
+    const body = await req.json();
+    const email = String(body.email || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    const expectedPortal = body.portal as 'customer' | 'staff' | undefined;
+
+    if (!email || !password) {
+      return NextResponse.json({ error: 'Email and password are required' }, { status: 400 });
+    }
+
+    const db = await getDb();
+    const user = (await db
+      .prepare(
+        `SELECT u.id, u.email, u.full_name, u.password_hash, u.portal_type, u.is_active,
+                e.business_id, e.branch_id, e.department_id, e.role, e.status AS emp_status,
+                d.type AS department_type, d.name AS department_name
+         FROM users u
+         LEFT JOIN employees e ON e.user_id = u.id
+         LEFT JOIN departments d ON d.id = e.department_id
+         WHERE LOWER(u.email) = ?`
+      )
+      .get(email)) as Record<string, unknown> | undefined;
+
+    if (!user || !verifyPassword(password, String(user.password_hash))) {
+      return NextResponse.json({ error: 'Invalid email or password' }, { status: 401 });
+    }
+
+    if (!user.is_active) {
+      return NextResponse.json({ error: 'This user account has been deactivated' }, { status: 403 });
+    }
+
+    if ((user.portal_type === 'staff' || user.portal_type === 'ceo') && user.emp_status !== 'active') {
+      return NextResponse.json({ error: 'Your staff account is currently suspended. Contact management.' }, { status: 403 });
+    }
+
+    if (expectedPortal === 'staff' && user.portal_type === 'customer') {
+      return NextResponse.json(
+        { error: 'Customer accounts cannot sign in via the Staff Portal. Use Customer Login.' },
+        { status: 403 }
+      );
+    }
+
+    const session = await createUserSession({
+      userId: String(user.id),
+      businessId: user.business_id ? String(user.business_id) : null,
+      branchId: user.branch_id ? String(user.branch_id) : null,
+      deviceInfo: req.headers.get('user-agent') || '',
+      ipAddress: ip,
+    });
+
+    const redirectTo =
+      user.portal_type === 'ceo' || user.role === 'manager' || user.role === 'branch_manager'
+        ? '/manager'
+        : user.role === 'accountant'
+        ? '/accountant'
+        : user.portal_type === 'staff'
+        ? '/staff'
+        : '/customer';
+
+    const res = NextResponse.json({
+      user: {
+        id: user.id,
+        email: user.email,
+        fullName: user.full_name,
+        portalType: user.portal_type,
+        role: user.role,
+        businessId: user.business_id,
+        branchId: user.branch_id,
+        departmentId: user.department_id,
+        departmentType: user.department_type,
+        departmentName: user.department_name,
+      },
+      redirectTo,
+    });
+
+    res.cookies.set(SESSION_COOKIE_NAME, session.signedCookie, {
+      httpOnly: true,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: 72 * 3600,
+    });
+    return res;
+  } catch (err) {
+    return handleApiError(err);
+  }
+}

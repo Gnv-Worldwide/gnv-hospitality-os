@@ -1,0 +1,782 @@
+'use client';
+
+import React, { useCallback, useEffect, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import {
+  AlertTriangle,
+  BarChart3,
+  BedDouble,
+  Building2,
+  Calculator,
+  ClipboardCheck,
+  CreditCard,
+  FileBarChart,
+  Layers,
+  Package,
+  Receipt,
+  Settings,
+  ShieldAlert,
+  ShieldCheck,
+  ShoppingBag,
+  Users,
+  Wallet,
+} from 'lucide-react';
+import { PortalShell, NavItem } from '@/components/ui/PortalShell';
+import { ComparisonPairChart, HorizontalBarChart } from '@/components/ui/Charts';
+import { InventoryManagerPanel } from '@/components/manager/InventoryManagerPanel';
+import { LossPreventionPanel } from '@/components/manager/LossPreventionPanel';
+import { ReportsPanel, SettingsPanel } from '@/components/manager/ReportsAndSettingsPanel';
+import { PaymentSettingsPanel } from '@/components/manager/PaymentSettingsPanel';
+import { ApprovalsManagerPanel, CashiersAndStockAuditsPanel } from '@/components/manager/ApprovalsAndCashiersPanel';
+import { formatMoney } from '@/lib/utils/format';
+
+export default function ManagerPortalPage() {
+  const router = useRouter();
+  const [activeTab, setActiveTab] = useState('overview');
+  const [branchFilter, setBranchFilter] = useState('');
+  const [overview, setOverview] = useState<Record<string, unknown> | null>(null);
+  const [employees, setEmployees] = useState<Array<Record<string, unknown>>>([]);
+  const [expenses, setExpenses] = useState<Array<Record<string, unknown>>>([]);
+  const [msg, setMsg] = useState('');
+
+  // Forms
+  const [branchForm, setBranchForm] = useState({ name: '', code: '', address: '', city: '', state: '', closingTime: '00:00' });
+  const [deptForm, setDeptForm] = useState({ branchId: '', name: '', type: 'custom', description: '' });
+  const [empForm, setEmpForm] = useState({ fullName: '', email: '', phone: '', password: '', role: 'receptionist', branchId: '', departmentId: '' });
+  const [expForm, setExpForm] = useState({ branchId: '', category: 'Utilities', description: '', amount: '', paymentMethod: 'cash' });
+
+  const loadAll = useCallback(async () => {
+    try {
+      const meRes = await fetch('/api/auth/me');
+      const meJson = await meRes.json();
+      if (!meJson.user) {
+        router.push('/login');
+        return;
+      }
+      if (meJson.user.portalType === 'customer') {
+        router.push('/customer');
+        return;
+      }
+
+      const qs = branchFilter ? `?branchId=${encodeURIComponent(branchFilter)}` : '';
+      const [ovRes, empRes, expRes] = await Promise.all([
+        fetch(`/api/manager/overview${qs}`),
+        fetch(`/api/manager/employees${qs}`),
+        fetch(`/api/manager/expenses${qs}`),
+      ]);
+      if (ovRes.status === 401 || ovRes.status === 403) {
+        router.push('/staff');
+        return;
+      }
+      if (ovRes.ok) {
+        const ov = await ovRes.json();
+        setOverview(ov);
+        if (!deptForm.branchId && ov.branches?.[0]) {
+          const bId = ov.branches[0].id;
+          setDeptForm((d) => ({ ...d, branchId: bId }));
+          setEmpForm((e) => ({ ...e, branchId: bId, departmentId: ov.departments?.[0]?.id || '' }));
+          setExpForm((ex) => ({ ...ex, branchId: bId }));
+        }
+      }
+      if (empRes.ok) setEmployees((await empRes.json()).employees || []);
+      if (expRes.ok) setExpenses((await expRes.json()).expenses || []);
+    } catch {
+      setMsg('Connection interrupted while refreshing dashboard. Please retry.');
+    }
+  }, [branchFilter, deptForm.branchId, router]);
+
+  useEffect(() => {
+    loadAll();
+  }, [loadAll]);
+
+  if (!overview) {
+    return (
+      <div className="min-h-screen bg-[var(--bg-app)] flex items-center justify-center text-sm text-[var(--text-secondary)]">
+        Loading Executive Dashboard...
+      </div>
+    );
+  }
+
+  const business = overview.business as Record<string, unknown>;
+  const branches = (overview.branches || []) as Array<{ id: string; name: string; code: string; city: string; address: string; closing_time: string; is_active: number }>;
+  const departments = (overview.departments || []) as Array<{ id: string; name: string; type: string; branch_id: string; branch_name: string; is_active: number }>;
+  const metrics = overview.metrics as {
+    totalRevenue: number;
+    dailySales: number;
+    weeklySales: number;
+    monthlySales: number;
+    annualSales: number;
+    accommodationRevenue: number;
+    foodAndBeverageRevenue: number;
+    cogs: number;
+    operatingExpenses: number;
+    grossProfit: number;
+    netProfit: number;
+    hasRecordedExpenses: boolean;
+    totalInventoryValue: number;
+    outstandingPayments: number;
+    damagedGoodsValue: number;
+    expiredGoodsValue: number;
+    returnedGoodsValue: number;
+    roomOccupancy: { totalRooms: number; occupiedRooms: number; reservedRooms: number; availableRooms: number; occupancyRatePct: number };
+    salesByDepartment: Array<{ departmentId: string; departmentName: string; departmentType: string; total: number }>;
+    salesByBranch: Array<{ branchId: string; branchName: string; total: number }>;
+    branchBreakdown: Array<{
+      branchId: string;
+      branchName: string;
+      city: string;
+      revenue: number;
+      expenses: number;
+      inventoryValue: number;
+      roomsCount: number;
+      openAlertsCount: number;
+    }>;
+    salesByEmployee: Array<{
+      userId: string;
+      fullName: string;
+      role: string;
+      departmentName: string;
+      branchName: string;
+      total: number;
+      txCount: number;
+      ordersProcessed: number;
+      refundsCount: number;
+      refundsTotal: number;
+      discrepanciesCount: number;
+      discrepanciesValue: number;
+    }>;
+    monthlyComparison: { currentMonth: number; previousMonth: number };
+    paymentReconciliation: Array<{ method: string; total: number }>;
+  };
+
+  const openAlerts = (overview.openAlerts || []) as Array<Record<string, unknown>>;
+  const pendingApprovalsCount = Number(overview.pendingApprovalsCount || 0);
+  const lowStock = (overview.lowStockProducts || []) as Array<Record<string, unknown>>;
+  const recentOrders = (overview.recentOrders || []) as Array<Record<string, unknown>>;
+  const recentBookings = (overview.recentBookings || []) as Array<Record<string, unknown>>;
+  const currency = String(business?.currency || 'NGN');
+
+  const kitchenSales = metrics.salesByDepartment.filter((d) => d.departmentType === 'kitchen').reduce((a, b) => a + b.total, 0);
+  const barSales = metrics.salesByDepartment.filter((d) => d.departmentType === 'bar').reduce((a, b) => a + b.total, 0);
+
+  const navItems: NavItem[] = [
+    { id: 'overview', label: 'Overview', icon: <BarChart3 className="w-4 h-4" /> },
+    { id: 'branches', label: 'Branches', icon: <Building2 className="w-4 h-4" /> },
+    { id: 'departments', label: 'Departments', icon: <Layers className="w-4 h-4" /> },
+    { id: 'employees', label: 'Employees & Perf.', icon: <Users className="w-4 h-4" /> },
+    { id: 'inventory', label: 'Inventory & QR', icon: <Package className="w-4 h-4" />, badge: lowStock.length },
+    { id: 'sales', label: 'Sales & Orders', icon: <ShoppingBag className="w-4 h-4" /> },
+    { id: 'bookings', label: 'Bookings', icon: <BedDouble className="w-4 h-4" /> },
+    { id: 'cashiers', label: 'Cashiers & Audits', icon: <ClipboardCheck className="w-4 h-4" /> },
+    { id: 'approvals', label: 'Approvals', icon: <ShieldCheck className="w-4 h-4" />, badge: pendingApprovalsCount },
+    { id: 'accounting', label: 'Expenses & P&L', icon: <Calculator className="w-4 h-4" /> },
+    { id: 'reports', label: 'Reports', icon: <FileBarChart className="w-4 h-4" /> },
+    { id: 'loss-prevention', label: 'Loss Prevention', icon: <ShieldAlert className="w-4 h-4" />, badge: openAlerts.length },
+    { id: 'payment-settings', label: 'Payment Settings', icon: <CreditCard className="w-4 h-4" /> },
+    { id: 'settings', label: 'Settings', icon: <Settings className="w-4 h-4" /> },
+  ];
+
+  return (
+    <PortalShell
+      portalTitle={String(business?.name || 'CEO Portal')}
+      subtitle="Executive Management • Multi-Branch Operations & Loss Prevention"
+      userName="Executive Management"
+      userRoleLabel={String(business?.category || 'Hospitality')}
+      navItems={navItems}
+      activeTab={activeTab}
+      onSelectTab={setActiveTab}
+    >
+      <div className="space-y-6">
+        {/* Branch Filter & Status Strip */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <select
+              value={branchFilter}
+              onChange={(e) => setBranchFilter(e.target.value)}
+              className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium"
+            >
+              <option value="">All Branches Consolidated ({branches.length})</option>
+              {branches.map((b) => (
+                <option key={b.id} value={b.id}>{b.name} ({b.city})</option>
+              ))}
+            </select>
+            {msg && <span className="text-xs px-3 py-1 rounded-lg bg-emerald-500/15 text-emerald-400">{msg}</span>}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <a
+              href="/accountant"
+              className="text-xs px-3 py-1.5 rounded-xl bg-sky-600/20 text-sky-400 border border-sky-500/40 hover:bg-sky-600 hover:text-white font-semibold transition"
+            >
+              Central Accountant Portal →
+            </a>
+            <a
+              href="/staff"
+              className="text-xs px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)] font-medium"
+            >
+              Staff Operations →
+            </a>
+          </div>
+        </div>
+
+        {/* OVERVIEW */}
+        {activeTab === 'overview' && (
+          <div className="space-y-6">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+              {[
+                ['Total Revenue', formatMoney(metrics.totalRevenue, currency), `Today: ${formatMoney(metrics.dailySales, currency)}`, 'text-emerald-400'],
+                ['Gross Profit (Rev - COGS)', formatMoney(metrics.grossProfit, currency), `COGS: ${formatMoney(metrics.cogs, currency)}`, 'text-sky-400'],
+                ['Net Profit (After Expenses)', formatMoney(metrics.netProfit, currency), `Expenses: ${formatMoney(metrics.operatingExpenses, currency)}`, metrics.netProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'],
+                ['Inventory Valuation', formatMoney(metrics.totalInventoryValue, currency), `${lowStock.length} low-stock item(s)`, 'text-[var(--text-primary)]'],
+                ['Weekly / Monthly Sales', formatMoney(metrics.weeklySales, currency), `Month: ${formatMoney(metrics.monthlySales, currency)}`, 'text-[var(--text-primary)]'],
+                ['Room Occupancy', `${metrics.roomOccupancy.occupancyRatePct}%`, `${metrics.roomOccupancy.occupiedRooms}/${metrics.roomOccupancy.totalRooms} occupied`, 'text-sky-400'],
+                ['Outstanding Balances', formatMoney(metrics.outstandingPayments, currency), 'Unpaid orders & folios', 'text-amber-400'],
+                ['Open Loss Prevention Alerts', String(openAlerts.length), `Damaged: ${formatMoney(metrics.damagedGoodsValue, currency)}`, openAlerts.length > 0 ? 'text-rose-400' : 'text-emerald-400'],
+              ].map(([label, val, sub, cls]) => (
+                <div key={String(label)} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                  <div className="text-[11px] text-[var(--text-secondary)]">{label}</div>
+                  <div className={`text-xl font-bold tabular-nums mt-1 ${cls}`}>{val}</div>
+                  <div className="text-[11px] text-[var(--text-secondary)] mt-0.5">{sub}</div>
+                </div>
+              ))}
+            </div>
+
+            {!metrics.hasRecordedExpenses && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-300 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>
+                  Note: No operating expenses have been logged yet. Net Profit currently equals Gross Profit minus COGS — log utilities, payroll, and rent under <strong>Expenses & P&L</strong> for complete net profit accuracy.
+                </span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              <ComparisonPairChart
+                title="Kitchen vs Bar Revenue"
+                leftLabel="Kitchen Sales"
+                leftValue={kitchenSales}
+                rightLabel="Bar Sales"
+                rightValue={barSales}
+                formatValue={(v) => formatMoney(v, currency)}
+              />
+              <ComparisonPairChart
+                title="Reception (Accommodation) vs Restaurant & Bar"
+                leftLabel="Accommodation"
+                leftValue={metrics.accommodationRevenue}
+                rightLabel="Orders (Food & Drinks)"
+                rightValue={metrics.foodAndBeverageRevenue}
+                formatValue={(v) => formatMoney(v, currency)}
+              />
+              <HorizontalBarChart
+                title="Sales by Department"
+                data={metrics.salesByDepartment.map((d) => ({ label: d.departmentName, value: d.total, meta: d.departmentType }))}
+                formatValue={(v) => formatMoney(v, currency)}
+              />
+              <HorizontalBarChart
+                title="Employee Sales Performance"
+                accentClass="bg-emerald-500"
+                data={metrics.salesByEmployee.map((e) => ({ label: e.fullName, value: e.total, meta: `${e.txCount} tx` }))}
+                formatValue={(v) => formatMoney(v, currency)}
+              />
+              <HorizontalBarChart
+                title="Branch Performance Comparison"
+                accentClass="bg-indigo-500"
+                data={metrics.salesByBranch.map((b) => ({ label: b.branchName, value: b.total }))}
+                formatValue={(v) => formatMoney(v, currency)}
+              />
+              <ComparisonPairChart
+                title="Current Month vs Previous Month"
+                leftLabel="Current Month"
+                leftValue={metrics.monthlyComparison.currentMonth}
+                rightLabel="Previous Month"
+                rightValue={metrics.monthlyComparison.previousMonth}
+                formatValue={(v) => formatMoney(v, currency)}
+              />
+            </div>
+
+            {metrics.branchBreakdown && metrics.branchBreakdown.length > 0 && (
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto space-y-3">
+                <h3 className="text-sm font-semibold">Multi-Branch Separation & Performance Matrix</h3>
+                <table className="w-full text-xs text-left">
+                  <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
+                    <tr>
+                      <th className="py-2 pr-3">Branch</th>
+                      <th className="py-2 pr-3">City</th>
+                      <th className="py-2 pr-3">Revenue</th>
+                      <th className="py-2 pr-3">Expenses</th>
+                      <th className="py-2 pr-3">Inventory Value</th>
+                      <th className="py-2 pr-3">Rooms</th>
+                      <th className="py-2">Open Alerts</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-subtle)]">
+                    {metrics.branchBreakdown.map((br) => (
+                      <tr key={br.branchId} className="hover:bg-[var(--bg-elevated)]/40">
+                        <td className="py-2 pr-3 font-bold">
+                          <button type="button" onClick={() => setBranchFilter(br.branchId)} className="text-sky-400 hover:underline">
+                            {br.branchName}
+                          </button>
+                        </td>
+                        <td className="py-2 pr-3">{br.city}</td>
+                        <td className="py-2 pr-3 tabular-nums font-semibold text-emerald-400">{formatMoney(br.revenue, currency)}</td>
+                        <td className="py-2 pr-3 tabular-nums text-rose-400">{formatMoney(br.expenses, currency)}</td>
+                        <td className="py-2 pr-3 tabular-nums">{formatMoney(br.inventoryValue, currency)}</td>
+                        <td className="py-2 pr-3 tabular-nums">{br.roomsCount}</td>
+                        <td className={`py-2 tabular-nums font-bold ${br.openAlertsCount > 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                          {br.openAlertsCount}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* BRANCHES */}
+        {activeTab === 'branches' && (
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 text-xs">
+            <div className="lg:col-span-2 space-y-3">
+              {branches.map((b) => (
+                <div key={b.id} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex items-center justify-between">
+                  <div>
+                    <div className="font-bold text-sm">{b.name} ({b.code})</div>
+                    <div className="text-[var(--text-secondary)]">{b.address}, {b.city}</div>
+                    <div className="text-[11px] text-sky-400">Auto-Close Cutoff: {b.closing_time}</div>
+                  </div>
+                  <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 font-semibold">
+                    {b.is_active ? 'Active' : 'Inactive'}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const res = await fetch('/api/manager/branches', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(branchForm),
+                });
+                if (res.ok) {
+                  setBranchForm({ name: '', code: '', address: '', city: '', state: '', closingTime: '00:00' });
+                  setMsg('Branch created.');
+                  loadAll();
+                }
+              }}
+              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 h-fit"
+            >
+              <h3 className="text-sm font-semibold">Add New Branch</h3>
+              <input required placeholder="Branch Name" value={branchForm.name} onChange={(e) => setBranchForm((f) => ({ ...f, name: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              <input placeholder="Branch Code (e.g. ABJ-02)" value={branchForm.code} onChange={(e) => setBranchForm((f) => ({ ...f, code: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              <input required placeholder="Street Address" value={branchForm.address} onChange={(e) => setBranchForm((f) => ({ ...f, address: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              <input required placeholder="City" value={branchForm.city} onChange={(e) => setBranchForm((f) => ({ ...f, city: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              <div>
+                <label className="block text-[var(--text-secondary)] mb-1">Branch Closing Cutoff</label>
+                <input type="time" value={branchForm.closingTime} onChange={(e) => setBranchForm((f) => ({ ...f, closingTime: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              </div>
+              <button type="submit" className="w-full rounded-xl bg-sky-600 text-white py-2 font-semibold">
+                Create Branch
+              </button>
+            </form>
+          </div>
+        )}
+
+        {/* DEPARTMENTS */}
+        {activeTab === 'departments' && (
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 text-xs">
+            <div className="lg:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {departments.map((d) => (
+                <div key={d.id} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-col justify-between gap-2">
+                  <div>
+                    <div className="flex justify-between items-center">
+                      <span className="font-bold text-sm">{d.name}</span>
+                      <span className="px-2 py-0.5 rounded-md bg-[var(--bg-elevated)] uppercase text-[10px]">{d.type}</span>
+                    </div>
+                    <div className="text-[var(--text-secondary)]">{d.branch_name}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await fetch('/api/manager/departments', {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ id: d.id, isActive: !d.is_active }),
+                      });
+                      const json = await res.json();
+                      setMsg(res.ok ? 'Department status updated.' : json.error);
+                      loadAll();
+                    }}
+                    className={`w-fit px-2.5 py-1 rounded-lg border text-[11px] ${d.is_active ? 'border-rose-500/40 text-rose-400' : 'border-emerald-500/40 text-emerald-400'}`}
+                  >
+                    {d.is_active ? 'Deactivate Department' : 'Reactivate'}
+                  </button>
+                </div>
+              ))}
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const res = await fetch('/api/manager/departments', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(deptForm),
+                });
+                if (res.ok) {
+                  setDeptForm((d) => ({ ...d, name: '', description: '' }));
+                  setMsg('Department created.');
+                  loadAll();
+                }
+              }}
+              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 h-fit"
+            >
+              <h3 className="text-sm font-semibold">Create Department</h3>
+              <select value={deptForm.branchId} onChange={(e) => setDeptForm((d) => ({ ...d, branchId: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2">
+                {branches.map((b) => (
+                  <option key={b.id} value={b.id}>{b.name}</option>
+                ))}
+              </select>
+              <input required placeholder="Department Name (e.g. Spa & Wellness)" value={deptForm.name} onChange={(e) => setDeptForm((d) => ({ ...d, name: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              <select value={deptForm.type} onChange={(e) => setDeptForm((d) => ({ ...d, type: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2">
+                <option value="reception">Reception</option>
+                <option value="kitchen">Kitchen</option>
+                <option value="bar">Bar</option>
+                <option value="laundry">Laundry</option>
+                <option value="housekeeping">Housekeeping</option>
+                <option value="spa">Spa</option>
+                <option value="pool">Swimming Pool</option>
+                <option value="events">Event Centre</option>
+                <option value="room_service">Room Service</option>
+                <option value="security">Security</option>
+                <option value="maintenance">Maintenance</option>
+                <option value="custom">Custom Department</option>
+              </select>
+              <button type="submit" className="w-full rounded-xl bg-sky-600 text-white py-2 font-semibold">
+                Add Department
+              </button>
+            </form>
+          </div>
+        )}
+
+        {/* EMPLOYEES & PERFORMANCE TRACKING */}
+        {activeTab === 'employees' && (
+          <div className="space-y-6 text-xs">
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto space-y-3">
+              <h3 className="text-sm font-semibold">Employee Performance & Accountability Scorecard</h3>
+              <table className="w-full text-left">
+                <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
+                  <tr>
+                    <th className="py-2 pr-3">Employee</th>
+                    <th className="py-2 pr-3">Branch / Dept</th>
+                    <th className="py-2 pr-3">Orders Processed</th>
+                    <th className="py-2 pr-3">Transactions</th>
+                    <th className="py-2 pr-3">Sales Recorded</th>
+                    <th className="py-2 pr-3">Refunds</th>
+                    <th className="py-2">Discrepancies</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-subtle)]">
+                  {metrics.salesByEmployee.map((ep) => (
+                    <tr key={ep.userId}>
+                      <td className="py-2 pr-3">
+                        <div className="font-semibold">{ep.fullName}</div>
+                        <div className="text-[11px] uppercase text-[var(--text-secondary)]">{ep.role}</div>
+                      </td>
+                      <td className="py-2 pr-3">{ep.branchName} / {ep.departmentName}</td>
+                      <td className="py-2 pr-3 tabular-nums font-semibold">{ep.ordersProcessed}</td>
+                      <td className="py-2 pr-3 tabular-nums">{ep.txCount}</td>
+                      <td className="py-2 pr-3 tabular-nums font-bold text-emerald-400">{formatMoney(ep.total, currency)}</td>
+                      <td className="py-2 pr-3 tabular-nums text-amber-400">
+                        {ep.refundsCount} ({formatMoney(ep.refundsTotal, currency)})
+                      </td>
+                      <td className={`py-2 tabular-nums font-bold ${ep.discrepanciesCount > 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                        {ep.discrepanciesCount} ({formatMoney(ep.discrepanciesValue, currency)})
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <div className="lg:col-span-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto">
+                <h3 className="text-sm font-semibold mb-3">Individual Staff Accounts ({employees.length})</h3>
+              <table className="w-full text-left">
+                <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
+                  <tr>
+                    <th className="py-2 pr-3">Employee</th>
+                    <th className="py-2 pr-3">Role / Dept</th>
+                    <th className="py-2 pr-3">Status</th>
+                    <th className="py-2">Control</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-subtle)]">
+                  {employees.map((e) => (
+                    <tr key={String(e.id)}>
+                      <td className="py-2 pr-3">
+                        <div className="font-semibold">{String(e.full_name)}</div>
+                        <div className="text-[11px] text-[var(--text-secondary)]">{String(e.email)} • {String(e.employee_code)}</div>
+                      </td>
+                      <td className="py-2 pr-3">
+                        <div className="uppercase font-medium">{String(e.role)}</div>
+                        <div className="text-[11px] text-[var(--text-secondary)]">{String(e.department_name || 'All Departments')}</div>
+                      </td>
+                      <td className="py-2 pr-3">
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${e.status === 'active' ? 'bg-emerald-500/15 text-emerald-400' : 'bg-rose-500/15 text-rose-400'}`}>
+                          {String(e.status)}
+                        </span>
+                      </td>
+                      <td className="py-2">
+                        {e.role !== 'ceo' && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await fetch('/api/manager/employees', {
+                                method: 'PATCH',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ id: e.id, status: e.status === 'active' ? 'suspended' : 'active' }),
+                              });
+                              loadAll();
+                            }}
+                            className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)]"
+                          >
+                            {e.status === 'active' ? 'Suspend' : 'Reactivate'}
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const res = await fetch('/api/manager/employees', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ ...empForm, departmentId: empForm.departmentId || null }),
+                });
+                const json = await res.json();
+                setMsg(res.ok ? `Staff account created for ${json.fullName}` : json.error);
+                if (res.ok) {
+                  setEmpForm((f) => ({ ...f, fullName: '', email: '', phone: '', password: '' }));
+                  loadAll();
+                }
+              }}
+              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 h-fit"
+            >
+              <h3 className="text-sm font-semibold">Create Individual Staff Account</h3>
+              <input required placeholder="Full Name" value={empForm.fullName} onChange={(e) => setEmpForm((f) => ({ ...f, fullName: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              <input type="email" required placeholder="Unique Staff Email" value={empForm.email} onChange={(e) => setEmpForm((f) => ({ ...f, email: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              <input type="password" required minLength={6} placeholder="Initial Password (min 6)" value={empForm.password} onChange={(e) => setEmpForm((f) => ({ ...f, password: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              <select value={empForm.role} onChange={(e) => setEmpForm((f) => ({ ...f, role: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2">
+                <option value="receptionist">Receptionist</option>
+                <option value="kitchen">Kitchen Staff</option>
+                <option value="bar">Bar Attendant</option>
+                <option value="waiter">Waiter / Waitress</option>
+                <option value="cashier">Cashier</option>
+                <option value="housekeeping">Housekeeping / Laundry</option>
+                <option value="storekeeper">Storekeeper</option>
+                <option value="inventory_officer">Inventory Officer</option>
+                <option value="accountant">Accountant</option>
+                <option value="security">Security Personnel</option>
+                <option value="supervisor">Supervisor</option>
+                <option value="branch_manager">Branch Manager</option>
+                <option value="manager">General Manager</option>
+              </select>
+              <select value={empForm.branchId} onChange={(e) => setEmpForm((f) => ({ ...f, branchId: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2">
+                {branches.map((b) => (
+                  <option key={b.id} value={b.id}>{b.name}</option>
+                ))}
+              </select>
+              <select value={empForm.departmentId} onChange={(e) => setEmpForm((f) => ({ ...f, departmentId: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2">
+                <option value="">All Departments (Management)</option>
+                {departments.map((d) => (
+                  <option key={d.id} value={d.id}>{d.name} ({d.branch_name})</option>
+                ))}
+              </select>
+              <button type="submit" className="w-full rounded-xl bg-emerald-600 text-white py-2 font-semibold">
+                Create Employee Account
+              </button>
+            </form>
+            </div>
+          </div>
+        )}
+
+        {/* INVENTORY & ROOMS & QR */}
+        {activeTab === 'inventory' && (
+          <InventoryManagerPanel
+            currency={currency}
+            branchId={branchFilter}
+            branches={branches}
+            departments={departments}
+            employees={employees.map((e) => ({
+              user_id: String(e.user_id),
+              full_name: String(e.full_name),
+              role: String(e.role),
+            }))}
+            onChanged={loadAll}
+          />
+        )}
+
+        {/* CASHIERS & STOCK AUDITS */}
+        {activeTab === 'cashiers' && (
+          <CashiersAndStockAuditsPanel currency={currency} branchId={branchFilter} />
+        )}
+
+        {/* MANAGEMENT APPROVALS */}
+        {activeTab === 'approvals' && (
+          <ApprovalsManagerPanel currency={currency} branchId={branchFilter} onChanged={loadAll} />
+        )}
+
+        {/* SALES & ORDERS */}
+        {activeTab === 'sales' && (
+          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto">
+            <h3 className="text-sm font-semibold mb-3">Recent Master Orders</h3>
+            <table className="w-full text-xs text-left">
+              <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
+                <tr>
+                  <th className="py-2 pr-3">Order Ref</th>
+                  <th className="py-2 pr-3">Guest</th>
+                  <th className="py-2 pr-3">Branch</th>
+                  <th className="py-2 pr-3">Total / Paid</th>
+                  <th className="py-2">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-subtle)]">
+                {recentOrders.map((o) => (
+                  <tr key={String(o.id)}>
+                    <td className="py-2 pr-3 font-mono font-bold text-sky-400">{String(o.order_ref)}</td>
+                    <td className="py-2 pr-3">{String(o.customer_name)}</td>
+                    <td className="py-2 pr-3">{String(o.branch_name)}</td>
+                    <td className="py-2 pr-3 tabular-nums">
+                      {formatMoney(Number(o.amount_paid), currency)} / {formatMoney(Number(o.total_amount), currency)}
+                    </td>
+                    <td className="py-2 uppercase text-[11px]">{String(o.status)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {/* BOOKINGS */}
+        {activeTab === 'bookings' && (
+          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto">
+            <h3 className="text-sm font-semibold mb-3">Property Room Reservations</h3>
+            <table className="w-full text-xs text-left">
+              <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
+                <tr>
+                  <th className="py-2 pr-3">Booking Ref</th>
+                  <th className="py-2 pr-3">Guest</th>
+                  <th className="py-2 pr-3">Room / Branch</th>
+                  <th className="py-2 pr-3">Stay</th>
+                  <th className="py-2 pr-3">Total / Balance</th>
+                  <th className="py-2">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-subtle)]">
+                {recentBookings.map((b) => (
+                  <tr key={String(b.id)}>
+                    <td className="py-2 pr-3 font-mono font-bold text-sky-400">{String(b.booking_ref)}</td>
+                    <td className="py-2 pr-3">{String(b.guest_name)}</td>
+                    <td className="py-2 pr-3">Room {String(b.room_number)} ({String(b.branch_name)})</td>
+                    <td className="py-2 pr-3">{String(b.check_in_date)} → {String(b.check_out_date)}</td>
+                    <td className="py-2 pr-3 tabular-nums">
+                      {formatMoney(Number(b.total_amount), currency)} (Bal: {formatMoney(Number(b.balance_due), currency)})
+                    </td>
+                    <td className="py-2 uppercase text-[11px]">{String(b.status)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {/* EXPENSES & ACCOUNTING P&L */}
+        {activeTab === 'accounting' && (
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 text-xs">
+            <div className="lg:col-span-2 space-y-4">
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 grid grid-cols-2 sm:grid-cols-3 gap-4">
+                <div><div className="text-[var(--text-secondary)]">Total Sales Revenue</div><div className="text-base font-bold tabular-nums">{formatMoney(metrics.totalRevenue, currency)}</div></div>
+                <div><div className="text-[var(--text-secondary)]">Cost of Goods Sold (COGS)</div><div className="text-base font-bold tabular-nums text-amber-400">{formatMoney(metrics.cogs, currency)}</div></div>
+                <div><div className="text-[var(--text-secondary)]">Gross Profit</div><div className="text-base font-bold tabular-nums text-sky-400">{formatMoney(metrics.grossProfit, currency)}</div></div>
+                <div><div className="text-[var(--text-secondary)]">Operating Expenses</div><div className="text-base font-bold tabular-nums text-rose-400">{formatMoney(metrics.operatingExpenses, currency)}</div></div>
+                <div><div className="text-[var(--text-secondary)]">Net Profit</div><div className="text-base font-bold tabular-nums text-emerald-400">{formatMoney(metrics.netProfit, currency)}</div></div>
+                <div><div className="text-[var(--text-secondary)]">Payment Channels</div><div className="text-[11px] mt-1">{metrics.paymentReconciliation.map((p) => `${p.method}: ${formatMoney(p.total, currency)}`).join(' • ') || 'None'}</div></div>
+              </div>
+
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto">
+                <h3 className="text-sm font-semibold mb-3 flex items-center gap-2"><Wallet className="w-4 h-4 text-rose-400" /> Recorded Operating Expenses</h3>
+                <table className="w-full text-left">
+                  <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
+                    <tr><th className="py-2 pr-3">Date</th><th className="py-2 pr-3">Category</th><th className="py-2 pr-3">Description</th><th className="py-2">Amount</th></tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-subtle)]">
+                    {expenses.map((ex) => (
+                      <tr key={String(ex.id)}>
+                        <td className="py-2 pr-3">{String(ex.expense_date)}</td>
+                        <td className="py-2 pr-3 font-medium">{String(ex.category)}</td>
+                        <td className="py-2 pr-3">{String(ex.description)}</td>
+                        <td className="py-2 font-bold tabular-nums text-rose-400">{formatMoney(Number(ex.amount), currency)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const res = await fetch('/api/manager/expenses', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ ...expForm, amount: Number(expForm.amount) }),
+                });
+                if (res.ok) {
+                  setExpForm((f) => ({ ...f, description: '', amount: '' }));
+                  setMsg('Operating expense recorded.');
+                  loadAll();
+                }
+              }}
+              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 h-fit"
+            >
+              <h3 className="text-sm font-semibold flex items-center gap-2"><Receipt className="w-4 h-4 text-sky-400" /> Record Operating Expense</h3>
+              <select value={expForm.category} onChange={(e) => setExpForm((f) => ({ ...f, category: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2">
+                <option value="Utilities">Utilities / Power / Diesel</option>
+                <option value="Payroll">Staff Salaries & Wages</option>
+                <option value="Maintenance">Repairs & Maintenance</option>
+                <option value="Rent">Property Rent / Lease</option>
+                <option value="Marketing">Marketing & Promotions</option>
+                <option value="Supplies">General Supplies</option>
+              </select>
+              <input required placeholder="Expense Description" value={expForm.description} onChange={(e) => setExpForm((f) => ({ ...f, description: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              <input type="number" required min="1" step="0.01" placeholder="Amount" value={expForm.amount} onChange={(e) => setExpForm((f) => ({ ...f, amount: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              <button type="submit" className="w-full rounded-xl bg-rose-600 text-white py-2 font-semibold">
+                Log Expense
+              </button>
+            </form>
+          </div>
+        )}
+
+        {/* REPORTS */}
+        {activeTab === 'reports' && (
+          <ReportsPanel currency={currency} branches={branches} departments={departments} />
+        )}
+
+        {/* LOSS PREVENTION */}
+        {activeTab === 'loss-prevention' && <LossPreventionPanel currency={currency} branchId={branchFilter} />}
+
+        {/* PAYMENT SETTINGS */}
+        {activeTab === 'payment-settings' && <PaymentSettingsPanel branches={branches} onChanged={loadAll} />}
+
+        {/* SETTINGS */}
+        {activeTab === 'settings' && <SettingsPanel onSaved={loadAll} />}
+      </div>
+    </PortalShell>
+  );
+}

@@ -1,0 +1,331 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getDb, newId, withTransaction } from '@/lib/db/client';
+import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
+import { PERMISSIONS } from '@/lib/auth/permissions';
+import { recordAuditLog } from '@/lib/domain/audit';
+import {
+  disconnectGatewayConfig,
+  ensureDefaultBusinessPaymentMethods,
+  getManagerPaymentSettings,
+  PaymentMethodKey,
+  saveGatewayConfiguration,
+} from '@/lib/payments/business-config';
+import { GatewayProviderId } from '@/lib/payments/providers';
+import { generateRef, handleApiError } from '@/lib/utils/format';
+
+export async function GET(req: NextRequest) {
+  try {
+    const rawSession = await requireSession(req);
+    const session = requireManagementSession(rawSession);
+    requirePermission(session, PERMISSIONS.BUSINESS_SETTINGS_MANAGE);
+
+    const db = await getDb();
+    return NextResponse.json(await getManagerPaymentSettings(db, session.businessId));
+  } catch (err) {
+    return handleApiError(err);
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const rawSession = await requireSession(req);
+    const session = requireManagementSession(rawSession);
+    requirePermission(session, PERMISSIONS.BUSINESS_SETTINGS_MANAGE);
+
+    const body = await req.json();
+    const action = String(body.action || '');
+    const db = await getDb();
+
+    if (action === 'save_gateway') {
+      const provider = body.provider as GatewayProviderId;
+      if (provider !== 'paystack' && provider !== 'flutterwave') {
+        return NextResponse.json({ error: 'Unsupported payment gateway provider' }, { status: 400 });
+      }
+      const mode = body.mode === 'live' ? 'live' : 'test';
+      const validation = await saveGatewayConfiguration(db, {
+        businessId: session.businessId,
+        provider,
+        mode,
+        publicKey: String(body.publicKey || ''),
+        secretKey: body.secretKey ? String(body.secretKey) : undefined,
+        encryptionKey: body.encryptionKey ? String(body.encryptionKey) : undefined,
+        webhookSecret: body.webhookSecret ? String(body.webhookSecret) : undefined,
+        isEnabled: body.isEnabled !== false,
+        supportsVirtualAccounts: body.supportsVirtualAccounts !== undefined ? Boolean(body.supportsVirtualAccounts) : undefined,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+      });
+      return NextResponse.json({ ok: true, validation, settings: await getManagerPaymentSettings(db, session.businessId) });
+    }
+
+    if (action === 'disconnect_gateway') {
+      const provider = body.provider as GatewayProviderId;
+      if (provider !== 'paystack' && provider !== 'flutterwave') {
+        return NextResponse.json({ error: 'Unsupported payment gateway provider' }, { status: 400 });
+      }
+      await withTransaction((tx) =>
+        disconnectGatewayConfig(tx, {
+          businessId: session.businessId,
+          provider,
+          actorUserId: session.userId,
+          actorName: session.fullName,
+        })
+      );
+      return NextResponse.json({ ok: true, settings: await getManagerPaymentSettings(db, session.businessId) });
+    }
+
+    if (action === 'add_bank_account') {
+      const bankName = String(body.bankName || '').trim();
+      const accountName = String(body.accountName || '').trim();
+      const accountNumber = String(body.accountNumber || '').replace(/\s+/g, '').trim();
+      if (!bankName || !accountName || !/^\d{8,16}$/.test(accountNumber)) {
+        return NextResponse.json(
+          { error: 'Valid bank name, account name, and account number (8-16 digits) are required.' },
+          { status: 400 }
+        );
+      }
+      const purpose = (body.purpose || 'main') as 'main' | 'accommodation' | 'restaurant' | 'bar' | 'operational';
+      const accountType = (body.accountType || 'current') as 'current' | 'savings' | 'corporate' | 'domiciliary';
+      const currency = String(body.currency || 'NGN').trim().toUpperCase();
+      const branchId = body.branchId ? String(body.branchId) : null;
+      const isDefault = Boolean(body.isDefault);
+
+      const id = newId('bnk');
+      await withTransaction(async (tx) => {
+        const count = (
+          (await tx.prepare(`SELECT COUNT(*) AS cnt FROM business_bank_accounts WHERE business_id = ? AND is_active = 1`).get(
+            session.businessId
+          )) as { cnt: number }
+        ).cnt;
+        const shouldBeDefault = isDefault || count === 0;
+        if (shouldBeDefault) {
+          await tx.prepare(`UPDATE business_bank_accounts SET is_default = 0 WHERE business_id = ?`).run(session.businessId);
+        }
+        await tx
+          .prepare(
+            `INSERT INTO business_bank_accounts
+             (id, business_id, branch_id, bank_name, bank_code, account_name, account_number, account_type, currency, purpose, is_default, verification_status, verified_at, is_active, created_by_user_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified', datetime('now'), 1, ?)`
+          )
+          .run(
+            id,
+            session.businessId,
+            branchId,
+            bankName,
+            String(body.bankCode || ''),
+            accountName,
+            accountNumber,
+            accountType,
+            currency,
+            purpose,
+            shouldBeDefault ? 1 : 0,
+            session.userId
+          );
+        await recordAuditLog(tx, {
+          businessId: session.businessId,
+          branchId,
+          actorUserId: session.userId,
+          actorName: session.fullName,
+          action: 'bank_account_added',
+          entityType: 'business_bank_account',
+          entityId: id,
+          newValue: { bankName, accountName, accountNumberLast4: accountNumber.slice(-4), purpose, isDefault: shouldBeDefault },
+        });
+      });
+
+      return NextResponse.json({ ok: true, id, settings: await getManagerPaymentSettings(db, session.businessId) }, { status: 201 });
+    }
+
+    if (action === 'edit_bank_account') {
+      const id = String(body.id || '');
+      const existing = (await db
+        .prepare(`SELECT * FROM business_bank_accounts WHERE id = ? AND business_id = ?`)
+        .get(id, session.businessId)) as Record<string, unknown> | undefined;
+      if (!existing) return NextResponse.json({ error: 'Bank account not found' }, { status: 404 });
+
+      await withTransaction(async (tx) => {
+        await tx
+          .prepare(
+            `UPDATE business_bank_accounts SET
+               bank_name = COALESCE(?, bank_name),
+               account_name = COALESCE(?, account_name),
+               account_number = COALESCE(?, account_number),
+               account_type = COALESCE(?, account_type),
+               currency = COALESCE(?, currency),
+               purpose = COALESCE(?, purpose),
+               branch_id = COALESCE(?, branch_id),
+               updated_at = datetime('now')
+             WHERE id = ? AND business_id = ?`
+          )
+          .run(
+            body.bankName ?? null,
+            body.accountName ?? null,
+            body.accountNumber ?? null,
+            body.accountType ?? null,
+            body.currency ?? null,
+            body.purpose ?? null,
+            body.branchId ?? null,
+            id,
+            session.businessId
+          );
+        await recordAuditLog(tx, {
+          businessId: session.businessId,
+          actorUserId: session.userId,
+          actorName: session.fullName,
+          action: 'bank_account_updated',
+          entityType: 'business_bank_account',
+          entityId: id,
+          previousValue: { bankName: existing.bank_name, purpose: existing.purpose },
+          newValue: { bankName: body.bankName || existing.bank_name, purpose: body.purpose || existing.purpose },
+        });
+      });
+      return NextResponse.json({ ok: true, settings: await getManagerPaymentSettings(db, session.businessId) });
+    }
+
+    if (action === 'set_default_bank_account') {
+      const id = String(body.id || '');
+      const existing = (await db
+        .prepare(`SELECT * FROM business_bank_accounts WHERE id = ? AND business_id = ? AND is_active = 1`)
+        .get(id, session.businessId)) as Record<string, unknown> | undefined;
+      if (!existing) return NextResponse.json({ error: 'Active bank account not found' }, { status: 404 });
+
+      await withTransaction(async (tx) => {
+        await tx.prepare(`UPDATE business_bank_accounts SET is_default = 0 WHERE business_id = ?`).run(session.businessId);
+        await tx
+          .prepare(`UPDATE business_bank_accounts SET is_default = 1, updated_at = datetime('now') WHERE id = ? AND business_id = ?`)
+          .run(id, session.businessId);
+        await recordAuditLog(tx, {
+          businessId: session.businessId,
+          actorUserId: session.userId,
+          actorName: session.fullName,
+          action: 'default_bank_account_changed',
+          entityType: 'business_bank_account',
+          entityId: id,
+          newValue: { bankName: existing.bank_name, accountNumberLast4: String(existing.account_number).slice(-4) },
+        });
+      });
+      return NextResponse.json({ ok: true, settings: getManagerPaymentSettings(db, session.businessId) });
+    }
+
+    if (action === 'verify_bank_account') {
+      const id = String(body.id || '');
+      const existing = await db
+        .prepare(`SELECT * FROM business_bank_accounts WHERE id = ? AND business_id = ?`)
+        .get(id, session.businessId);
+      if (!existing) return NextResponse.json({ error: 'Bank account not found' }, { status: 404 });
+
+      await db
+        .prepare(
+          `UPDATE business_bank_accounts SET verification_status = 'verified', verified_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND business_id = ?`
+        )
+        .run(id, session.businessId);
+      return NextResponse.json({ ok: true, settings: await getManagerPaymentSettings(db, session.businessId) });
+    }
+
+    if (action === 'deactivate_bank_account') {
+      const id = String(body.id || '');
+      const existing = await db
+        .prepare(`SELECT * FROM business_bank_accounts WHERE id = ? AND business_id = ?`)
+        .get(id, session.businessId);
+      if (!existing) return NextResponse.json({ error: 'Bank account not found' }, { status: 404 });
+
+      await withTransaction(async (tx) => {
+        await tx
+          .prepare(
+            `UPDATE business_bank_accounts SET is_active = 0, is_default = 0, updated_at = datetime('now') WHERE id = ? AND business_id = ?`
+          )
+          .run(id, session.businessId);
+        await recordAuditLog(tx, {
+          businessId: session.businessId,
+          actorUserId: session.userId,
+          actorName: session.fullName,
+          action: 'bank_account_deactivated',
+          entityType: 'business_bank_account',
+          entityId: id,
+        });
+      });
+      return NextResponse.json({ ok: true, settings: await getManagerPaymentSettings(db, session.businessId) });
+    }
+
+    if (action === 'update_payment_method') {
+      const methodKey = body.methodKey as PaymentMethodKey;
+      const validKeys: PaymentMethodKey[] = [
+        'paystack',
+        'flutterwave',
+        'bank_transfer',
+        'virtual_account',
+        'cash',
+        'pos_card',
+        'charge_to_room',
+      ];
+      if (!validKeys.includes(methodKey)) {
+        return NextResponse.json({ error: 'Invalid payment method key' }, { status: 400 });
+      }
+      await withTransaction(async (tx) => {
+        await ensureDefaultBusinessPaymentMethods(tx, session.businessId);
+        await tx
+          .prepare(
+            `UPDATE business_payment_methods
+             SET is_enabled = ?,
+                 display_name = COALESCE(?, display_name),
+                 config_json = COALESCE(?, config_json),
+                 updated_at = datetime('now')
+             WHERE business_id = ? AND method_key = ?`
+          )
+          .run(
+            body.isEnabled ? 1 : 0,
+            body.displayName ?? null,
+            body.config ? JSON.stringify(body.config) : null,
+            session.businessId,
+            methodKey
+          );
+        if (methodKey === 'paystack' || methodKey === 'flutterwave') {
+          await tx
+            .prepare(
+              `UPDATE payment_provider_configs SET is_enabled = ?, updated_at = datetime('now') WHERE business_id = ? AND provider = ?`
+            )
+            .run(body.isEnabled ? 1 : 0, session.businessId, methodKey);
+        }
+        await recordAuditLog(tx, {
+          businessId: session.businessId,
+          actorUserId: session.userId,
+          actorName: session.fullName,
+          action: 'payment_method_toggled',
+          entityType: 'business_payment_method',
+          entityId: `${session.businessId}:${methodKey}`,
+          newValue: { methodKey, isEnabled: Boolean(body.isEnabled) },
+        });
+      });
+      return NextResponse.json({ ok: true, settings: await getManagerPaymentSettings(db, session.businessId) });
+    }
+
+    if (action === 'record_platform_subscription') {
+      const id = newId('sub');
+      const invoiceRef = generateRef('SUB');
+      await db
+        .prepare(
+          `INSERT INTO platform_subscription_ledger (id, invoice_ref, business_id, plan_name, billing_period, amount, currency, status, payment_ref)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'paid', ?)`
+        )
+        .run(
+          id,
+          invoiceRef,
+          session.businessId,
+          String(body.planName || 'Hospitality OS Commercial SaaS'),
+          String(body.billingPeriod || 'monthly'),
+          Number(body.amount || 0),
+          String(body.currency || 'NGN'),
+          generateRef('PLT')
+        );
+      return NextResponse.json({ ok: true, invoiceRef, settings: await getManagerPaymentSettings(db, session.businessId) }, { status: 201 });
+    }
+
+    return NextResponse.json({ error: 'Unknown payment settings action' }, { status: 400 });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}
+
+export async function PATCH(req: NextRequest) {
+  return POST(req);
+}

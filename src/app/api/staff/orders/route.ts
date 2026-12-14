@@ -1,0 +1,55 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getDb, withTransaction } from '@/lib/db/client';
+import {
+  assertDepartmentAccessOrAlert,
+  hasPermission,
+  requirePermission,
+  requireSession,
+  requireTenantStaffSession,
+} from '@/lib/auth/session';
+import { PERMISSIONS } from '@/lib/auth/permissions';
+import { createAndRouteOrder } from '@/lib/domain/orders';
+import { handleApiError } from '@/lib/utils/format';
+
+export async function POST(req: NextRequest) {
+  try {
+    const rawSession = await requireSession(req);
+    const session = requireTenantStaffSession(rawSession);
+    requirePermission(session, PERMISSIONS.POS_ORDERS_MANAGE);
+
+    const body = await req.json();
+    const branchId = String(body.branchId || session.branchId || '');
+    const departmentId = String(body.departmentId || session.departmentId || '');
+    if (departmentId) {
+      await assertDepartmentAccessOrAlert(session, departmentId, 'create POS order');
+    }
+
+    const discountAmount = Number(body.discountAmount || 0);
+    const isDiscountAuthorized = hasPermission(session, PERMISSIONS.POS_DISCOUNT_APPLY);
+
+    const result = await withTransaction((tx) =>
+      createAndRouteOrder(tx, {
+        businessId: session.businessId,
+        branchId,
+        customerId: body.customerId || null,
+        customerName: String(body.customerName || 'Walk-in Guest'),
+        orderType: body.orderType || 'dine_in',
+        tableId: body.tableId || null,
+        roomId: body.roomId || null,
+        tableOrRoomLabel: String(body.tableOrRoomLabel || ''),
+        specialInstructions: String(body.specialInstructions || ''),
+        items: body.items || [],
+        discountAmount,
+        payments: body.payments || [],
+        createdByUserId: session.userId,
+        createdByName: session.fullName,
+        clientTxId: body.clientTxId || null,
+        isStaffDiscountAuthorized: isDiscountAuthorized,
+      })
+    );
+
+    return NextResponse.json(result, { status: 201 });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}

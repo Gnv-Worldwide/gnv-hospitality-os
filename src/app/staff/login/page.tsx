@@ -1,0 +1,106 @@
+'use client';
+
+import React, { useState } from 'react';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { ShieldCheck, Lock, Mail } from 'lucide-react';
+
+export default function StaffLoginPage() {
+  const router = useRouter();
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setLoading(true);
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password, portal: 'staff' }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || 'Authentication failed');
+        return;
+      }
+      router.push(data.redirectTo || '/staff');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[var(--bg-app)] flex items-center justify-center p-4">
+      <div className="w-full max-w-md rounded-3xl border border-sky-500/30 bg-[var(--bg-surface)] p-7 space-y-6 shadow-2xl">
+        <div className="space-y-2">
+          <div className="inline-flex items-center gap-2 rounded-full bg-emerald-500/15 border border-emerald-500/30 px-3 py-1 text-[11px] text-emerald-400 font-semibold">
+            <ShieldCheck className="w-3.5 h-3.5" /> Individual Employee Portal
+          </div>
+          <h1 className="text-2xl font-bold tracking-tight">Staff & Operations Sign In</h1>
+          <p className="text-xs text-[var(--text-secondary)]">
+            Sign in with your personal employee credentials. All actions are logged to your individual account.
+          </p>
+        </div>
+
+        {error && (
+          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-400">
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="space-y-4 text-sm">
+          <div>
+            <label className="block text-xs text-[var(--text-secondary)] mb-1">Staff Email</label>
+            <div className="relative">
+              <Mail className="w-4 h-4 text-[var(--text-secondary)] absolute left-3 top-3" />
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="employee@property.com"
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] pl-9 pr-3 py-2.5"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs text-[var(--text-secondary)] mb-1">Password</label>
+            <div className="relative">
+              <Lock className="w-4 h-4 text-[var(--text-secondary)] absolute left-3 top-3" />
+              <input
+                type="password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] pl-9 pr-3 py-2.5"
+              />
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white py-2.5 font-semibold disabled:opacity-50"
+          >
+            {loading ? 'Verifying Credentials...' : 'Enter Department Dashboard'}
+          </button>
+        </form>
+
+        <div className="flex justify-between text-xs text-[var(--text-secondary)] pt-2 border-t border-[var(--border-subtle)]">
+          <Link href="/" className="hover:underline">
+            ← Home
+          </Link>
+          <Link href="/forgot-password" className="text-sky-400 hover:underline">
+            Reset Password
+          </Link>
+        </div>
+      </div>
+    </div>
+  );
+}
