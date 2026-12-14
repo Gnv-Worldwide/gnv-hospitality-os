@@ -11,7 +11,7 @@ export function HorizontalBarChart({
 }: {
   title: string;
   subtitle?: string;
-  data: Array<{ label: string; value: number; meta?: string }>;
+  data: Array<{ id?: string; label: string; value: number; meta?: string }>;
   formatValue: (v: number) => string;
   accentClass?: string;
 }) {
@@ -26,10 +26,10 @@ export function HorizontalBarChart({
         <div className="py-8 text-center text-xs text-[var(--text-secondary)]">No recorded data yet.</div>
       ) : (
         <div className="space-y-3">
-          {data.map((item) => {
+          {data.map((item, index) => {
             const pct = Math.max(2, Math.min(100, (item.value / max) * 100));
             return (
-              <div key={item.label} className="space-y-1">
+              <div key={item.id ?? `${item.label}-${index}`} className="space-y-1">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-medium truncate pr-2">
                     {item.label}

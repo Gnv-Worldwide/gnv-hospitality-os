@@ -269,19 +269,19 @@ export default function ManagerPortalPage() {
               />
               <HorizontalBarChart
                 title="Sales by Department"
-                data={metrics.salesByDepartment.map((d) => ({ label: d.departmentName, value: d.total, meta: d.departmentType }))}
+                data={metrics.salesByDepartment.map((d) => ({ id: d.departmentId, label: d.departmentName, value: d.total, meta: d.departmentType }))}
                 formatValue={(v) => formatMoney(v, currency)}
               />
               <HorizontalBarChart
                 title="Employee Sales Performance"
                 accentClass="bg-emerald-500"
-                data={metrics.salesByEmployee.map((e) => ({ label: e.fullName, value: e.total, meta: `${e.txCount} tx` }))}
+                data={metrics.salesByEmployee.map((e) => ({ id: e.userId, label: e.fullName, value: e.total, meta: `${e.txCount} tx` }))}
                 formatValue={(v) => formatMoney(v, currency)}
               />
               <HorizontalBarChart
                 title="Branch Performance Comparison"
                 accentClass="bg-indigo-500"
-                data={metrics.salesByBranch.map((b) => ({ label: b.branchName, value: b.total }))}
+                data={metrics.salesByBranch.map((b) => ({ id: b.branchId, label: b.branchName, value: b.total }))}
                 formatValue={(v) => formatMoney(v, currency)}
               />
               <ComparisonPairChart
