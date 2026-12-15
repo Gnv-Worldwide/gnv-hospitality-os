@@ -16,12 +16,12 @@ export default function HomePage() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
           <Link href="/" className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl bg-sky-500/20 border border-sky-400/40 flex items-center justify-center font-bold text-sky-400">
-              H
+              G
             </div>
             <div>
-              <span className="font-bold tracking-tight text-base">HOSPITALITY OS</span>
+              <span className="font-bold tracking-tight text-base">GNV HOSPITALITY</span>
               <span className="hidden sm:inline-block ml-2 text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
-                Multi-Tenant SaaS
+                GNV Worldwide SaaS
               </span>
             </div>
           </Link>

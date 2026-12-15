@@ -9,6 +9,7 @@ import {
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { createReservation } from '@/lib/domain/reservations';
 import { findTenantCustomers, registerPropertyCustomer } from '@/lib/domain/customers';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError, safeJsonParse } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -94,6 +95,7 @@ export async function POST(req: NextRequest) {
 
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const room = (await db.prepare(`SELECT business_id, branch_id FROM rooms WHERE id = ?`).get(String(body.roomId || ''))) as
       | { business_id: string; branch_id: string }
       | undefined;

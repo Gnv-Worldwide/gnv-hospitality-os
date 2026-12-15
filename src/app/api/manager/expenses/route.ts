@@ -3,6 +3,8 @@ import { getDb, newId } from '@/lib/db/client';
 import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { SAAS_FEATURES } from '@/lib/saas/plans';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError, roundMoney } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -41,6 +43,9 @@ export async function POST(req: NextRequest) {
     const amount = roundMoney(Number(body.amount || 0));
     const description = String(body.description || '').trim();
     const category = String(body.category || 'Operations').trim();
+    await assertSubscriptionAccess(await getDb(), session.businessId, {
+      feature: SAAS_FEATURES.EXPENSE_MANAGEMENT,
+    });
     if (amount <= 0 || !description) {
       return NextResponse.json({ error: 'Valid expense amount and description required' }, { status: 400 });
     }

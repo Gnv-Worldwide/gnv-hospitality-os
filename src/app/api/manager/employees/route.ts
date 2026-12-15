@@ -5,6 +5,7 @@ import { ROLE_DEFAULT_PERMISSIONS, StaffRole } from '@/lib/auth/permissions';
 import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError, safeJsonParse } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -62,6 +63,7 @@ export async function POST(req: NextRequest) {
     }
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId, { checkStaffLimit: true });
     const existing = await db.prepare(`SELECT id FROM users WHERE LOWER(email) = ?`).get(email);
     if (existing) {
       return NextResponse.json(
@@ -139,6 +141,11 @@ export async function PATCH(req: NextRequest) {
 
     if (!existing) {
       return NextResponse.json({ error: 'Employee not found' }, { status: 404 });
+    }
+    if (body.status === 'active' && String(existing.status) !== 'active') {
+      await assertSubscriptionAccess(db, session.businessId, { checkStaffLimit: true });
+    } else {
+      await assertSubscriptionAccess(db, session.businessId);
     }
 
     await withTransaction(async (tx) => {

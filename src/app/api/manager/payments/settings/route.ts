@@ -11,6 +11,8 @@ import {
   saveGatewayConfiguration,
 } from '@/lib/payments/business-config';
 import { GatewayProviderId } from '@/lib/payments/providers';
+import { SAAS_FEATURES } from '@/lib/saas/plans';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { generateRef, handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -35,6 +37,9 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const action = String(body.action || '');
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId, {
+      feature: SAAS_FEATURES.PAYMENT_INTEGRATIONS,
+    });
 
     if (action === 'save_gateway') {
       const provider = body.provider as GatewayProviderId;

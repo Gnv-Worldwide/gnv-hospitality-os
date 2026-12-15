@@ -1,0 +1,1264 @@
+import crypto from 'node:crypto';
+import type { DbClient } from '@/lib/db/client';
+import { newId, nowIso, withTransaction } from '@/lib/db/client';
+import { AuthError } from '@/lib/auth/errors';
+import { recordAuditLog } from '@/lib/domain/audit';
+import { getPaymentGatewayAdapter } from '@/lib/payments/providers';
+import { DomainError, generateRef, safeJsonParse } from '@/lib/utils/format';
+import { issueOrUpdateLicenceForSubscription, LicenceStatus } from './licensing';
+import { dispatchSubscriptionNotification } from './notifications';
+import {
+  ensureDefaultSubscriptionPlans,
+  evaluatePromoCode,
+  getSubscriptionPlanByCodeOrId,
+  SaasFeatureKey,
+} from './plans';
+
+export type SubscriptionStatus =
+  | 'pending_payment'
+  | 'active'
+  | 'expiring_soon'
+  | 'grace_period'
+  | 'expired'
+  | 'suspended'
+  | 'cancelled';
+
+export interface PlatformBankConfig {
+  companyName: string;
+  bankName: string;
+  accountName: string;
+  accountNumber: string;
+  instructions: string;
+  supportEmail: string;
+  supportPhone: string;
+  defaultGraceDays: number;
+}
+
+const DEFAULT_PLATFORM_SETTINGS: PlatformBankConfig = {
+  companyName: 'GNV Worldwide Ltd.',
+  bankName: process.env.GNV_BANK_NAME || 'Configure GNV Bank Name in Super Admin',
+  accountName: process.env.GNV_BANK_ACCOUNT_NAME || 'GNV Worldwide Hospitality Ltd.',
+  accountNumber: process.env.GNV_BANK_ACCOUNT_NUMBER || '0000000000',
+  instructions:
+    'Transfer the exact annual invoice total to GNV Worldwide and include your Payment Reference. Upload or submit your transfer reference below for Super Admin verification.',
+  supportEmail: process.env.GNV_SUPPORT_EMAIL || 'billing@gnvworldwide.com',
+  supportPhone: process.env.GNV_SUPPORT_PHONE || '+234 800 GNV CARE',
+  defaultGraceDays: 7,
+};
+
+/**
+ * Adds whole calendar years while preserving valid leap-day behavior
+ * (e.g. 2028-02-29 + 1 year => 2029-02-28 rather than overflowing to March 1).
+ */
+export function addCalendarYears(baseDate: Date | string, years = 1): Date {
+  const d = typeof baseDate === 'string' ? new Date(baseDate) : new Date(baseDate.getTime());
+  const targetYear = d.getUTCFullYear() + years;
+  const month = d.getUTCMonth();
+  const day = d.getUTCDate();
+  const candidate = new Date(Date.UTC(targetYear, month, day, d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds()));
+  if (candidate.getUTCMonth() !== month) {
+    // Leap day overflow (Feb 29 -> Mar 1): step back to last day of target month (Feb 28)
+    return new Date(Date.UTC(targetYear, month + 1, 0, d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds()));
+  }
+  return candidate;
+}
+
+export function addDays(baseDate: Date | string, days: number): Date {
+  const d = typeof baseDate === 'string' ? new Date(baseDate) : new Date(baseDate.getTime());
+  return new Date(d.getTime() + days * 86_400_000);
+}
+
+export async function getPlatformBankConfig(db: DbClient): Promise<PlatformBankConfig> {
+  const row = (await db
+    .prepare(`SELECT value_json FROM platform_settings WHERE key = 'gnv_billing_config'`)
+    .get()) as { value_json: string } | undefined;
+  const saved = row ? safeJsonParse<Partial<PlatformBankConfig>>(row.value_json, {}) : {};
+  return { ...DEFAULT_PLATFORM_SETTINGS, ...saved };
+}
+
+export async function updatePlatformBankConfig(
+  db: DbClient,
+  config: Partial<PlatformBankConfig>,
+  actorUserId: string,
+  actorName: string
+): Promise<PlatformBankConfig> {
+  const current = await getPlatformBankConfig(db);
+  const next: PlatformBankConfig = {
+    companyName: String(config.companyName ?? current.companyName).trim(),
+    bankName: String(config.bankName ?? current.bankName).trim(),
+    accountName: String(config.accountName ?? current.accountName).trim(),
+    accountNumber: String(config.accountNumber ?? current.accountNumber).trim(),
+    instructions: String(config.instructions ?? current.instructions).trim(),
+    supportEmail: String(config.supportEmail ?? current.supportEmail).trim(),
+    supportPhone: String(config.supportPhone ?? current.supportPhone).trim(),
+    defaultGraceDays: Math.max(0, Math.min(30, Number(config.defaultGraceDays ?? current.defaultGraceDays))),
+  };
+  const now = nowIso();
+  const existing = await db.prepare(`SELECT key FROM platform_settings WHERE key = 'gnv_billing_config'`).get();
+  if (existing) {
+    await db
+      .prepare(`UPDATE platform_settings SET value_json = ?, updated_by_user_id = ?, updated_at = ? WHERE key = 'gnv_billing_config'`)
+      .run(JSON.stringify(next), actorUserId, now);
+  } else {
+    await db
+      .prepare(`INSERT INTO platform_settings (key, value_json, updated_by_user_id, updated_at) VALUES ('gnv_billing_config', ?, ?, ?)`)
+      .run(JSON.stringify(next), actorUserId, now);
+  }
+
+  await recordAuditLog(db, {
+    businessId: null,
+    actorUserId,
+    actorName,
+    action: 'platform_billing_settings_updated',
+    entityType: 'platform_settings',
+    entityId: 'gnv_billing_config',
+    previousValue: current,
+    newValue: next,
+  });
+
+  return next;
+}
+
+export function getPlatformGatewayPublicStatus() {
+  const paystackSecret = process.env.GNV_PAYSTACK_SECRET_KEY || process.env.PAYSTACK_SECRET_KEY || '';
+  const paystackPublic = process.env.GNV_PAYSTACK_PUBLIC_KEY || process.env.NEXT_PUBLIC_GNV_PAYSTACK_PUBLIC_KEY || '';
+  const flwSecret = process.env.GNV_FLUTTERWAVE_SECRET_KEY || process.env.FLUTTERWAVE_SECRET_KEY || '';
+  const flwPublic = process.env.GNV_FLUTTERWAVE_PUBLIC_KEY || process.env.NEXT_PUBLIC_GNV_FLUTTERWAVE_PUBLIC_KEY || '';
+  return {
+    paystack: {
+      configuredLive: Boolean(paystackSecret && !paystackSecret.includes('demo')),
+      mode: paystackSecret.startsWith('sk_live_') ? 'live' : 'test',
+      publicKey: paystackPublic,
+    },
+    flutterwave: {
+      configuredLive: Boolean(flwSecret && !flwSecret.includes('demo')),
+      mode: flwSecret.includes('FLWSECK-') && !flwSecret.includes('_TEST') ? 'live' : 'test',
+      publicKey: flwPublic,
+    },
+  };
+}
+
+export const ONBOARDING_CHECKLIST_DEFINITION: Array<{
+  stepKey: string;
+  title: string;
+  tab: string;
+}> = [
+  { stepKey: 'profile', title: 'Business Profile & Branding Setup', tab: 'settings' },
+  { stepKey: 'subscription', title: 'GNV Subscription & Licence Activation', tab: 'subscription' },
+  { stepKey: 'payment_config', title: 'Customer Payment Gateway & Bank Account Setup', tab: 'payment-settings' },
+  { stepKey: 'catalog_rooms', title: 'Rooms, Tables & Product Catalog Setup', tab: 'inventory' },
+  { stepKey: 'staff', title: 'Staff Accounts & Role Assignment', tab: 'employees' },
+  { stepKey: 'departments', title: 'Department Structure Configuration', tab: 'departments' },
+  { stepKey: 'operations', title: 'Operational Cutoff, Shifts & Loss Prevention', tab: 'cashiers' },
+  { stepKey: 'customer_portal', title: 'Public Storefront & QR Ordering Readiness', tab: 'inventory' },
+];
+
+export async function initializeOnboardingChecklist(db: DbClient, businessId: string): Promise<void> {
+  const existing = (await db
+    .prepare(`SELECT step_key FROM business_onboarding_steps WHERE business_id = ?`)
+    .all(businessId)) as Array<{ step_key: string }>;
+  const existingSet = new Set(existing.map((r) => r.step_key));
+  for (const step of ONBOARDING_CHECKLIST_DEFINITION) {
+    if (!existingSet.has(step.stepKey)) {
+      await db
+        .prepare(
+          `INSERT INTO business_onboarding_steps (id, business_id, step_key, title, is_completed)
+           VALUES (?, ?, ?, ?, 0)`
+        )
+        .run(newId('obd'), businessId, step.stepKey, step.title);
+    }
+  }
+}
+
+export async function computeOnboardingProgress(db: DbClient, businessId: string) {
+  await initializeOnboardingChecklist(db, businessId);
+  const [profile, sub, payCfg, banks, rooms, products, staff, depts, shifts, savedSteps] = await Promise.all([
+    db.prepare(`SELECT description, phone, email FROM business_profiles WHERE business_id = ?`).get(businessId) as Promise<Record<string, unknown> | undefined>,
+    db.prepare(`SELECT status, is_trial FROM subscriptions WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`).get(businessId) as Promise<{ status: string; is_trial: number } | undefined>,
+    db.prepare(`SELECT COUNT(*) AS cnt FROM payment_provider_configs WHERE business_id = ? AND is_enabled = 1`).get(businessId) as Promise<{ cnt: number }>,
+    db.prepare(`SELECT COUNT(*) AS cnt FROM business_bank_accounts WHERE business_id = ? AND is_active = 1`).get(businessId) as Promise<{ cnt: number }>,
+    db.prepare(`SELECT COUNT(*) AS cnt FROM rooms WHERE business_id = ?`).get(businessId) as Promise<{ cnt: number }>,
+    db.prepare(`SELECT COUNT(*) AS cnt FROM products WHERE business_id = ? AND is_active = 1`).get(businessId) as Promise<{ cnt: number }>,
+    db.prepare(`SELECT COUNT(*) AS cnt FROM employees WHERE business_id = ? AND status = 'active'`).get(businessId) as Promise<{ cnt: number }>,
+    db.prepare(`SELECT COUNT(*) AS cnt FROM departments WHERE business_id = ? AND is_active = 1`).get(businessId) as Promise<{ cnt: number }>,
+    db.prepare(`SELECT COUNT(*) AS cnt FROM shifts WHERE business_id = ?`).get(businessId) as Promise<{ cnt: number }>,
+    db.prepare(`SELECT step_key, is_completed, completed_at FROM business_onboarding_steps WHERE business_id = ?`).all(businessId) as Promise<Array<{ step_key: string; is_completed: number; completed_at: string | null }>>,
+  ]);
+
+  const savedMap = new Map(savedSteps.map((s) => [s.step_key, s]));
+  const subActive = Boolean(sub && ['active', 'expiring_soon', 'grace_period'].includes(sub.status));
+
+  const autoCompleted: Record<string, boolean> = {
+    profile: Boolean(profile && (String(profile.phone || '').trim() || String(profile.description || '').trim())),
+    subscription: subActive,
+    payment_config: Number(payCfg.cnt) > 0 || Number(banks.cnt) > 0,
+    catalog_rooms: Number(rooms.cnt) > 0 || Number(products.cnt) > 0,
+    staff: Number(staff.cnt) > 1,
+    departments: Number(depts.cnt) >= 1,
+    operations: Number(shifts.cnt) > 0,
+    customer_portal: Number(products.cnt) > 0 || Number(rooms.cnt) > 0,
+  };
+
+  const steps = ONBOARDING_CHECKLIST_DEFINITION.map((def) => {
+    const manual = savedMap.get(def.stepKey);
+    const completed = Boolean(autoCompleted[def.stepKey] || Number(manual?.is_completed || 0) === 1);
+    return {
+      stepKey: def.stepKey,
+      title: def.title,
+      tab: def.tab,
+      completed,
+      completedAt: manual?.completed_at || null,
+    };
+  });
+
+  const completedCount = steps.filter((s) => s.completed).length;
+  return {
+    steps,
+    completedCount,
+    totalCount: steps.length,
+    percent: Math.round((completedCount / steps.length) * 100),
+  };
+}
+
+/**
+ * Backfills legacy or pre-migration businesses safely so existing accounts and tests remain operational.
+ */
+export async function ensureBusinessSubscriptionInitialized(
+  db: DbClient,
+  businessId: string
+): Promise<Record<string, unknown>> {
+  await ensureDefaultSubscriptionPlans(db);
+  const existing = (await db
+    .prepare(`SELECT * FROM subscriptions WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`)
+    .get(businessId)) as Record<string, unknown> | undefined;
+  if (existing) return existing;
+
+  const plan = (await getSubscriptionPlanByCodeOrId(db, 'enterprise'))!;
+  const now = new Date();
+  const startsAt = now.toISOString();
+  const expiresAt = addCalendarYears(now, 1).toISOString();
+  const graceEndsAt = addDays(expiresAt, 7).toISOString();
+  const subId = newId('sub');
+
+  await db
+    .prepare(
+      `INSERT INTO subscriptions
+       (id, business_id, plan_id, plan_code, plan_name, status, is_trial, annual_price, currency,
+        max_staff, max_branches, features_json, starts_at, expires_at, grace_period_days, grace_ends_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?, ?, ?, 7, ?, ?, ?)`
+    )
+    .run(
+      subId,
+      businessId,
+      plan.id,
+      plan.code,
+      plan.name,
+      plan.annualPrice,
+      plan.currency,
+      plan.maxStaff,
+      plan.maxBranches,
+      JSON.stringify(plan.features),
+      startsAt,
+      expiresAt,
+      graceEndsAt,
+      startsAt,
+      startsAt
+    );
+
+  await issueOrUpdateLicenceForSubscription(db, {
+    businessId,
+    subscriptionId: subId,
+    planName: plan.name,
+    expiresAt,
+    status: 'active',
+    authorizedStaff: plan.maxStaff,
+    authorizedBranches: plan.maxBranches,
+    features: plan.features,
+    notes: 'Provisioned during platform SaaS migration baseline',
+  });
+
+  await initializeOnboardingChecklist(db, businessId);
+  return (await db.prepare(`SELECT * FROM subscriptions WHERE id = ?`).get(subId)) as Record<string, unknown>;
+}
+
+/**
+ * Creates initial subscription + invoice upon business registration.
+ * If planCode is supplied, creates a pending_payment subscription + annual invoice requiring payment verification.
+ * If activateTrial is true (legacy headless registration / GNV trial), grants a 14-day Enterprise trial.
+ */
+export async function setupSubscriptionOnBusinessRegistration(
+  db: DbClient,
+  params: {
+    businessId: string;
+    businessName: string;
+    planCode?: string;
+    promoCode?: string;
+    activateTrial?: boolean;
+    actorUserId: string;
+  }
+) {
+  await ensureDefaultSubscriptionPlans(db);
+  await initializeOnboardingChecklist(db, params.businessId);
+
+  const chosenCode = params.planCode?.trim() || (params.activateTrial ? 'enterprise' : 'essential');
+  const plan = await getSubscriptionPlanByCodeOrId(db, chosenCode);
+  if (!plan) {
+    throw new DomainError(`Subscription plan "${chosenCode}" not found.`, 404);
+  }
+
+  const now = new Date();
+  const nowStr = now.toISOString();
+  const subId = newId('sub');
+
+  if (params.activateTrial) {
+    const trialExpires = addDays(now, 14).toISOString();
+    const graceEnds = addDays(trialExpires, 7).toISOString();
+
+    await db
+      .prepare(
+        `INSERT INTO subscriptions
+         (id, business_id, plan_id, plan_code, plan_name, status, is_trial, annual_price, currency,
+          max_staff, max_branches, features_json, starts_at, expires_at, grace_period_days, grace_ends_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?, ?, 7, ?, ?, ?)`
+      )
+      .run(
+        subId,
+        params.businessId,
+        plan.id,
+        plan.code,
+        `${plan.name} (14-Day Trial)`,
+        plan.effectiveAnnualPrice,
+        plan.currency,
+        plan.maxStaff,
+        plan.maxBranches,
+        JSON.stringify(plan.features),
+        nowStr,
+        trialExpires,
+        graceEnds,
+        nowStr,
+        nowStr
+      );
+
+    const lic = await issueOrUpdateLicenceForSubscription(db, {
+      businessId: params.businessId,
+      subscriptionId: subId,
+      planName: `${plan.name} (14-Day Trial)`,
+      expiresAt: trialExpires,
+      status: 'active',
+      authorizedStaff: plan.maxStaff,
+      authorizedBranches: plan.maxBranches,
+      features: plan.features,
+      issuedByUserId: params.actorUserId,
+      notes: 'Complimentary 14-day onboarding trial licence',
+    });
+
+    await dispatchSubscriptionNotification(db, {
+      businessId: params.businessId,
+      subscriptionId: subId,
+      milestone: 'registration',
+      title: `Welcome to GNV Hospitality Management — ${params.businessName}`,
+      message: `Your 14-day onboarding trial (${lic.licenceNumber}) is active. Complete your subscription plan activation before ${trialExpires.slice(0, 10)}.`,
+      notifyPlatformAdmins: true,
+      adminTitle: `New Hospitality Business Registered: ${params.businessName}`,
+      adminMessage: `${params.businessName} registered on a 14-day onboarding trial (${plan.name}).`,
+    });
+
+    return {
+      subscriptionId: subId,
+      status: 'active' as SubscriptionStatus,
+      licenceNumber: lic.licenceNumber,
+      invoice: null,
+      requiresPayment: false,
+    };
+  }
+
+  // Standard paid plan registration -> Pending activation + generated annual invoice
+  const promo = await evaluatePromoCode(db, {
+    promoCode: params.promoCode,
+    planCode: plan.code,
+    baseAmount: plan.effectiveAnnualPrice,
+  });
+
+  await db
+    .prepare(
+      `INSERT INTO subscriptions
+       (id, business_id, plan_id, plan_code, plan_name, status, is_trial, annual_price, currency,
+        max_staff, max_branches, features_json, starts_at, expires_at, grace_period_days, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'pending_payment', 0, ?, ?, ?, ?, ?, NULL, NULL, 7, ?, ?)`
+    )
+    .run(
+      subId,
+      params.businessId,
+      plan.id,
+      plan.code,
+      plan.name,
+      promo.finalAmount,
+      plan.currency,
+      plan.maxStaff,
+      plan.maxBranches,
+      JSON.stringify(plan.features),
+      nowStr,
+      nowStr
+    );
+
+  const lic = await issueOrUpdateLicenceForSubscription(db, {
+    businessId: params.businessId,
+    subscriptionId: subId,
+    planName: plan.name,
+    expiresAt: null,
+    status: 'pending',
+    authorizedStaff: plan.maxStaff,
+    authorizedBranches: plan.maxBranches,
+    features: plan.features,
+    issuedByUserId: params.actorUserId,
+    notes: 'Pending initial subscription payment verification',
+  });
+
+  const invoiceId = newId('inv');
+  const invoiceNumber = generateRef('GNV-INV');
+  await db
+    .prepare(
+      `INSERT INTO subscription_invoices
+       (id, invoice_number, business_id, subscription_id, plan_id, plan_name, billing_action,
+        subtotal_amount, discount_amount, promo_code, total_amount, currency, status, due_date, notes, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'initial', ?, ?, ?, ?, ?, 'unpaid', ?, ?, ?)`
+    )
+    .run(
+      invoiceId,
+      invoiceNumber,
+      params.businessId,
+      subId,
+      plan.id,
+      plan.name,
+      plan.effectiveAnnualPrice,
+      promo.discountAmount,
+      promo.promoCode,
+      promo.finalAmount,
+      plan.currency,
+      addDays(now, 7).toISOString(),
+      `Annual subscription invoice for ${plan.name} plan`,
+      nowStr
+    );
+
+  if (promo.offerId) {
+    await db
+      .prepare(`UPDATE promotional_offers SET redemptions_count = redemptions_count + 1 WHERE id = ?`)
+      .run(promo.offerId);
+  }
+
+  await dispatchSubscriptionNotification(db, {
+    businessId: params.businessId,
+    subscriptionId: subId,
+    milestone: 'registration',
+    title: `Complete Your GNV ${plan.name} Subscription`,
+    message: `Invoice ${invoiceNumber} (${plan.currency} ${promo.finalAmount.toLocaleString()}) has been generated. Pay via Paystack, Flutterwave, or Bank Transfer to activate licence ${lic.licenceNumber}.`,
+    notifyPlatformAdmins: true,
+    adminTitle: `New Business Registered (Awaiting Payment): ${params.businessName}`,
+    adminMessage: `${params.businessName} selected ${plan.name}. Invoice ${invoiceNumber} generated.`,
+  });
+
+  return {
+    subscriptionId: subId,
+    status: 'pending_payment' as SubscriptionStatus,
+    licenceNumber: lic.licenceNumber,
+    invoice: {
+      id: invoiceId,
+      invoiceNumber,
+      planName: plan.name,
+      totalAmount: promo.finalAmount,
+      currency: plan.currency,
+      status: 'unpaid',
+    },
+    requiresPayment: true,
+  };
+}
+
+export async function createSubscriptionInvoice(
+  db: DbClient,
+  params: {
+    businessId: string;
+    planCodeOrId: string;
+    billingAction: 'initial' | 'renewal' | 'upgrade' | 'custom';
+    promoCode?: string;
+    customPrice?: number;
+    actorUserId?: string | null;
+    actorName?: string;
+  }
+) {
+  const plan = await getSubscriptionPlanByCodeOrId(db, params.planCodeOrId);
+  if (!plan || plan.isArchived) {
+    throw new DomainError('Selected subscription plan is unavailable or archived.', 404);
+  }
+
+  const sub = (await ensureBusinessSubscriptionInitialized(db, params.businessId)) as Record<string, unknown>;
+  const basePrice =
+    params.customPrice !== undefined && params.customPrice >= 0
+      ? Number(params.customPrice)
+      : plan.effectiveAnnualPrice;
+
+  const promo = await evaluatePromoCode(db, {
+    promoCode: params.promoCode,
+    planCode: plan.code,
+    baseAmount: basePrice,
+  });
+
+  const nowStr = nowIso();
+  const invoiceId = newId('inv');
+  const invoiceNumber = generateRef('GNV-INV');
+
+  await db
+    .prepare(
+      `INSERT INTO subscription_invoices
+       (id, invoice_number, business_id, subscription_id, plan_id, plan_name, billing_action,
+        subtotal_amount, discount_amount, promo_code, total_amount, currency, status, due_date, notes, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unpaid', ?, ?, ?)`
+    )
+    .run(
+      invoiceId,
+      invoiceNumber,
+      params.businessId,
+      String(sub.id),
+      plan.id,
+      plan.name,
+      params.billingAction,
+      basePrice,
+      promo.discountAmount,
+      promo.promoCode,
+      promo.finalAmount,
+      plan.currency,
+      addDays(nowStr, 7).toISOString(),
+      `GNV Annual ${params.billingAction} invoice for ${plan.name}`,
+      nowStr
+    );
+
+  if (promo.offerId) {
+    await db
+      .prepare(`UPDATE promotional_offers SET redemptions_count = redemptions_count + 1 WHERE id = ?`)
+      .run(promo.offerId);
+  }
+
+  if (params.actorUserId) {
+    await recordAuditLog(db, {
+      businessId: params.businessId,
+      actorUserId: params.actorUserId,
+      actorName: params.actorName || 'Business CEO',
+      action: 'subscription_invoice_created',
+      entityType: 'subscription_invoice',
+      entityId: invoiceId,
+      newValue: { invoiceNumber, planCode: plan.code, billingAction: params.billingAction, totalAmount: promo.finalAmount },
+    });
+  }
+
+  return (await db.prepare(`SELECT * FROM subscription_invoices WHERE id = ?`).get(invoiceId)) as Record<string, unknown>;
+}
+
+/**
+ * Activates or renews a business subscription inside an atomic transaction after trusted payment verification.
+ * Preserves remaining days when renewing an active subscription before expiry!
+ */
+export async function activateOrRenewSubscriptionFromVerifiedPayment(
+  tx: DbClient,
+  params: {
+    invoiceId: string;
+    paymentId: string;
+    paymentRef: string;
+    provider: 'paystack' | 'flutterwave' | 'bank_transfer' | 'manual_comp';
+    providerRef: string;
+    paidAmount: number;
+    verifiedByUserId?: string | null;
+    verifiedByName: string;
+  }
+) {
+  const invoice = (await tx
+    .prepare(`SELECT * FROM subscription_invoices WHERE id = ?`)
+    .get(params.invoiceId)) as Record<string, unknown> | undefined;
+  if (!invoice) throw new DomainError('Subscription invoice not found.', 404);
+
+  if (String(invoice.status) === 'paid') {
+    return {
+      alreadyProcessed: true,
+      receiptNumber: String(invoice.receipt_number || ''),
+      subscriptionId: String(invoice.subscription_id || ''),
+    };
+  }
+
+  const expectedAmount = Number(invoice.total_amount || 0);
+  if (params.paidAmount + 0.01 < expectedAmount) {
+    throw new DomainError(
+      `Verified amount (${params.paidAmount}) is below invoice total (${expectedAmount}).`,
+      400,
+      'AMOUNT_MISMATCH'
+    );
+  }
+
+  const businessId = String(invoice.business_id);
+  const plan = await getSubscriptionPlanByCodeOrId(tx, String(invoice.plan_id));
+  if (!plan) throw new DomainError('Subscription plan record not found.', 404);
+
+  const sub = (await tx
+    .prepare(`SELECT * FROM subscriptions WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`)
+    .get(businessId)) as Record<string, unknown> | undefined;
+
+  const platformCfg = await getPlatformBankConfig(tx);
+  const graceDays = Number(sub?.grace_period_days ?? platformCfg.defaultGraceDays ?? 7);
+  const now = new Date();
+  const nowStr = now.toISOString();
+
+  // Critical calendar date rule:
+  // If active/expiring_soon and existing expiry is in the future, extend FROM existing expiry_date!
+  // Otherwise (pending_payment, expired, grace_period, suspended), start new annual period FROM now!
+  const currentStatus = String(sub?.status || 'pending_payment');
+  const existingExpiry = sub?.expires_at ? new Date(String(sub.expires_at)) : null;
+  const isUnexpiredActive =
+    sub &&
+    ['active', 'expiring_soon'].includes(currentStatus) &&
+    Number(sub.is_trial || 0) === 0 &&
+    existingExpiry &&
+    existingExpiry.getTime() > now.getTime();
+
+  const startsAt = isUnexpiredActive && sub?.starts_at ? String(sub.starts_at) : nowStr;
+  const baseDateForAnnual = isUnexpiredActive && existingExpiry ? existingExpiry : now;
+  const newExpiresAt =
+    plan.durationDays && plan.durationDays !== 365
+      ? addDays(baseDateForAnnual, plan.durationDays).toISOString()
+      : addCalendarYears(baseDateForAnnual, 1).toISOString();
+  const graceEndsAt = addDays(newExpiresAt, graceDays).toISOString();
+
+  const subscriptionId = sub ? String(sub.id) : newId('sub');
+  if (sub) {
+    await tx
+      .prepare(
+        `UPDATE subscriptions
+         SET plan_id = ?, plan_code = ?, plan_name = ?, status = 'active', is_trial = 0,
+             annual_price = ?, currency = ?, max_staff = ?, max_branches = ?, features_json = ?,
+             starts_at = ?, expires_at = ?, grace_period_days = ?, grace_ends_at = ?,
+             suspended_at = NULL, suspension_reason = '', cancelled_at = NULL, cancellation_reason = '',
+             last_reminder_stage = '', updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        plan.id,
+        plan.code,
+        plan.name,
+        expectedAmount,
+        plan.currency,
+        plan.maxStaff,
+        plan.maxBranches,
+        JSON.stringify(plan.features),
+        startsAt,
+        newExpiresAt,
+        graceDays,
+        graceEndsAt,
+        nowStr,
+        subscriptionId
+      );
+  } else {
+    await tx
+      .prepare(
+        `INSERT INTO subscriptions
+         (id, business_id, plan_id, plan_code, plan_name, status, is_trial, annual_price, currency,
+          max_staff, max_branches, features_json, starts_at, expires_at, grace_period_days, grace_ends_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        subscriptionId,
+        businessId,
+        plan.id,
+        plan.code,
+        plan.name,
+        expectedAmount,
+        plan.currency,
+        plan.maxStaff,
+        plan.maxBranches,
+        JSON.stringify(plan.features),
+        startsAt,
+        newExpiresAt,
+        graceDays,
+        graceEndsAt,
+        nowStr,
+        nowStr
+      );
+  }
+
+  // Ensure business itself is active if it was restricted/suspended by expiry
+  await tx
+    .prepare(`UPDATE businesses SET status = 'active', suspension_reason = '', updated_at = ? WHERE id = ?`)
+    .run(nowStr, businessId);
+
+  const licence = await issueOrUpdateLicenceForSubscription(tx, {
+    businessId,
+    subscriptionId,
+    planName: plan.name,
+    expiresAt: newExpiresAt,
+    status: 'active',
+    authorizedStaff: plan.maxStaff,
+    authorizedBranches: plan.maxBranches,
+    features: plan.features,
+    issuedByUserId: params.verifiedByUserId ?? null,
+    notes: `Activated via ${params.provider} (${params.paymentRef})`,
+  });
+
+  const receiptNumber = generateRef('GNV-RCP');
+
+  await tx
+    .prepare(
+      `UPDATE subscription_invoices
+       SET status = 'paid', subscription_id = ?, paid_at = ?, receipt_number = ?
+       WHERE id = ?`
+    )
+    .run(subscriptionId, nowStr, receiptNumber, params.invoiceId);
+
+  await tx
+    .prepare(
+      `UPDATE subscription_payments
+       SET status = 'paid', subscription_id = ?, provider_ref = ?, verified_by_user_id = ?,
+           verified_by_name = ?, verified_at = ?, receipt_number = ?
+       WHERE id = ?`
+    )
+    .run(
+      subscriptionId,
+      params.providerRef,
+      params.verifiedByUserId ?? null,
+      params.verifiedByName,
+      nowStr,
+      receiptNumber,
+      params.paymentId
+    );
+
+  // Record in separated GNV platform_subscription_ledger (zero mixing with hotel revenues!)
+  await tx
+    .prepare(
+      `INSERT INTO platform_subscription_ledger
+       (id, invoice_ref, business_id, plan_name, billing_period, amount, currency, status, payment_ref, created_at)
+       VALUES (?, ?, ?, ?, 'annual', ?, ?, 'paid', ?, ?)`
+    )
+    .run(
+      newId('psl'),
+      String(invoice.invoice_number),
+      businessId,
+      plan.name,
+      params.paidAmount,
+      String(invoice.currency || plan.currency),
+      params.paymentRef,
+      nowStr
+    );
+
+  await tx
+    .prepare(
+      `UPDATE business_onboarding_steps SET is_completed = 1, completed_at = ?
+       WHERE business_id = ? AND step_key = 'subscription'`
+    )
+    .run(nowStr, businessId);
+
+  await recordAuditLog(tx, {
+    businessId,
+    actorUserId: params.verifiedByUserId ?? null,
+    actorName: params.verifiedByName,
+    action: isUnexpiredActive ? 'subscription_renewed' : 'subscription_activated',
+    entityType: 'subscription',
+    entityId: subscriptionId,
+    newValue: {
+      planCode: plan.code,
+      licenceNumber: licence.licenceNumber,
+      expiresAt: newExpiresAt,
+      invoiceNumber: invoice.invoice_number,
+      receiptNumber,
+      provider: params.provider,
+      amount: params.paidAmount,
+    },
+  });
+
+  const bizRow = (await tx.prepare(`SELECT name FROM businesses WHERE id = ?`).get(businessId)) as { name: string } | undefined;
+  await dispatchSubscriptionNotification(tx, {
+    businessId,
+    subscriptionId,
+    milestone: isUnexpiredActive ? 'renewal_success' : 'payment_verified',
+    title: isUnexpiredActive
+      ? `GNV Subscription Renewed (${plan.name})`
+      : `GNV Subscription Activated — Licence ${licence.licenceNumber}`,
+    message: `Payment of ${plan.currency} ${params.paidAmount.toLocaleString()} verified cleanly (Receipt ${receiptNumber}). Valid until ${newExpiresAt.slice(0, 10)}.`,
+    notifyPlatformAdmins: true,
+    adminTitle: `GNV Subscription Payment Verified: ${bizRow?.name || businessId}`,
+    adminMessage: `${bizRow?.name || businessId} (${plan.name}) verified via ${params.provider} (${receiptNumber}).`,
+  });
+
+  return {
+    alreadyProcessed: false,
+    receiptNumber,
+    subscriptionId,
+    licenceNumber: licence.licenceNumber,
+    expiresAt: newExpiresAt,
+  };
+}
+
+export async function initiateGnvSubscriptionGatewayPayment(
+  db: DbClient,
+  params: {
+    businessId: string;
+    invoiceId: string;
+    provider: 'paystack' | 'flutterwave';
+    payerEmail: string;
+    callbackUrl?: string;
+  }
+) {
+  const invoice = (await db
+    .prepare(`SELECT * FROM subscription_invoices WHERE id = ? AND business_id = ?`)
+    .get(params.invoiceId, params.businessId)) as Record<string, unknown> | undefined;
+  if (!invoice) throw new DomainError('Subscription invoice not found.', 404);
+  if (String(invoice.status) === 'paid') throw new DomainError('Invoice is already paid.', 400);
+
+  const secretKey =
+    params.provider === 'paystack'
+      ? process.env.GNV_PAYSTACK_SECRET_KEY || process.env.PAYSTACK_SECRET_KEY || ''
+      : process.env.GNV_FLUTTERWAVE_SECRET_KEY || process.env.FLUTTERWAVE_SECRET_KEY || '';
+  const publicKey =
+    params.provider === 'paystack'
+      ? process.env.GNV_PAYSTACK_PUBLIC_KEY || process.env.NEXT_PUBLIC_GNV_PAYSTACK_PUBLIC_KEY || ''
+      : process.env.GNV_FLUTTERWAVE_PUBLIC_KEY || process.env.NEXT_PUBLIC_GNV_FLUTTERWAVE_PUBLIC_KEY || '';
+
+  const mode: 'test' | 'live' =
+    secretKey.startsWith('sk_live_') || (secretKey.includes('FLWSECK-') && !secretKey.includes('_TEST'))
+      ? 'live'
+      : 'test';
+
+  const paymentId = newId('spay');
+  const paymentRef = generateRef('GNV-SUB');
+
+  await db
+    .prepare(
+      `INSERT INTO subscription_payments
+       (id, payment_ref, invoice_id, business_id, subscription_id, provider, amount, currency, status, payer_email, metadata_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'initiated', ?, ?, ?)`
+    )
+    .run(
+      paymentId,
+      paymentRef,
+      params.invoiceId,
+      params.businessId,
+      invoice.subscription_id ?? null,
+      params.provider,
+      Number(invoice.total_amount),
+      String(invoice.currency || 'NGN'),
+      params.payerEmail,
+      JSON.stringify({ mode, invoiceNumber: invoice.invoice_number }),
+      nowIso()
+    );
+
+  const adapter = getPaymentGatewayAdapter(params.provider);
+  const initResult = adapter.initializeTransaction(
+    secretKey
+      ? {
+          id: `gnv_${params.provider}`,
+          business_id: 'gnv_platform',
+          provider: params.provider,
+          public_key: publicKey,
+          secret_key_encrypted: secretKey,
+          encryption_key_encrypted: '',
+          webhook_secret_encrypted: '',
+          is_enabled: 1,
+          mode,
+          connection_status: 'verified',
+          merchant_name: 'GNV Worldwide',
+          merchant_email: 'billing@gnvworldwide.com',
+          merchant_id: 'GNV-PLATFORM',
+          supports_virtual_accounts: 0,
+        }
+      : undefined,
+    {
+      businessId: 'gnv_platform',
+      provider: params.provider,
+      amount: Number(invoice.total_amount),
+      currency: String(invoice.currency || 'NGN'),
+      customerEmail: params.payerEmail,
+      reference: paymentRef,
+      requestedMode: mode,
+      callbackUrl: params.callbackUrl,
+    }
+  );
+
+  return {
+    paymentId,
+    paymentRef,
+    provider: params.provider,
+    amount: Number(invoice.total_amount),
+    currency: String(invoice.currency || 'NGN'),
+    mode: initResult.mode,
+    publicKey,
+    instructions: initResult.instructions,
+  };
+}
+
+export async function verifyGnvSubscriptionGatewayPayment(
+  db: DbClient,
+  params: {
+    businessId: string;
+    paymentRef: string;
+    confirmSandbox?: boolean;
+    simulatedSuccess?: boolean;
+    actorUserId?: string | null;
+    actorName: string;
+  }
+) {
+  const payment = (await db
+    .prepare(`SELECT * FROM subscription_payments WHERE payment_ref = ? AND business_id = ?`)
+    .get(params.paymentRef, params.businessId)) as Record<string, unknown> | undefined;
+  if (!payment) throw new DomainError('Subscription payment transaction not found.', 404);
+
+  if (String(payment.status) === 'paid') {
+    return {
+      verified: true,
+      deduplicated: true,
+      receiptNumber: String(payment.receipt_number || ''),
+    };
+  }
+
+  const provider = String(payment.provider) as 'paystack' | 'flutterwave';
+  if (provider !== 'paystack' && provider !== 'flutterwave') {
+    throw new DomainError('Only Paystack or Flutterwave transactions use gateway verification.', 400);
+  }
+
+  const secretKey =
+    provider === 'paystack'
+      ? process.env.GNV_PAYSTACK_SECRET_KEY || process.env.PAYSTACK_SECRET_KEY || ''
+      : process.env.GNV_FLUTTERWAVE_SECRET_KEY || process.env.FLUTTERWAVE_SECRET_KEY || '';
+  const mode: 'test' | 'live' =
+    secretKey.startsWith('sk_live_') || (secretKey.includes('FLWSECK-') && !secretKey.includes('_TEST'))
+      ? 'live'
+      : 'test';
+
+  const adapter = getPaymentGatewayAdapter(provider);
+  const result = await adapter.verifyTransaction(
+    secretKey
+      ? {
+          id: `gnv_${provider}`,
+          business_id: 'gnv_platform',
+          provider,
+          public_key: '',
+          secret_key_encrypted: secretKey,
+          encryption_key_encrypted: '',
+          webhook_secret_encrypted: '',
+          is_enabled: 1,
+          mode,
+          connection_status: 'verified',
+          merchant_name: 'GNV Worldwide',
+          merchant_email: 'billing@gnvworldwide.com',
+          merchant_id: 'GNV-PLATFORM',
+          supports_virtual_accounts: 0,
+        }
+      : undefined,
+    {
+      reference: params.paymentRef,
+      expectedAmount: Number(payment.amount),
+      confirmSandbox: params.confirmSandbox,
+      simulatedSuccess: params.simulatedSuccess,
+    }
+  );
+
+  if (!result.verified) {
+    await db
+      .prepare(`UPDATE subscription_payments SET status = 'failed', rejection_reason = ? WHERE id = ?`)
+      .run(result.message, String(payment.id));
+    await db
+      .prepare(`UPDATE subscription_invoices SET status = 'failed' WHERE id = ? AND status = 'unpaid'`)
+      .run(String(payment.invoice_id));
+
+    await dispatchSubscriptionNotification(db, {
+      businessId: params.businessId,
+      subscriptionId: payment.subscription_id ? String(payment.subscription_id) : null,
+      milestone: 'payment_failed',
+      title: 'GNV Subscription Payment Failed',
+      message: `${result.message} (Ref: ${params.paymentRef}). Please retry or pay via Bank Transfer.`,
+      notifyPlatformAdmins: true,
+    });
+
+    return { verified: false, message: result.message };
+  }
+
+  const eventKey = `platform_subscription:${provider}:${params.paymentRef}`;
+  const activated = await withTransaction(async (tx) => {
+    const existingEvent = await tx
+      .prepare(`SELECT id FROM payment_webhook_events WHERE event_key = ?`)
+      .get(eventKey);
+    if (existingEvent) {
+      return { alreadyProcessed: true, receiptNumber: String(payment.receipt_number || '') };
+    }
+
+    await tx
+      .prepare(
+        `INSERT INTO payment_webhook_events (id, scope, provider, event_key, business_id, status, payload_json, processed_at)
+         VALUES (?, 'platform_subscription', ?, ?, ?, 'processed', ?, ?)`
+      )
+      .run(newId('whe'), provider, eventKey, params.businessId, JSON.stringify(result), nowIso());
+
+    return activateOrRenewSubscriptionFromVerifiedPayment(tx, {
+      invoiceId: String(payment.invoice_id),
+      paymentId: String(payment.id),
+      paymentRef: params.paymentRef,
+      provider,
+      providerRef: result.providerRef,
+      paidAmount: result.amount,
+      verifiedByUserId: params.actorUserId ?? null,
+      verifiedByName: `${provider.toUpperCase()} Server Verification (${params.actorName})`,
+    });
+  });
+
+  return { verified: true, ...activated };
+}
+
+export async function submitGnvBankTransfer(
+  db: DbClient,
+  params: {
+    businessId: string;
+    invoiceId: string;
+    senderName: string;
+    senderBank: string;
+    transferProofUrl?: string;
+    actorUserId: string;
+    actorName: string;
+  }
+) {
+  const invoice = (await db
+    .prepare(`SELECT * FROM subscription_invoices WHERE id = ? AND business_id = ?`)
+    .get(params.invoiceId, params.businessId)) as Record<string, unknown> | undefined;
+  if (!invoice) throw new DomainError('Subscription invoice not found.', 404);
+  if (String(invoice.status) === 'paid') throw new DomainError('This invoice has already been paid.', 400);
+
+  const paymentId = newId('spay');
+  const paymentRef = generateRef('GNV-TRF');
+  const nowStr = nowIso();
+
+  await withTransaction(async (tx) => {
+    await tx
+      .prepare(
+        `INSERT INTO subscription_payments
+         (id, payment_ref, invoice_id, business_id, subscription_id, provider, amount, currency, status,
+          transfer_sender_name, transfer_bank_name, transfer_proof_url, created_at)
+         VALUES (?, ?, ?, ?, ?, 'bank_transfer', ?, ?, 'pending_verification', ?, ?, ?, ?)`
+      )
+      .run(
+        paymentId,
+        paymentRef,
+        params.invoiceId,
+        params.businessId,
+        invoice.subscription_id ?? null,
+        Number(invoice.total_amount),
+        String(invoice.currency || 'NGN'),
+        params.senderName.trim(),
+        params.senderBank.trim(),
+        params.transferProofUrl || '',
+        nowStr
+      );
+
+    await tx
+      .prepare(`UPDATE subscription_invoices SET status = 'pending_verification' WHERE id = ?`)
+      .run(params.invoiceId);
+
+    const biz = (await tx.prepare(`SELECT name FROM businesses WHERE id = ?`).get(params.businessId)) as { name: string } | undefined;
+
+    await recordAuditLog(tx, {
+      businessId: params.businessId,
+      actorUserId: params.actorUserId,
+      actorName: params.actorName,
+      action: 'subscription_bank_transfer_submitted',
+      entityType: 'subscription_payment',
+      entityId: paymentId,
+      newValue: {
+        paymentRef,
+        invoiceNumber: invoice.invoice_number,
+        amount: invoice.total_amount,
+        senderName: params.senderName,
+        senderBank: params.senderBank,
+      },
+    });
+
+    await dispatchSubscriptionNotification(tx, {
+      businessId: params.businessId,
+      subscriptionId: invoice.subscription_id ? String(invoice.subscription_id) : null,
+      milestone: 'payment_pending',
+      title: `Bank Transfer Submitted — Pending GNV Verification (${paymentRef})`,
+      message: `Your bank transfer claim of ${invoice.currency} ${Number(invoice.total_amount).toLocaleString()} is queued for GNV Super Admin verification. Access unlocks once cleared.`,
+      notifyPlatformAdmins: true,
+      adminTitle: `Subscription Bank Transfer Awaiting Verification: ${biz?.name || params.businessId}`,
+      adminMessage: `${biz?.name || params.businessId} submitted transfer ${paymentRef} (${invoice.currency} ${Number(invoice.total_amount).toLocaleString()}) from ${params.senderName} (${params.senderBank}).`,
+    });
+  });
+
+  return { paymentId, paymentRef, status: 'pending_verification' };
+}
+
+export async function getBusinessSubscriptionSummary(db: DbClient, businessId: string) {
+  const sub = await ensureBusinessSubscriptionInitialized(db, businessId);
+  const [licence, staffRow, branchRow, invoices, payments, onboarding, notifications, platformBank] =
+    await Promise.all([
+      db.prepare(`SELECT * FROM licences WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`).get(businessId) as Promise<Record<string, unknown> | undefined>,
+      db.prepare(`SELECT COUNT(*) AS cnt FROM employees WHERE business_id = ? AND status = 'active'`).get(businessId) as Promise<{ cnt: number }>,
+      db.prepare(`SELECT COUNT(*) AS cnt FROM branches WHERE business_id = ? AND is_active = 1`).get(businessId) as Promise<{ cnt: number }>,
+      db.prepare(`SELECT * FROM subscription_invoices WHERE business_id = ? ORDER BY created_at DESC LIMIT 30`).all(businessId),
+      db.prepare(`SELECT * FROM subscription_payments WHERE business_id = ? ORDER BY created_at DESC LIMIT 30`).all(businessId),
+      computeOnboardingProgress(db, businessId),
+      db.prepare(`SELECT * FROM subscription_notifications WHERE business_id = ? ORDER BY created_at DESC LIMIT 20`).all(businessId),
+      getPlatformBankConfig(db),
+    ]);
+
+  const expiresAt = sub.expires_at ? String(sub.expires_at) : null;
+  const remainingDays = expiresAt
+    ? Math.max(0, Math.ceil((new Date(expiresAt).getTime() - Date.now()) / 86_400_000))
+    : 0;
+
+  return {
+    subscription: {
+      id: String(sub.id),
+      businessId: String(sub.business_id),
+      planId: String(sub.plan_id),
+      planCode: String(sub.plan_code),
+      planName: String(sub.plan_name),
+      status: String(sub.status) as SubscriptionStatus,
+      isTrial: Number(sub.is_trial || 0) === 1,
+      annualPrice: Number(sub.annual_price || 0),
+      currency: String(sub.currency || 'NGN'),
+      maxStaff: Number(sub.max_staff || 3),
+      maxBranches: Number(sub.max_branches || 1),
+      features: safeJsonParse<SaasFeatureKey[]>(sub.features_json, []),
+      startsAt: sub.starts_at ? String(sub.starts_at) : null,
+      expiresAt,
+      remainingDays,
+      gracePeriodDays: Number(sub.grace_period_days || 7),
+      graceEndsAt: sub.grace_ends_at ? String(sub.grace_ends_at) : null,
+      suspensionReason: String(sub.suspension_reason || ''),
+      autoRenewConsent: Number(sub.auto_renew_consent || 0) === 1,
+    },
+    usage: {
+      activeStaff: Number(staffRow.cnt),
+      maxStaff: Number(sub.max_staff || 3),
+      activeBranches: Number(branchRow.cnt),
+      maxBranches: Number(sub.max_branches || 1),
+    },
+    licence: licence
+      ? {
+          id: String(licence.id),
+          licenceNumber: String(licence.licence_number),
+          status: String(licence.status) as LicenceStatus,
+          issuedAt: String(licence.issued_at),
+          expiresAt: licence.expires_at ? String(licence.expires_at) : null,
+          planName: String(licence.plan_name),
+          authorizedStaff: Number(licence.authorized_staff),
+          authorizedBranches: Number(licence.authorized_branches),
+        }
+      : null,
+    invoices,
+    payments,
+    onboarding,
+    notifications,
+    platformBank,
+    platformGateways: getPlatformGatewayPublicStatus(),
+  };
+}
+
+/**
+ * Backend access-control enforcement for subscription status, staff/branch limits, and feature entitlements.
+ */
+export async function assertSubscriptionAccess(
+  db: DbClient,
+  businessId: string,
+  options?: {
+    feature?: SaasFeatureKey;
+    checkStaffLimit?: boolean;
+    checkBranchLimit?: boolean;
+    allowDuringRestricted?: boolean;
+  }
+) {
+  const sub = await ensureBusinessSubscriptionInitialized(db, businessId);
+  let status = String(sub.status) as SubscriptionStatus;
+  const nowMs = Date.now();
+
+  // Real-time expiry & grace guard even between cron sweeps
+  if (['active', 'expiring_soon'].includes(status) && sub.expires_at) {
+    const expMs = new Date(String(sub.expires_at)).getTime();
+    if (nowMs >= expMs) {
+      const graceMs = sub.grace_ends_at
+        ? new Date(String(sub.grace_ends_at)).getTime()
+        : expMs + Number(sub.grace_period_days || 7) * 86_400_000;
+      status = nowMs < graceMs ? 'grace_period' : 'expired';
+      await db
+        .prepare(`UPDATE subscriptions SET status = ?, updated_at = ? WHERE id = ?`)
+        .run(status, nowIso(), String(sub.id));
+      await db
+        .prepare(`UPDATE licences SET status = ?, updated_at = ? WHERE subscription_id = ?`)
+        .run(status, nowIso(), String(sub.id));
+    }
+  } else if (status === 'grace_period' && sub.grace_ends_at && nowMs >= new Date(String(sub.grace_ends_at)).getTime()) {
+    status = 'expired';
+    await db
+      .prepare(`UPDATE subscriptions SET status = 'expired', updated_at = ? WHERE id = ?`)
+      .run(nowIso(), String(sub.id));
+    await db
+      .prepare(`UPDATE licences SET status = 'expired', updated_at = ? WHERE subscription_id = ?`)
+      .run(nowIso(), String(sub.id));
+  }
+
+  const restrictedStatuses = new Set(['pending_payment', 'expired', 'suspended', 'cancelled']);
+  if (restrictedStatuses.has(status) && !options?.allowDuringRestricted) {
+    const reasonText =
+      status === 'suspended'
+        ? `Business account suspended${sub.suspension_reason ? `: ${sub.suspension_reason}` : ''}. Contact GNV Support or settle billing.`
+        : status === 'pending_payment'
+        ? 'Your GNV subscription payment is pending verification. Complete payment in Manager -> Subscription & Billing to unlock operations.'
+        : `Your GNV annual subscription has ${status}. Renew in Manager -> Subscription & Billing to restore operations.`;
+    throw new AuthError(reasonText, 402, 'SUBSCRIPTION_RESTRICTED');
+  }
+
+  const features = safeJsonParse<string[]>(sub.features_json, []);
+  if (options?.feature && !features.includes(options.feature)) {
+    throw new AuthError(
+      `Your current plan (${sub.plan_name}) does not include "${options.feature}". Upgrade your GNV subscription to unlock this module.`,
+      403,
+      'PLAN_FEATURE_RESTRICTED'
+    );
+  }
+
+  if (options?.checkStaffLimit) {
+    const staffCount = (
+      (await db
+        .prepare(`SELECT COUNT(*) AS cnt FROM employees WHERE business_id = ? AND status = 'active'`)
+        .get(businessId)) as { cnt: number }
+    ).cnt;
+    const maxStaff = Number(sub.max_staff || 3);
+    if (staffCount >= maxStaff) {
+      throw new AuthError(
+        `Staff limit reached (${staffCount}/${maxStaff} active staff on ${sub.plan_name} plan). Upgrade your GNV subscription to add more staff.`,
+        403,
+        'STAFF_LIMIT_REACHED'
+      );
+    }
+  }
+
+  if (options?.checkBranchLimit) {
+    const branchCount = (
+      (await db
+        .prepare(`SELECT COUNT(*) AS cnt FROM branches WHERE business_id = ? AND is_active = 1`)
+        .get(businessId)) as { cnt: number }
+    ).cnt;
+    const maxBranches = Number(sub.max_branches || 1);
+    if (branchCount >= maxBranches) {
+      throw new AuthError(
+        `Branch limit reached (${branchCount}/${maxBranches} active branches on ${sub.plan_name} plan). Upgrade to Enterprise or Custom Enterprise to add more branches.`,
+        403,
+        'BRANCH_LIMIT_REACHED'
+      );
+    }
+  }
+
+  return {
+    subscriptionId: String(sub.id),
+    planCode: String(sub.plan_code),
+    planName: String(sub.plan_name),
+    status,
+    features,
+    maxStaff: Number(sub.max_staff || 3),
+    maxBranches: Number(sub.max_branches || 1),
+  };
+}
+
+export function hashSubscriptionVerifyDigest(ref: string): string {
+  return crypto.createHash('sha256').update(ref).digest('hex').slice(0, 12).toUpperCase();
+}

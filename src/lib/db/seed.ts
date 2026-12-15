@@ -1,12 +1,49 @@
-import { getDb, newId, withTransaction } from './client';
+import { getDb, newId, withTransaction, type DbClient } from './client';
 import { hashPassword } from '@/lib/auth/crypto';
 import { ROLE_DEFAULT_PERMISSIONS } from '@/lib/auth/permissions';
+import { ensureDefaultSubscriptionPlans } from '@/lib/saas/plans';
+import { ensureBusinessSubscriptionInitialized } from '@/lib/saas/subscriptions';
+
+export async function ensureGnvPlatformBaseline(db: DbClient): Promise<void> {
+  await ensureDefaultSubscriptionPlans(db);
+  const pwHash = hashPassword('GnvSuperAdmin2027!');
+
+  const superAdmin = await db
+    .prepare(`SELECT id FROM users WHERE LOWER(email) = 'superadmin@gnvworldwide.com'`)
+    .get();
+  if (!superAdmin) {
+    await db
+      .prepare(
+        `INSERT INTO users (id, email, phone, password_hash, full_name, portal_type, platform_role)
+         VALUES ('usr_gnv_superadmin', 'superadmin@gnvworldwide.com', '+2348000000001', ?, 'GNV Platform Super Admin', 'platform_admin', 'super_admin')`
+      )
+      .run(pwHash);
+  }
+
+  const supportAdmin = await db
+    .prepare(`SELECT id FROM users WHERE LOWER(email) = 'supportadmin@gnvworldwide.com'`)
+    .get();
+  if (!supportAdmin) {
+    await db
+      .prepare(
+        `INSERT INTO users (id, email, phone, password_hash, full_name, portal_type, platform_role)
+         VALUES ('usr_gnv_support', 'supportadmin@gnvworldwide.com', '+2348000000002', ?, 'GNV Support Administrator', 'platform_admin', 'support_admin')`
+      )
+      .run(pwHash);
+  }
+
+  const allBiz = (await db.prepare(`SELECT id FROM businesses`).all()) as Array<{ id: string }>;
+  for (const b of allBiz) {
+    await ensureBusinessSubscriptionInitialized(db, b.id);
+  }
+}
 
 export async function seedDevelopmentDemoData(): Promise<{ seeded: boolean; message: string }> {
   const db = await getDb();
   const existing = (await db.prepare(`SELECT COUNT(*) AS cnt FROM businesses`).get()) as { cnt: number };
   if (existing.cnt > 0) {
-    return { seeded: false, message: 'Database already contains businesses; skipping seed.' };
+    await ensureGnvPlatformBaseline(db);
+    return { seeded: false, message: 'Database already contains businesses; ensured GNV SaaS plans, Super Admin & baseline licences.' };
   }
 
   await withTransaction(async (tx) => {
@@ -513,5 +550,6 @@ export async function seedDevelopmentDemoData(): Promise<{ seeded: boolean; mess
       .run(custId, custUserId);
   });
 
-  return { seeded: true, message: 'Demo multi-tenant businesses, staff, and customer accounts seeded.' };
+  await ensureGnvPlatformBaseline(db);
+  return { seeded: true, message: 'Demo multi-tenant businesses, GNV Super Admin, plans, staff, and customer accounts seeded.' };
 }

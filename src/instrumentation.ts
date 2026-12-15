@@ -6,17 +6,22 @@ export async function register() {
 
     const { getDb } = await import('@/lib/db/client');
     const { runAutoShiftClosingSweep } = await import('@/lib/domain/shifts');
+    const { runSubscriptionLifecycleSweep } = await import('@/lib/saas/maintenance');
 
     // Run once at boot and every 60 seconds independently of any browser
     try {
-      await runAutoShiftClosingSweep(await getDb());
+      const db = await getDb();
+      await runAutoShiftClosingSweep(db);
+      await runSubscriptionLifecycleSweep(db);
     } catch (err) {
       console.error('[Scheduler] Initial sweep failed:', err);
     }
 
     const timer = setInterval(async () => {
       try {
-        await runAutoShiftClosingSweep(await getDb());
+        const db = await getDb();
+        await runAutoShiftClosingSweep(db);
+        await runSubscriptionLifecycleSweep(db);
       } catch (err) {
         console.error('[Scheduler] Periodic sweep failed:', err);
       }

@@ -297,6 +297,22 @@ async function ensurePgReady(pool: Pool): Promise<void> {
           await pool.query(migrationSql);
         }
       }
+
+      const subCheck = await pool.query(
+        "SELECT 1 AS ok FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'subscription_plans'"
+      );
+      if (subCheck.rows.length === 0) {
+        const mig002 = path.resolve(
+          process.cwd(),
+          'supabase',
+          'migrations',
+          '002_saas_subscriptions_licensing.sql'
+        );
+        if (fs.existsSync(mig002)) {
+          const sql002 = fs.readFileSync(mig002, 'utf8');
+          await pool.query(sql002);
+        }
+      }
     })();
   }
   return globalForDb.__hospitalityPgReady;

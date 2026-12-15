@@ -24,7 +24,7 @@ export async function POST(req: NextRequest) {
     const db = await getDb();
     const user = (await db
       .prepare(
-        `SELECT u.id, u.email, u.full_name, u.password_hash, u.portal_type, u.is_active,
+        `SELECT u.id, u.email, u.full_name, u.password_hash, u.portal_type, u.platform_role, u.is_active,
                 e.business_id, e.branch_id, e.department_id, e.role, e.status AS emp_status,
                 d.type AS department_type, d.name AS department_name
          FROM users u
@@ -62,7 +62,9 @@ export async function POST(req: NextRequest) {
     });
 
     const redirectTo =
-      user.portal_type === 'ceo' || user.role === 'manager' || user.role === 'branch_manager'
+      user.portal_type === 'platform_admin'
+        ? '/super-admin'
+        : user.portal_type === 'ceo' || user.role === 'manager' || user.role === 'branch_manager'
         ? '/manager'
         : user.role === 'accountant'
         ? '/accountant'
@@ -76,6 +78,7 @@ export async function POST(req: NextRequest) {
         email: user.email,
         fullName: user.full_name,
         portalType: user.portal_type,
+        platformRole: user.platform_role || null,
         role: user.role,
         businessId: user.business_id,
         branchId: user.branch_id,

@@ -4,7 +4,7 @@ import { newId } from '@/lib/db/client';
 export async function recordAuditLog(
   db: DbClient,
   params: {
-    businessId: string;
+    businessId?: string | null;
     branchId?: string | null;
     departmentId?: string | null;
     actorUserId?: string | null;
@@ -27,7 +27,7 @@ export async function recordAuditLog(
     )
     .run(
       id,
-      params.businessId,
+      params.businessId ?? null,
       params.branchId ?? null,
       params.departmentId ?? null,
       params.actorUserId ?? null,

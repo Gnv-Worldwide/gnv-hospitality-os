@@ -3,6 +3,7 @@ import { getDb, newId } from '@/lib/db/client';
 import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -38,6 +39,7 @@ export async function POST(req: NextRequest) {
     }
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId, { checkBranchLimit: true });
     const id = newId('br');
     await db
       .prepare(
@@ -84,11 +86,16 @@ export async function PATCH(req: NextRequest) {
     const body = await req.json();
     const id = String(body.id || '');
     const db = await getDb();
-    const existing = await db
+    const existing = (await db
       .prepare(`SELECT * FROM branches WHERE id = ? AND business_id = ?`)
-      .get(id, session.businessId);
+      .get(id, session.businessId)) as Record<string, unknown> | undefined;
     if (!existing) {
       return NextResponse.json({ error: 'Branch not found' }, { status: 404 });
+    }
+    if (body.isActive === true && Number(existing.is_active || 0) === 0) {
+      await assertSubscriptionAccess(db, session.businessId, { checkBranchLimit: true });
+    } else {
+      await assertSubscriptionAccess(db, session.businessId);
     }
 
     await db

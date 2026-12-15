@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   AlertTriangle,
+  Award,
   BarChart3,
   BedDouble,
   Building2,
@@ -18,6 +19,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   ShoppingBag,
+  Sparkles,
   Users,
   Wallet,
 } from 'lucide-react';
@@ -28,6 +30,7 @@ import { LossPreventionPanel } from '@/components/manager/LossPreventionPanel';
 import { ReportsPanel, SettingsPanel } from '@/components/manager/ReportsAndSettingsPanel';
 import { PaymentSettingsPanel } from '@/components/manager/PaymentSettingsPanel';
 import { ApprovalsManagerPanel, CashiersAndStockAuditsPanel } from '@/components/manager/ApprovalsAndCashiersPanel';
+import { SubscriptionManagementPanel } from '@/components/manager/SubscriptionManagementPanel';
 import { formatMoney } from '@/lib/utils/format';
 
 export default function ManagerPortalPage() {
@@ -35,6 +38,7 @@ export default function ManagerPortalPage() {
   const [activeTab, setActiveTab] = useState('overview');
   const [branchFilter, setBranchFilter] = useState('');
   const [overview, setOverview] = useState<Record<string, unknown> | null>(null);
+  const [subBanner, setSubBanner] = useState<{ status: string; planName: string; remainingDays: number; licenceNumber: string; onboardingPct: number; suspensionReason?: string } | null>(null);
   const [employees, setEmployees] = useState<Array<Record<string, unknown>>>([]);
   const [expenses, setExpenses] = useState<Array<Record<string, unknown>>>([]);
   const [msg, setMsg] = useState('');
@@ -59,14 +63,26 @@ export default function ManagerPortalPage() {
       }
 
       const qs = branchFilter ? `?branchId=${encodeURIComponent(branchFilter)}` : '';
-      const [ovRes, empRes, expRes] = await Promise.all([
+      const [ovRes, empRes, expRes, subRes] = await Promise.all([
         fetch(`/api/manager/overview${qs}`),
         fetch(`/api/manager/employees${qs}`),
         fetch(`/api/manager/expenses${qs}`),
+        fetch('/api/manager/subscription'),
       ]);
       if (ovRes.status === 401 || ovRes.status === 403) {
         router.push('/staff');
         return;
+      }
+      if (subRes.ok) {
+        const sj = await subRes.json();
+        setSubBanner({
+          status: sj.subscription?.status || 'active',
+          planName: sj.subscription?.planName || 'Enterprise',
+          remainingDays: Number(sj.subscription?.remainingDays || 0),
+          licenceNumber: sj.licence?.licenceNumber || 'Pending',
+          onboardingPct: Number(sj.onboarding?.percent ?? 100),
+          suspensionReason: sj.subscription?.suspensionReason || '',
+        });
       }
       if (ovRes.ok) {
         const ov = await ovRes.json();
@@ -86,6 +102,10 @@ export default function ManagerPortalPage() {
   }, [branchFilter, deptForm.branchId, router]);
 
   useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const tabParam = new URLSearchParams(window.location.search).get('tab');
+      if (tabParam) setActiveTab(tabParam);
+    }
     loadAll();
   }, [loadAll]);
 
@@ -173,6 +193,8 @@ export default function ManagerPortalPage() {
     { id: 'reports', label: 'Reports', icon: <FileBarChart className="w-4 h-4" /> },
     { id: 'loss-prevention', label: 'Loss Prevention', icon: <ShieldAlert className="w-4 h-4" />, badge: openAlerts.length },
     { id: 'payment-settings', label: 'Payment Settings', icon: <CreditCard className="w-4 h-4" /> },
+    { id: 'subscription', label: 'Subscription & Billing', icon: <Award className="w-4 h-4" /> },
+    { id: 'onboarding', label: 'Onboarding Setup', icon: <Sparkles className="w-4 h-4" /> },
     { id: 'settings', label: 'Settings', icon: <Settings className="w-4 h-4" /> },
   ];
 
@@ -187,6 +209,35 @@ export default function ManagerPortalPage() {
       onSelectTab={setActiveTab}
     >
       <div className="space-y-6">
+        {/* Subscription Status Alert Strip */}
+        {subBanner && ['pending_payment', 'expiring_soon', 'grace_period', 'expired', 'suspended', 'cancelled'].includes(subBanner.status) && (
+          <div className={`rounded-2xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
+            subBanner.status === 'expiring_soon'
+              ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+              : 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+          }`}>
+            <div>
+              <strong>GNV Subscription ({subBanner.planName} • Licence {subBanner.licenceNumber}):</strong>{' '}
+              {subBanner.status === 'pending_payment'
+                ? 'Payment confirmation required to activate full property operations.'
+                : subBanner.status === 'expiring_soon'
+                  ? `Expires in ${subBanner.remainingDays} day(s). Renew early to extend cleanly from your current expiry date.`
+                  : subBanner.status === 'grace_period'
+                    ? 'Grace period active. Renew immediately to avoid operational restriction.'
+                    : subBanner.status === 'suspended'
+                      ? `Account suspended${subBanner.suspensionReason ? `: ${subBanner.suspensionReason}` : ''}.`
+                      : 'Subscription expired. All records remain preserved — renew below to restore full operations.'}
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('subscription')}
+              className="rounded-xl bg-sky-600 hover:bg-sky-500 text-white px-3.5 py-1.5 font-semibold shrink-0"
+            >
+              Manage Subscription & Pay
+            </button>
+          </div>
+        )}
+
         {/* Branch Filter & Status Strip */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
@@ -773,6 +824,24 @@ export default function ManagerPortalPage() {
 
         {/* PAYMENT SETTINGS */}
         {activeTab === 'payment-settings' && <PaymentSettingsPanel branches={branches} onChanged={loadAll} />}
+
+        {/* SUBSCRIPTION & LICENSING */}
+        {activeTab === 'subscription' && (
+          <SubscriptionManagementPanel
+            initialSection="subscription"
+            onNavigateTab={setActiveTab}
+            onStatusUpdated={loadAll}
+          />
+        )}
+
+        {/* ONBOARDING CHECKLIST */}
+        {activeTab === 'onboarding' && (
+          <SubscriptionManagementPanel
+            initialSection="onboarding"
+            onNavigateTab={setActiveTab}
+            onStatusUpdated={loadAll}
+          />
+        )}
 
         {/* SETTINGS */}
         {activeTab === 'settings' && <SettingsPanel onSaved={loadAll} />}

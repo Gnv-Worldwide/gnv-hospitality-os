@@ -4,6 +4,7 @@ import { hashPassword } from '@/lib/auth/crypto';
 import { ROLE_DEFAULT_PERMISSIONS } from '@/lib/auth/permissions';
 import { createUserSession, SESSION_COOKIE_NAME } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { setupSubscriptionOnBusinessRegistration } from '@/lib/saas/subscriptions';
 import { handleApiError, slugify } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
@@ -32,6 +33,9 @@ export async function POST(req: NextRequest) {
     const ownerEmail = String(body.ownerEmail || '').trim().toLowerCase();
     const ownerPhone = String(body.ownerPhone || phone).trim();
     const ownerPassword = String(body.ownerPassword || '');
+    const planCode = body.planCode ? String(body.planCode).trim() : '';
+    const promoCode = body.promoCode ? String(body.promoCode).trim() : '';
+    const activateTrial = body.activateTrial === true || !planCode;
 
     if (!businessName || !address || !city || !ownerName || !ownerEmail || ownerPassword.length < 6) {
       return NextResponse.json(
@@ -164,6 +168,15 @@ export async function POST(req: NextRequest) {
       });
     });
 
+    const subscriptionSetup = await setupSubscriptionOnBusinessRegistration(db, {
+      businessId,
+      businessName,
+      planCode: planCode || undefined,
+      promoCode: promoCode || undefined,
+      activateTrial,
+      actorUserId: ownerUserId,
+    });
+
     const session = await createUserSession({
       userId: ownerUserId,
       businessId,
@@ -175,7 +188,8 @@ export async function POST(req: NextRequest) {
     const res = NextResponse.json(
       {
         business: { id: businessId, slug, name: businessName, category, primaryBranchId },
-        redirectTo: '/manager',
+        subscription: subscriptionSetup,
+        redirectTo: subscriptionSetup.requiresPayment ? '/manager?tab=subscription' : '/manager',
       },
       { status: 201 }
     );

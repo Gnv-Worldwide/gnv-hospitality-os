@@ -1,4 +1,4 @@
-import { NextResponse } from 'next/server';
+import type { NextResponse } from 'next/server';
 import { AuthError } from '@/lib/auth/errors';
 
 export function generateRef(prefix: string): string {
@@ -44,14 +44,14 @@ export function safeJsonParse<T>(raw: unknown, fallback: T): T {
 
 export function handleApiError(error: unknown): NextResponse {
   if (error instanceof AuthError) {
-    return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
+    return Response.json({ error: error.message, code: error.code }, { status: error.status }) as unknown as NextResponse;
   }
   if (error instanceof DomainError) {
-    return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
+    return Response.json({ error: error.message, code: error.code }, { status: error.status }) as unknown as NextResponse;
   }
   console.error('[API Error]', error);
   const message = error instanceof Error ? error.message : 'Internal server error';
-  return NextResponse.json({ error: message }, { status: 500 });
+  return Response.json({ error: message }, { status: 500 }) as unknown as NextResponse;
 }
 
 export class DomainError extends Error {

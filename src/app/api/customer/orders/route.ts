@@ -4,6 +4,7 @@ import { requireSession } from '@/lib/auth/session';
 import { createAndRouteOrder } from '@/lib/domain/orders';
 import { initializePaymentWithProvider } from '@/lib/payments/providers';
 import { isBusinessPaymentMethodEnabled, PaymentMethodKey } from '@/lib/payments/business-config';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { generateRef, handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -69,6 +70,9 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const businessId = String(body.businessId || '');
     const branchId = String(body.branchId || '');
+    if (businessId) {
+      await assertSubscriptionAccess(await getDb(), businessId);
+    }
 
     // Accept both modern paymentChoice and legacy paymentMethod keys
     const rawChoice = String(body.paymentChoice || body.paymentMethod || 'online_paystack');

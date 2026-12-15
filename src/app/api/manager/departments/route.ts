@@ -3,6 +3,7 @@ import { getDb, newId } from '@/lib/db/client';
 import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -43,6 +44,7 @@ export async function POST(req: NextRequest) {
     }
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const branch = await db.prepare(`SELECT id FROM branches WHERE id = ? AND business_id = ?`).get(branchId, session.businessId);
     if (!branch) {
       return NextResponse.json({ error: 'Branch not found in your business' }, { status: 404 });

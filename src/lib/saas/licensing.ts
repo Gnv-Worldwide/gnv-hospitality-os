@@ -1,0 +1,243 @@
+import crypto from 'node:crypto';
+import type { DbClient } from '@/lib/db/client';
+import { newId, nowIso } from '@/lib/db/client';
+import { DomainError, safeJsonParse } from '@/lib/utils/format';
+
+const LICENCE_SIGNING_SECRET =
+  process.env.AUTH_SECRET || 'gnv-hospitality-licence-signing-key-change-in-production';
+
+export type LicenceStatus =
+  | 'pending'
+  | 'active'
+  | 'expiring_soon'
+  | 'grace_period'
+  | 'expired'
+  | 'suspended'
+  | 'cancelled';
+
+export function computeLicenceVerificationHash(params: {
+  businessId: string;
+  subscriptionId: string;
+  licenceNumber: string;
+  expiresAt: string | null;
+  authorizedStaff: number;
+  authorizedBranches: number;
+}): string {
+  const payload = [
+    params.businessId,
+    params.subscriptionId,
+    params.licenceNumber,
+    params.expiresAt || 'none',
+    String(params.authorizedStaff),
+    String(params.authorizedBranches),
+  ].join('|');
+  return crypto.createHmac('sha256', LICENCE_SIGNING_SECRET).update(payload).digest('hex');
+}
+
+export async function generateNextLicenceNumber(db: DbClient, year?: number): Promise<string> {
+  const targetYear = year || new Date().getUTCFullYear();
+  const prefix = `GNV-HM-${targetYear}-`;
+  const rows = (await db
+    .prepare(`SELECT licence_number FROM licences WHERE licence_number LIKE ? ORDER BY licence_number DESC LIMIT 20`)
+    .all(`${prefix}%`)) as Array<{ licence_number: string }>;
+
+  let maxSeq = 0;
+  for (const r of rows) {
+    const suffix = r.licence_number.slice(prefix.length);
+    const num = Number.parseInt(suffix, 10);
+    if (Number.isFinite(num) && num > maxSeq) maxSeq = num;
+  }
+  const nextSeq = String(maxSeq + 1).padStart(5, '0');
+  return `${prefix}${nextSeq}`;
+}
+
+export async function issueOrUpdateLicenceForSubscription(
+  db: DbClient,
+  params: {
+    businessId: string;
+    subscriptionId: string;
+    planName: string;
+    expiresAt: string | null;
+    status: LicenceStatus;
+    authorizedStaff: number;
+    authorizedBranches: number;
+    features: string[];
+    issuedByUserId?: string | null;
+    notes?: string;
+  }
+): Promise<{ id: string; licenceNumber: string; status: LicenceStatus }> {
+  const existing = (await db
+    .prepare(`SELECT * FROM licences WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`)
+    .get(params.businessId)) as Record<string, unknown> | undefined;
+
+  const now = nowIso();
+  const licenceNumber = existing ? String(existing.licence_number) : await generateNextLicenceNumber(db);
+  const verificationHash = computeLicenceVerificationHash({
+    businessId: params.businessId,
+    subscriptionId: params.subscriptionId,
+    licenceNumber,
+    expiresAt: params.expiresAt,
+    authorizedStaff: params.authorizedStaff,
+    authorizedBranches: params.authorizedBranches,
+  });
+
+  if (existing) {
+    const licenceId = String(existing.id);
+    await db
+      .prepare(
+        `UPDATE licences
+         SET subscription_id = ?, plan_name = ?, expires_at = ?, status = ?,
+             authorized_staff = ?, authorized_branches = ?, features_json = ?,
+             verification_hash = ?, issued_by_user_id = COALESCE(?, issued_by_user_id),
+             notes = CASE WHEN ? != '' THEN ? ELSE notes END, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        params.subscriptionId,
+        params.planName,
+        params.expiresAt,
+        params.status,
+        params.authorizedStaff,
+        params.authorizedBranches,
+        JSON.stringify(params.features),
+        verificationHash,
+        params.issuedByUserId ?? null,
+        params.notes || '',
+        params.notes || '',
+        now,
+        licenceId
+      );
+    return { id: licenceId, licenceNumber, status: params.status };
+  }
+
+  const licenceId = newId('lic');
+  await db
+    .prepare(
+      `INSERT INTO licences
+       (id, business_id, subscription_id, licence_number, plan_name, issued_at, expires_at, status,
+        authorized_staff, authorized_branches, features_json, verification_hash, issued_by_user_id, notes, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      licenceId,
+      params.businessId,
+      params.subscriptionId,
+      licenceNumber,
+      params.planName,
+      now,
+      params.expiresAt,
+      params.status,
+      params.authorizedStaff,
+      params.authorizedBranches,
+      JSON.stringify(params.features),
+      verificationHash,
+      params.issuedByUserId ?? null,
+      params.notes || '',
+      now,
+      now
+    );
+
+  return { id: licenceId, licenceNumber, status: params.status };
+}
+
+export async function verifyBusinessLicenceServerSide(
+  db: DbClient,
+  businessId: string,
+  expectedLicenceNumber?: string
+): Promise<{
+  valid: boolean;
+  reason?: string;
+  licence: Record<string, unknown> | null;
+  subscription: Record<string, unknown> | null;
+}> {
+  const licence = (await db
+    .prepare(`SELECT * FROM licences WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`)
+    .get(businessId)) as Record<string, unknown> | undefined;
+
+  if (!licence) {
+    return { valid: false, reason: 'No GNV licence issued for this business.', licence: null, subscription: null };
+  }
+
+  if (expectedLicenceNumber && String(licence.licence_number) !== expectedLicenceNumber) {
+    return { valid: false, reason: 'Licence number does not match business record.', licence, subscription: null };
+  }
+
+  const sub = (await db
+    .prepare(`SELECT * FROM subscriptions WHERE id = ? AND business_id = ?`)
+    .get(String(licence.subscription_id), businessId)) as Record<string, unknown> | undefined;
+
+  if (!sub) {
+    return { valid: false, reason: 'Associated subscription record missing.', licence, subscription: null };
+  }
+
+  const expectedDigest = computeLicenceVerificationHash({
+    businessId,
+    subscriptionId: String(sub.id),
+    licenceNumber: String(licence.licence_number),
+    expiresAt: licence.expires_at ? String(licence.expires_at) : null,
+    authorizedStaff: Number(licence.authorized_staff || 0),
+    authorizedBranches: Number(licence.authorized_branches || 0),
+  });
+
+  if (String(licence.verification_hash) !== expectedDigest) {
+    return { valid: false, reason: 'Licence cryptographic integrity verification failed.', licence, subscription: sub };
+  }
+
+  const allowedStatuses = new Set(['active', 'expiring_soon', 'grace_period']);
+  const licStatus = String(licence.status);
+  const subStatus = String(sub.status);
+  if (!allowedStatuses.has(licStatus) || !allowedStatuses.has(subStatus)) {
+    return {
+      valid: false,
+      reason: `Licence is currently ${licStatus} (subscription: ${subStatus}).`,
+      licence,
+      subscription: sub,
+    };
+  }
+
+  return {
+    valid: true,
+    licence: {
+      ...licence,
+      features: safeJsonParse<string[]>(licence.features_json, []),
+    },
+    subscription: sub,
+  };
+}
+
+export async function generateLicenceCertificateData(db: DbClient, businessId: string) {
+  const biz = (await db
+    .prepare(
+      `SELECT b.id, b.name, b.category, b.currency, bp.email, bp.phone
+       FROM businesses b LEFT JOIN business_profiles bp ON bp.business_id = b.id
+       WHERE b.id = ?`
+    )
+    .get(businessId)) as Record<string, unknown> | undefined;
+  if (!biz) throw new DomainError('Business not found', 404);
+
+  const licence = (await db
+    .prepare(`SELECT * FROM licences WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`)
+    .get(businessId)) as Record<string, unknown> | undefined;
+  if (!licence) throw new DomainError('No software licence has been issued for this business yet.', 404);
+
+  const branch = (await db
+    .prepare(`SELECT address, city, state, country FROM branches WHERE business_id = ? ORDER BY is_primary DESC LIMIT 1`)
+    .get(businessId)) as Record<string, unknown> | undefined;
+
+  return {
+    issuer: 'GNV Worldwide • GNV Hospitality Management',
+    licenceNumber: String(licence.licence_number),
+    status: String(licence.status),
+    businessId: String(biz.id),
+    businessName: String(biz.name),
+    category: String(biz.category),
+    location: branch ? `${branch.address}, ${branch.city}, ${branch.state}, ${branch.country}` : '',
+    planName: String(licence.plan_name),
+    issuedAt: String(licence.issued_at),
+    expiresAt: licence.expires_at ? String(licence.expires_at) : null,
+    authorizedStaff: Number(licence.authorized_staff || 0),
+    authorizedBranches: Number(licence.authorized_branches || 0),
+    features: safeJsonParse<string[]>(licence.features_json, []),
+    verificationDigestShort: String(licence.verification_hash || '').slice(0, 16).toUpperCase(),
+  };
+}

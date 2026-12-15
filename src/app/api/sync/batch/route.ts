@@ -14,6 +14,8 @@ import { LocationType } from '@/lib/domain/folios';
 import { createReservation } from '@/lib/domain/reservations';
 import { recordStockMovement } from '@/lib/domain/inventory';
 import { getOrCreateOpenShift } from '@/lib/domain/shifts';
+import { SAAS_FEATURES } from '@/lib/saas/plans';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { DomainError, handleApiError } from '@/lib/utils/format';
 
 export interface OfflineQueueItem {
@@ -35,6 +37,7 @@ export async function POST(req: NextRequest) {
     }
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId, { feature: SAAS_FEATURES.OFFLINE_MODE });
     const results: Array<{
       clientTxId: string;
       status: 'committed' | 'deduplicated' | 'conflict' | 'rejected';

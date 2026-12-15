@@ -13,7 +13,8 @@ export interface AuthSession {
   userId: string;
   email: string;
   fullName: string;
-  portalType: 'customer' | 'staff' | 'ceo';
+  portalType: 'customer' | 'staff' | 'ceo' | 'platform_admin';
+  platformRole: string | null;
   businessId: string | null;
   branchId: string | null;
   departmentId: string | null;
@@ -70,7 +71,7 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
     .prepare(
       `SELECT s.id AS session_id, s.user_id, s.business_id AS session_business_id, s.branch_id AS session_branch_id,
               s.expires_at, s.revoked_at,
-              u.email, u.full_name, u.portal_type, u.is_active AS user_active,
+              u.email, u.full_name, u.portal_type, u.platform_role, u.is_active AS user_active,
               e.id AS employee_id, e.business_id AS emp_business_id, e.branch_id AS emp_branch_id,
               e.department_id, e.role, e.permissions_json, e.status AS emp_status,
               d.type AS department_type, d.name AS department_name,
@@ -108,7 +109,8 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
     userId: String(row.user_id),
     email: String(row.email),
     fullName: String(row.full_name),
-    portalType: row.portal_type as 'customer' | 'staff' | 'ceo',
+    portalType: row.portal_type as 'customer' | 'staff' | 'ceo' | 'platform_admin',
+    platformRole: (row.platform_role || null) as string | null,
     businessId: (row.emp_business_id || row.session_business_id || null) as string | null,
     branchId: (row.emp_branch_id || row.session_branch_id || null) as string | null,
     departmentId: (row.department_id || null) as string | null,
@@ -150,10 +152,23 @@ export async function requireSession(req?: NextRequest): Promise<AuthSession> {
 }
 
 export function requireTenantStaffSession(session: AuthSession): AuthSession & { businessId: string } {
-  if (session.portalType === 'customer' || !session.businessId || !session.employeeId) {
+  if (session.portalType === 'customer' || session.portalType === 'platform_admin' || !session.businessId || !session.employeeId) {
     throw new AuthError('Staff or management access required', 403, 'FORBIDDEN_PORTAL');
   }
   return session as AuthSession & { businessId: string };
+}
+
+export function requirePlatformAdminSession(
+  session: AuthSession,
+  options?: { requireSuperAdmin?: boolean }
+): AuthSession {
+  if (session.portalType !== 'platform_admin') {
+    throw new AuthError('GNV Platform Administrator authorization required', 403, 'FORBIDDEN_PLATFORM_ADMIN');
+  }
+  if (options?.requireSuperAdmin && session.platformRole !== 'super_admin') {
+    throw new AuthError('GNV Super Admin role required for this action', 403, 'FORBIDDEN_SUPER_ADMIN');
+  }
+  return session;
 }
 
 export function requireManagementSession(session: AuthSession): AuthSession & { businessId: string } {

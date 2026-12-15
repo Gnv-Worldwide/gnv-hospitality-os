@@ -11,6 +11,7 @@ import { PERMISSIONS } from '@/lib/auth/permissions';
 import { registerPropertyCustomer } from '@/lib/domain/customers';
 import { createAndRouteOrder } from '@/lib/domain/orders';
 import { LocationType } from '@/lib/domain/folios';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -66,6 +67,7 @@ export async function POST(req: NextRequest) {
     requirePermission(session, PERMISSIONS.BILLING_ADD_CHARGE);
 
     const body = await req.json();
+    await assertSubscriptionAccess(await getDb(), session.businessId);
     const departmentId = String(body.departmentId || session.departmentId || '');
     if (departmentId) {
       await assertDepartmentAccessOrAlert(session, departmentId, 'add customer bill');

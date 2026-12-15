@@ -52,10 +52,10 @@ export function PortalShell({
       <div className="px-4 py-5 border-b border-[var(--border-subtle)]">
         <Link href="/" className="flex items-center gap-2.5">
           <div className="w-8 h-8 rounded-lg bg-sky-500/20 border border-sky-400/40 flex items-center justify-center font-bold text-sky-400">
-            H
+            G
           </div>
           <div>
-            <div className="text-sm font-bold tracking-tight">HOSPITALITY OS</div>
+            <div className="text-sm font-bold tracking-tight">GNV HOSPITALITY</div>
             <div className="text-[11px] text-[var(--text-secondary)] truncate max-w-[160px]">{portalTitle}</div>
           </div>
         </Link>

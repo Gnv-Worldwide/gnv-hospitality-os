@@ -1,0 +1,618 @@
+import type { DbClient } from '@/lib/db/client';
+import { newId, nowIso, withTransaction } from '@/lib/db/client';
+import { recordAuditLog } from '@/lib/domain/audit';
+import { DomainError, generateRef, safeJsonParse } from '@/lib/utils/format';
+import { issueOrUpdateLicenceForSubscription, LicenceStatus } from './licensing';
+import { dispatchSubscriptionNotification } from './notifications';
+import { ensureDefaultSubscriptionPlans, getSubscriptionPlanByCodeOrId, listSubscriptionPlans } from './plans';
+import {
+  activateOrRenewSubscriptionFromVerifiedPayment,
+  addCalendarYears,
+  addDays,
+  ensureBusinessSubscriptionInitialized,
+  getPlatformBankConfig,
+  getPlatformGatewayPublicStatus,
+} from './subscriptions';
+
+export async function getSuperAdminOverview(
+  db: DbClient,
+  filters?: {
+    search?: string;
+    plan?: string;
+    status?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    paymentMethod?: string;
+  }
+) {
+  await ensureDefaultSubscriptionPlans(db);
+
+  // Ensure every registered business has a subscription record
+  const uninitBiz = (await db
+    .prepare(`SELECT id FROM businesses b WHERE NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.business_id = b.id)`)
+    .all()) as Array<{ id: string }>;
+  for (const b of uninitBiz) {
+    await ensureBusinessSubscriptionInitialized(db, b.id);
+  }
+
+  const businessesRows = (await db
+    .prepare(
+      `SELECT b.id, b.slug, b.name, b.category, b.currency, b.status AS business_status, b.suspension_reason, b.created_at,
+              bp.email AS business_email, bp.phone AS business_phone,
+              s.id AS subscription_id, s.plan_code, s.plan_name, s.status AS subscription_status,
+              s.is_trial, s.annual_price, s.max_staff, s.max_branches, s.starts_at, s.expires_at, s.grace_ends_at,
+              l.id AS licence_id, l.licence_number, l.status AS licence_status,
+              (SELECT COUNT(*) FROM employees e WHERE e.business_id = b.id AND e.status = 'active') AS staff_count,
+              (SELECT COUNT(*) FROM branches br WHERE br.business_id = b.id AND br.is_active = 1) AS branch_count,
+              (SELECT COALESCE(SUM(sp.amount), 0) FROM subscription_payments sp WHERE sp.business_id = b.id AND sp.status = 'paid') AS total_paid_subscription
+       FROM businesses b
+       LEFT JOIN business_profiles bp ON bp.business_id = b.id
+       LEFT JOIN subscriptions s ON s.id = (SELECT s2.id FROM subscriptions s2 WHERE s2.business_id = b.id ORDER BY s2.created_at DESC LIMIT 1)
+       LEFT JOIN licences l ON l.business_id = b.id
+       ORDER BY b.created_at DESC`
+    )
+    .all()) as Array<Record<string, unknown>>;
+
+  const nowMs = Date.now();
+  const in30DaysMs = nowMs + 30 * 86_400_000;
+
+  let totalBusinesses = 0;
+  let activeSubscriptions = 0;
+  let expiredSubscriptions = 0;
+  let suspendedBusinesses = 0;
+  let pendingVerificationCount = 0;
+  let approachingExpiryCount = 0;
+
+  const pendingPaymentsBizSet = new Set(
+    (
+      (await db
+        .prepare(
+          `SELECT DISTINCT business_id FROM subscription_payments WHERE status = 'pending_verification'
+           UNION
+           SELECT DISTINCT business_id FROM subscription_invoices WHERE status = 'pending_verification'`
+        )
+        .all()) as Array<{ business_id: string }>
+    ).map((r) => r.business_id)
+  );
+
+  for (const b of businessesRows) {
+    totalBusinesses += 1;
+    const subStatus = String(b.subscription_status || '');
+    const bizStatus = String(b.business_status || '');
+    if (subStatus === 'active' || subStatus === 'expiring_soon') activeSubscriptions += 1;
+    if (subStatus === 'expired') expiredSubscriptions += 1;
+    if (subStatus === 'suspended' || bizStatus === 'suspended') suspendedBusinesses += 1;
+    if (subStatus === 'pending_payment' || pendingPaymentsBizSet.has(String(b.id))) {
+      pendingVerificationCount += 1;
+    }
+    if (b.expires_at) {
+      const expMs = new Date(String(b.expires_at)).getTime();
+      if (expMs > nowMs && expMs <= in30DaysMs) approachingExpiryCount += 1;
+    }
+  }
+
+  // Revenue Analytics (strictly from verified subscription_payments — NEVER hotel customer payments!)
+  const paymentWhere: string[] = ['1=1'];
+  const paymentArgs: unknown[] = [];
+  if (filters?.dateFrom) {
+    paymentWhere.push('sp.created_at >= ?');
+    paymentArgs.push(filters.dateFrom);
+  }
+  if (filters?.dateTo) {
+    paymentWhere.push('sp.created_at <= ?');
+    paymentArgs.push(`${filters.dateTo}T23:59:59.999Z`);
+  }
+  if (filters?.paymentMethod) {
+    paymentWhere.push('sp.provider = ?');
+    paymentArgs.push(filters.paymentMethod);
+  }
+
+  const allSubPayments = (await db
+    .prepare(
+      `SELECT sp.*, b.name AS business_name, si.invoice_number, si.plan_name, si.billing_action
+       FROM subscription_payments sp
+       JOIN businesses b ON b.id = sp.business_id
+       JOIN subscription_invoices si ON si.id = sp.invoice_id
+       WHERE ${paymentWhere.join(' AND ')}
+       ORDER BY sp.created_at DESC LIMIT 200`
+    )
+    .all(...paymentArgs)) as Array<Record<string, unknown>>;
+
+  let grossRevenue = 0;
+  let refundedAmount = 0;
+  let failedPaymentsCount = 0;
+  let pendingTransfersCount = 0;
+  let newSubscriptionRevenue = 0;
+  let renewalRevenue = 0;
+  const revenueByPlanMap = new Map<string, number>();
+  const monthlyRevenueMap = new Map<string, number>();
+  const annualRevenueMap = new Map<string, number>();
+
+  for (const p of allSubPayments) {
+    const st = String(p.status);
+    const amt = Number(p.amount || 0);
+    const planName = String(p.plan_name || 'Unknown');
+    const dt = String(p.created_at || '');
+    const ym = dt.slice(0, 7);
+    const yr = dt.slice(0, 4);
+
+    if (st === 'paid') {
+      grossRevenue += amt;
+      revenueByPlanMap.set(planName, (revenueByPlanMap.get(planName) || 0) + amt);
+      if (ym) monthlyRevenueMap.set(ym, (monthlyRevenueMap.get(ym) || 0) + amt);
+      if (yr) annualRevenueMap.set(yr, (annualRevenueMap.get(yr) || 0) + amt);
+      if (String(p.billing_action) === 'renewal') renewalRevenue += amt;
+      else newSubscriptionRevenue += amt;
+    } else if (st === 'refunded') {
+      refundedAmount += amt;
+    } else if (st === 'failed') {
+      failedPaymentsCount += 1;
+    } else if (st === 'pending_verification') {
+      pendingTransfersCount += 1;
+    }
+  }
+
+  const outstandingInvoices = (await db
+    .prepare(
+      `SELECT si.*, b.name AS business_name
+       FROM subscription_invoices si
+       JOIN businesses b ON b.id = si.business_id
+       WHERE si.status IN ('unpaid', 'pending_verification')
+       ORDER BY si.created_at DESC LIMIT 50`
+    )
+    .all()) as Array<Record<string, unknown>>;
+
+  const search = (filters?.search || '').trim().toLowerCase();
+  const filteredBusinesses = businessesRows.filter((b) => {
+    if (filters?.plan && String(b.plan_code) !== filters.plan) return false;
+    if (filters?.status && String(b.subscription_status) !== filters.status) return false;
+    if (filters?.dateFrom && String(b.created_at) < filters.dateFrom) return false;
+    if (filters?.dateTo && String(b.created_at) > `${filters.dateTo}T23:59:59.999Z`) return false;
+    if (search) {
+      const hay = [
+        b.name,
+        b.business_email,
+        b.business_phone,
+        b.licence_number,
+        b.slug,
+      ]
+        .map((v) => String(v || '').toLowerCase())
+        .join(' ');
+      if (!hay.includes(search)) return false;
+    }
+    return true;
+  });
+
+  const [plans, promos, auditLogs, platformBank] = await Promise.all([
+    listSubscriptionPlans(db, { includeArchived: true, includeInactive: true }),
+    db.prepare(`SELECT * FROM promotional_offers ORDER BY created_at DESC`).all(),
+    db
+      .prepare(
+        `SELECT * FROM audit_logs
+         WHERE action LIKE 'subscription%' OR action LIKE 'licence%' OR action LIKE 'platform%' OR action LIKE 'plan%' OR business_id IS NULL
+         ORDER BY created_at DESC LIMIT 100`
+      )
+      .all(),
+    getPlatformBankConfig(db),
+  ]);
+
+  return {
+    kpis: {
+      totalBusinesses,
+      activeSubscriptions,
+      expiredSubscriptions,
+      suspendedBusinesses,
+      pendingVerificationCount,
+      approachingExpiryCount,
+      grossRevenue,
+      refundedAmount,
+      netRevenue: Math.max(0, grossRevenue - refundedAmount),
+      newSubscriptionRevenue,
+      renewalRevenue,
+      pendingTransfersCount,
+      failedPaymentsCount,
+      outstandingInvoicesCount: outstandingInvoices.length,
+    },
+    revenueByPlan: Array.from(revenueByPlanMap.entries()).map(([planName, total]) => ({ planName, total })),
+    monthlyRevenue: Array.from(monthlyRevenueMap.entries()).map(([month, total]) => ({ month, total })),
+    annualRevenue: Array.from(annualRevenueMap.entries()).map(([year, total]) => ({ year, total })),
+    businesses: filteredBusinesses,
+    payments: allSubPayments,
+    pendingTransfers: allSubPayments.filter((p) => String(p.status) === 'pending_verification'),
+    outstandingInvoices,
+    plans,
+    promos,
+    auditLogs,
+    platformBank,
+    platformGateways: getPlatformGatewayPublicStatus(),
+  };
+}
+
+export async function getSuperAdminBusinessDetail(db: DbClient, businessId: string) {
+  await ensureBusinessSubscriptionInitialized(db, businessId);
+  const business = (await db
+    .prepare(
+      `SELECT b.*, bp.logo_url, bp.description, bp.phone, bp.email, bp.website, bp.operating_hours
+       FROM businesses b LEFT JOIN business_profiles bp ON bp.business_id = b.id
+       WHERE b.id = ?`
+    )
+    .get(businessId)) as Record<string, unknown> | undefined;
+  if (!business) throw new DomainError('Business not found', 404);
+
+  const [subscription, licence, branches, staff, invoices, payments, notifications] = await Promise.all([
+    db.prepare(`SELECT * FROM subscriptions WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`).get(businessId) as Promise<Record<string, unknown> | undefined>,
+    db.prepare(`SELECT * FROM licences WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`).get(businessId) as Promise<Record<string, unknown> | undefined>,
+    db.prepare(`SELECT id, name, code, city, state, is_primary, is_active FROM branches WHERE business_id = ?`).all(businessId),
+    db
+      .prepare(
+        `SELECT e.id, u.full_name, u.email, e.role, e.status, e.employee_code
+         FROM employees e JOIN users u ON u.id = e.user_id
+         WHERE e.business_id = ? ORDER BY e.hired_at DESC`
+      )
+      .all(businessId),
+    db.prepare(`SELECT * FROM subscription_invoices WHERE business_id = ? ORDER BY created_at DESC`).all(businessId),
+    db.prepare(`SELECT * FROM subscription_payments WHERE business_id = ? ORDER BY created_at DESC`).all(businessId),
+    db.prepare(`SELECT * FROM subscription_notifications WHERE business_id = ? ORDER BY created_at DESC LIMIT 30`).all(businessId),
+  ]);
+
+  return {
+    business,
+    subscription: subscription
+      ? { ...subscription, features: safeJsonParse<string[]>(subscription.features_json, []) }
+      : null,
+    licence,
+    branches,
+    staff,
+    invoices,
+    payments,
+    notifications,
+  };
+}
+
+export async function adminPerformBusinessAction(
+  db: DbClient,
+  params: {
+    businessId: string;
+    action: 'activate' | 'suspend' | 'reactivate' | 'extend' | 'change_plan' | 'cancel';
+    planCodeOrId?: string;
+    extendDays?: number;
+    reason: string;
+    actorUserId: string;
+    actorName: string;
+  }
+) {
+  const reason = params.reason.trim();
+  if (!reason) {
+    throw new DomainError('A recorded administrative reason is required for this action.', 400);
+  }
+
+  await ensureBusinessSubscriptionInitialized(db, params.businessId);
+  const now = new Date();
+  const nowStr = now.toISOString();
+
+  return withTransaction(async (tx) => {
+    const sub = (await tx
+      .prepare(`SELECT * FROM subscriptions WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`)
+      .get(params.businessId)) as Record<string, unknown>;
+    const subId = String(sub.id);
+    const prevStatus = String(sub.status);
+
+    if (params.action === 'suspend') {
+      await tx
+        .prepare(
+          `UPDATE subscriptions SET status = 'suspended', suspended_at = ?, suspension_reason = ?, updated_at = ? WHERE id = ?`
+        )
+        .run(nowStr, reason, nowStr, subId);
+      await tx
+        .prepare(`UPDATE businesses SET status = 'suspended', suspension_reason = ?, updated_at = ? WHERE id = ?`)
+        .run(reason, nowStr, params.businessId);
+      await tx
+        .prepare(`UPDATE licences SET status = 'suspended', notes = ?, updated_at = ? WHERE subscription_id = ?`)
+        .run(reason, nowStr, subId);
+
+      await dispatchSubscriptionNotification(tx, {
+        businessId: params.businessId,
+        subscriptionId: subId,
+        milestone: 'suspended',
+        title: `GNV Subscription Suspended`,
+        message: `Your GNV Hospitality Management subscription has been suspended: ${reason}. Please contact GNV Support.`,
+      });
+    } else if (params.action === 'cancel') {
+      await tx
+        .prepare(
+          `UPDATE subscriptions SET status = 'cancelled', cancelled_at = ?, cancellation_reason = ?, updated_at = ? WHERE id = ?`
+        )
+        .run(nowStr, reason, nowStr, subId);
+      await tx
+        .prepare(`UPDATE licences SET status = 'cancelled', notes = ?, updated_at = ? WHERE subscription_id = ?`)
+        .run(reason, nowStr, subId);
+    } else if (params.action === 'activate' || params.action === 'reactivate') {
+      const existingExp = sub.expires_at ? new Date(String(sub.expires_at)) : null;
+      const newExpiresAt =
+        existingExp && existingExp.getTime() > now.getTime()
+          ? existingExp.toISOString()
+          : addCalendarYears(now, 1).toISOString();
+      const graceEndsAt = addDays(newExpiresAt, Number(sub.grace_period_days || 7)).toISOString();
+
+      await tx
+        .prepare(
+          `UPDATE subscriptions
+           SET status = 'active', is_trial = 0, starts_at = COALESCE(starts_at, ?), expires_at = ?,
+               grace_ends_at = ?, suspended_at = NULL, suspension_reason = '', cancelled_at = NULL,
+               cancellation_reason = '', updated_at = ?
+           WHERE id = ?`
+        )
+        .run(nowStr, newExpiresAt, graceEndsAt, nowStr, subId);
+      await tx
+        .prepare(`UPDATE businesses SET status = 'active', suspension_reason = '', updated_at = ? WHERE id = ?`)
+        .run(nowStr, params.businessId);
+      await issueOrUpdateLicenceForSubscription(tx, {
+        businessId: params.businessId,
+        subscriptionId: subId,
+        planName: String(sub.plan_name),
+        expiresAt: newExpiresAt,
+        status: 'active',
+        authorizedStaff: Number(sub.max_staff || 3),
+        authorizedBranches: Number(sub.max_branches || 1),
+        features: safeJsonParse<string[]>(sub.features_json, []),
+        issuedByUserId: params.actorUserId,
+        notes: `${params.action}: ${reason}`,
+      });
+
+      await dispatchSubscriptionNotification(tx, {
+        businessId: params.businessId,
+        subscriptionId: subId,
+        milestone: 'reactivated',
+        title: `GNV Subscription Active`,
+        message: `Your GNV Hospitality Management subscription and licence are active until ${newExpiresAt.slice(0, 10)}. Note: ${reason}`,
+      });
+    } else if (params.action === 'extend') {
+      const days = Math.max(1, Math.min(730, Number(params.extendDays || 30)));
+      const base =
+        sub.expires_at && new Date(String(sub.expires_at)).getTime() > now.getTime()
+          ? new Date(String(sub.expires_at))
+          : now;
+      const newExpiresAt = addDays(base, days).toISOString();
+      const graceEndsAt = addDays(newExpiresAt, Number(sub.grace_period_days || 7)).toISOString();
+
+      await tx
+        .prepare(
+          `UPDATE subscriptions
+           SET status = 'active', expires_at = ?, grace_ends_at = ?, last_reminder_stage = '', updated_at = ?
+           WHERE id = ?`
+        )
+        .run(newExpiresAt, graceEndsAt, nowStr, subId);
+      await tx
+        .prepare(`UPDATE businesses SET status = 'active', suspension_reason = '', updated_at = ? WHERE id = ?`)
+        .run(nowStr, params.businessId);
+      await issueOrUpdateLicenceForSubscription(tx, {
+        businessId: params.businessId,
+        subscriptionId: subId,
+        planName: String(sub.plan_name),
+        expiresAt: newExpiresAt,
+        status: 'active',
+        authorizedStaff: Number(sub.max_staff || 3),
+        authorizedBranches: Number(sub.max_branches || 1),
+        features: safeJsonParse<string[]>(sub.features_json, []),
+        issuedByUserId: params.actorUserId,
+        notes: `Manual extension +${days}d: ${reason}`,
+      });
+    } else if (params.action === 'change_plan') {
+      if (!params.planCodeOrId) throw new DomainError('Target plan is required', 400);
+      const newPlan = await getSubscriptionPlanByCodeOrId(tx, params.planCodeOrId);
+      if (!newPlan) throw new DomainError('Subscription plan not found', 404);
+
+      const newExpiresAt = sub.expires_at ? String(sub.expires_at) : addCalendarYears(now, 1).toISOString();
+      const licStatus = (['active', 'expiring_soon', 'grace_period', 'expired', 'suspended', 'cancelled'].includes(prevStatus)
+        ? prevStatus
+        : 'active') as LicenceStatus;
+
+      await tx
+        .prepare(
+          `UPDATE subscriptions
+           SET plan_id = ?, plan_code = ?, plan_name = ?, annual_price = ?, currency = ?,
+               max_staff = ?, max_branches = ?, features_json = ?, expires_at = COALESCE(expires_at, ?), updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          newPlan.id,
+          newPlan.code,
+          newPlan.name,
+          newPlan.effectiveAnnualPrice,
+          newPlan.currency,
+          newPlan.maxStaff,
+          newPlan.maxBranches,
+          JSON.stringify(newPlan.features),
+          newExpiresAt,
+          nowStr,
+          subId
+        );
+
+      await issueOrUpdateLicenceForSubscription(tx, {
+        businessId: params.businessId,
+        subscriptionId: subId,
+        planName: newPlan.name,
+        expiresAt: newExpiresAt,
+        status: licStatus,
+        authorizedStaff: newPlan.maxStaff,
+        authorizedBranches: newPlan.maxBranches,
+        features: newPlan.features,
+        issuedByUserId: params.actorUserId,
+        notes: `Plan changed to ${newPlan.name}: ${reason}`,
+      });
+    }
+
+    await recordAuditLog(tx, {
+      businessId: params.businessId,
+      actorUserId: params.actorUserId,
+      actorName: params.actorName,
+      action: `platform_subscription_${params.action}`,
+      entityType: 'subscription',
+      entityId: subId,
+      previousValue: { status: prevStatus, planCode: sub.plan_code, expiresAt: sub.expires_at },
+      newValue: { action: params.action, reason, planCodeOrId: params.planCodeOrId, extendDays: params.extendDays },
+    });
+
+    return { ok: true };
+  });
+}
+
+export async function adminReviewSubscriptionTransfer(
+  db: DbClient,
+  params: {
+    paymentId: string;
+    decision: 'approve' | 'reject';
+    notes: string;
+    actorUserId: string;
+    actorName: string;
+  }
+) {
+  return withTransaction(async (tx) => {
+    const pay = (await tx
+      .prepare(`SELECT * FROM subscription_payments WHERE id = ?`)
+      .get(params.paymentId)) as Record<string, unknown> | undefined;
+    if (!pay) throw new DomainError('Subscription payment record not found.', 404);
+    if (String(pay.status) !== 'pending_verification') {
+      throw new DomainError(`Transfer already processed (${pay.status}).`, 400);
+    }
+
+    const nowStr = nowIso();
+    if (params.decision === 'reject') {
+      await tx
+        .prepare(
+          `UPDATE subscription_payments
+           SET status = 'rejected', rejection_reason = ?, verified_by_user_id = ?, verified_by_name = ?, verified_at = ?
+           WHERE id = ?`
+        )
+        .run(params.notes || 'Transfer could not be matched to GNV bank statement.', params.actorUserId, params.actorName, nowStr, params.paymentId);
+      await tx
+        .prepare(`UPDATE subscription_invoices SET status = 'unpaid' WHERE id = ?`)
+        .run(String(pay.invoice_id));
+
+      await recordAuditLog(tx, {
+        businessId: String(pay.business_id),
+        actorUserId: params.actorUserId,
+        actorName: params.actorName,
+        action: 'subscription_bank_transfer_rejected',
+        entityType: 'subscription_payment',
+        entityId: params.paymentId,
+        newValue: { paymentRef: pay.payment_ref, reason: params.notes },
+      });
+
+      await dispatchSubscriptionNotification(tx, {
+        businessId: String(pay.business_id),
+        subscriptionId: pay.subscription_id ? String(pay.subscription_id) : null,
+        milestone: 'payment_failed',
+        title: `GNV Bank Transfer Could Not Be Verified`,
+        message: `Transfer ${pay.payment_ref} was rejected by GNV Billing: ${params.notes || 'No matching deposit found'}.`,
+      });
+      return { ok: true, status: 'rejected' };
+    }
+
+    const res = await activateOrRenewSubscriptionFromVerifiedPayment(tx, {
+      invoiceId: String(pay.invoice_id),
+      paymentId: params.paymentId,
+      paymentRef: String(pay.payment_ref),
+      provider: 'bank_transfer',
+      providerRef: `BANK-VER-${String(pay.payment_ref)}`,
+      paidAmount: Number(pay.amount),
+      verifiedByUserId: params.actorUserId,
+      verifiedByName: `GNV Admin: ${params.actorName}`,
+    });
+
+    return { ok: true, status: 'paid', ...res };
+  });
+}
+
+export async function adminRefundSubscriptionPayment(
+  db: DbClient,
+  params: {
+    paymentId: string;
+    reason: string;
+    actorUserId: string;
+    actorName: string;
+  }
+) {
+  if (!params.reason.trim()) throw new DomainError('Refund reason is required.', 400);
+  return withTransaction(async (tx) => {
+    const pay = (await tx
+      .prepare(`SELECT * FROM subscription_payments WHERE id = ?`)
+      .get(params.paymentId)) as Record<string, unknown> | undefined;
+    if (!pay) throw new DomainError('Subscription payment not found.', 404);
+    if (String(pay.status) !== 'paid') throw new DomainError('Only paid transactions can be refunded.', 400);
+
+    await tx
+      .prepare(`UPDATE subscription_payments SET status = 'refunded', rejection_reason = ? WHERE id = ?`)
+      .run(params.reason, params.paymentId);
+    await tx
+      .prepare(`UPDATE subscription_invoices SET status = 'refunded' WHERE id = ?`)
+      .run(String(pay.invoice_id));
+    await tx
+      .prepare(`UPDATE platform_subscription_ledger SET status = 'failed' WHERE payment_ref = ?`)
+      .run(String(pay.payment_ref));
+
+    await recordAuditLog(tx, {
+      businessId: String(pay.business_id),
+      actorUserId: params.actorUserId,
+      actorName: params.actorName,
+      action: 'platform_subscription_refunded',
+      entityType: 'subscription_payment',
+      entityId: params.paymentId,
+      newValue: { amount: pay.amount, paymentRef: pay.payment_ref, reason: params.reason },
+    });
+
+    return { ok: true };
+  });
+}
+
+export async function createPromoOffer(
+  db: DbClient,
+  params: {
+    code: string;
+    title: string;
+    description?: string;
+    discountType: 'percentage' | 'fixed';
+    discountValue: number;
+    applicablePlanCode?: string;
+    maxRedemptions?: number;
+    validUntil?: string;
+    actorUserId: string;
+    actorName: string;
+  }
+) {
+  const cleanCode = params.code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  if (!cleanCode || !params.title.trim() || params.discountValue <= 0) {
+    throw new DomainError('Promo code, title, and positive discount value are required.', 400);
+  }
+  const id = newId('prm');
+  await db
+    .prepare(
+      `INSERT INTO promotional_offers
+       (id, code, title, description, discount_type, discount_value, applicable_plan_code, max_redemptions, valid_until, is_active, created_by_user_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+    )
+    .run(
+      id,
+      cleanCode,
+      params.title.trim(),
+      String(params.description || ''),
+      params.discountType,
+      Number(params.discountValue),
+      String(params.applicablePlanCode || '').trim(),
+      Number(params.maxRedemptions || 0),
+      params.validUntil || null,
+      params.actorUserId
+    );
+
+  await recordAuditLog(db, {
+    businessId: null,
+    actorUserId: params.actorUserId,
+    actorName: params.actorName,
+    action: 'platform_promo_created',
+    entityType: 'promotional_offer',
+    entityId: id,
+    newValue: { code: cleanCode, discountType: params.discountType, discountValue: params.discountValue },
+  });
+
+  return { id, code: cleanCode, ref: generateRef('PRM') };
+}

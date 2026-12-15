@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS businesses (
   supports_delivery INTEGER NOT NULL DEFAULT 1,
   delivery_fee REAL NOT NULL DEFAULT 1500,
   status TEXT NOT NULL DEFAULT 'active',
+  suspension_reason TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -64,7 +65,8 @@ CREATE TABLE IF NOT EXISTS users (
   phone TEXT DEFAULT '',
   password_hash TEXT NOT NULL,
   full_name TEXT NOT NULL,
-  portal_type TEXT NOT NULL CHECK(portal_type IN ('customer', 'staff', 'ceo')),
+  portal_type TEXT NOT NULL CHECK(portal_type IN ('customer', 'staff', 'ceo', 'platform_admin')),
+  platform_role TEXT NOT NULL DEFAULT '',
   is_active INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -524,7 +526,7 @@ CREATE INDEX IF NOT EXISTS idx_lp_alerts_business ON loss_prevention_alerts(busi
 
 CREATE TABLE IF NOT EXISTS audit_logs (
   id TEXT PRIMARY KEY,
-  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  business_id TEXT REFERENCES businesses(id) ON DELETE CASCADE,
   branch_id TEXT REFERENCES branches(id) ON DELETE SET NULL,
   department_id TEXT REFERENCES departments(id) ON DELETE SET NULL,
   actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
@@ -806,4 +808,182 @@ CREATE TABLE IF NOT EXISTS folio_charges (
 );
 CREATE INDEX IF NOT EXISTS idx_folio_charges_folio ON folio_charges(business_id, folio_id, department_id, payment_status);
 CREATE INDEX IF NOT EXISTS idx_folio_charges_created ON folio_charges(business_id, created_at);
+
+CREATE TABLE IF NOT EXISTS subscription_plans (
+  id TEXT PRIMARY KEY,
+  code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  annual_price REAL NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'NGN',
+  duration_days INTEGER NOT NULL DEFAULT 365,
+  max_staff INTEGER NOT NULL DEFAULT 3,
+  max_branches INTEGER NOT NULL DEFAULT 1,
+  features_json TEXT NOT NULL DEFAULT '[]',
+  promo_discount_pct REAL NOT NULL DEFAULT 0,
+  promo_label TEXT NOT NULL DEFAULT '',
+  is_custom INTEGER NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  is_archived INTEGER NOT NULL DEFAULT 0,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS promotional_offers (
+  id TEXT PRIMARY KEY,
+  code TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  discount_type TEXT NOT NULL CHECK(discount_type IN ('percentage', 'fixed')),
+  discount_value REAL NOT NULL DEFAULT 0,
+  applicable_plan_code TEXT NOT NULL DEFAULT '',
+  max_redemptions INTEGER NOT NULL DEFAULT 0,
+  redemptions_count INTEGER NOT NULL DEFAULT 0,
+  valid_from TEXT,
+  valid_until TEXT,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  plan_id TEXT NOT NULL REFERENCES subscription_plans(id),
+  plan_code TEXT NOT NULL,
+  plan_name TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('pending_payment', 'active', 'expiring_soon', 'grace_period', 'expired', 'suspended', 'cancelled')),
+  is_trial INTEGER NOT NULL DEFAULT 0,
+  annual_price REAL NOT NULL DEFAULT 0,
+  currency TEXT NOT NULL DEFAULT 'NGN',
+  max_staff INTEGER NOT NULL DEFAULT 3,
+  max_branches INTEGER NOT NULL DEFAULT 1,
+  features_json TEXT NOT NULL DEFAULT '[]',
+  starts_at TEXT,
+  expires_at TEXT,
+  grace_period_days INTEGER NOT NULL DEFAULT 7,
+  grace_ends_at TEXT,
+  auto_renew_consent INTEGER NOT NULL DEFAULT 0,
+  suspended_at TEXT,
+  suspension_reason TEXT NOT NULL DEFAULT '',
+  cancelled_at TEXT,
+  cancellation_reason TEXT NOT NULL DEFAULT '',
+  last_reminder_stage TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_biz ON subscriptions(business_id, status, expires_at);
+
+CREATE TABLE IF NOT EXISTS licences (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  subscription_id TEXT NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
+  licence_number TEXT NOT NULL UNIQUE,
+  plan_name TEXT NOT NULL,
+  issued_at TEXT NOT NULL DEFAULT (datetime('now')),
+  expires_at TEXT,
+  status TEXT NOT NULL CHECK(status IN ('pending', 'active', 'expiring_soon', 'grace_period', 'expired', 'suspended', 'cancelled')),
+  authorized_staff INTEGER NOT NULL DEFAULT 3,
+  authorized_branches INTEGER NOT NULL DEFAULT 1,
+  features_json TEXT NOT NULL DEFAULT '[]',
+  verification_hash TEXT NOT NULL DEFAULT '',
+  issued_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_licences_biz ON licences(business_id, status);
+CREATE INDEX IF NOT EXISTS idx_licences_num ON licences(licence_number);
+
+CREATE TABLE IF NOT EXISTS subscription_invoices (
+  id TEXT PRIMARY KEY,
+  invoice_number TEXT NOT NULL UNIQUE,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  subscription_id TEXT REFERENCES subscriptions(id) ON DELETE SET NULL,
+  plan_id TEXT NOT NULL REFERENCES subscription_plans(id),
+  plan_name TEXT NOT NULL,
+  billing_action TEXT NOT NULL CHECK(billing_action IN ('initial', 'renewal', 'upgrade', 'custom')),
+  subtotal_amount REAL NOT NULL DEFAULT 0,
+  discount_amount REAL NOT NULL DEFAULT 0,
+  promo_code TEXT NOT NULL DEFAULT '',
+  total_amount REAL NOT NULL DEFAULT 0,
+  currency TEXT NOT NULL DEFAULT 'NGN',
+  status TEXT NOT NULL CHECK(status IN ('unpaid', 'pending_verification', 'paid', 'failed', 'refunded', 'cancelled')),
+  due_date TEXT NOT NULL DEFAULT (datetime('now')),
+  paid_at TEXT,
+  receipt_number TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_sub_invoices_biz ON subscription_invoices(business_id, status, created_at);
+
+CREATE TABLE IF NOT EXISTS subscription_payments (
+  id TEXT PRIMARY KEY,
+  payment_ref TEXT NOT NULL UNIQUE,
+  invoice_id TEXT NOT NULL REFERENCES subscription_invoices(id) ON DELETE CASCADE,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  subscription_id TEXT REFERENCES subscriptions(id) ON DELETE SET NULL,
+  provider TEXT NOT NULL CHECK(provider IN ('paystack', 'flutterwave', 'bank_transfer', 'manual_comp')),
+  amount REAL NOT NULL DEFAULT 0,
+  currency TEXT NOT NULL DEFAULT 'NGN',
+  status TEXT NOT NULL CHECK(status IN ('initiated', 'pending_verification', 'paid', 'failed', 'refunded', 'rejected')),
+  provider_ref TEXT NOT NULL DEFAULT '',
+  payer_email TEXT NOT NULL DEFAULT '',
+  transfer_sender_name TEXT NOT NULL DEFAULT '',
+  transfer_bank_name TEXT NOT NULL DEFAULT '',
+  transfer_proof_url TEXT NOT NULL DEFAULT '',
+  verified_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  verified_by_name TEXT NOT NULL DEFAULT '',
+  verified_at TEXT,
+  rejection_reason TEXT NOT NULL DEFAULT '',
+  receipt_number TEXT NOT NULL DEFAULT '',
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_sub_payments_biz ON subscription_payments(business_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_sub_payments_ref ON subscription_payments(payment_ref);
+
+CREATE TABLE IF NOT EXISTS payment_webhook_events (
+  id TEXT PRIMARY KEY,
+  scope TEXT NOT NULL CHECK(scope IN ('platform_subscription', 'business_customer')),
+  provider TEXT NOT NULL,
+  event_key TEXT NOT NULL UNIQUE,
+  business_id TEXT REFERENCES businesses(id) ON DELETE SET NULL,
+  status TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  processed_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS subscription_notifications (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  subscription_id TEXT REFERENCES subscriptions(id) ON DELETE SET NULL,
+  milestone TEXT NOT NULL,
+  channel TEXT NOT NULL CHECK(channel IN ('in_app', 'email', 'whatsapp')),
+  recipient TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL,
+  body TEXT NOT NULL,
+  delivery_status TEXT NOT NULL DEFAULT 'sent',
+  external_ref TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_sub_notif_biz ON subscription_notifications(business_id, created_at);
+
+CREATE TABLE IF NOT EXISTS platform_settings (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL DEFAULT '{}',
+  updated_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS business_onboarding_steps (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  step_key TEXT NOT NULL,
+  title TEXT NOT NULL,
+  is_completed INTEGER NOT NULL DEFAULT 0,
+  completed_at TEXT,
+  UNIQUE(business_id, step_key)
+);
 `;

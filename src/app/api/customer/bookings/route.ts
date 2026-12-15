@@ -4,6 +4,7 @@ import { requireSession } from '@/lib/auth/session';
 import { createReservation } from '@/lib/domain/reservations';
 import { initializePaymentWithProvider } from '@/lib/payments/providers';
 import { isBusinessPaymentMethodEnabled, PaymentMethodKey } from '@/lib/payments/business-config';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { generateRef, handleApiError, safeJsonParse } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -63,6 +64,9 @@ export async function POST(req: NextRequest) {
     const isOnlineGateway = paymentMethod === 'paystack' || paymentMethod === 'flutterwave' || paymentMethod === 'online';
 
     const db = await getDb();
+    if (businessId) {
+      await assertSubscriptionAccess(db, businessId);
+    }
     const methodCheckKey: PaymentMethodKey =
       paymentMethod === 'paystack' || paymentMethod === 'online'
         ? 'paystack'

@@ -1,9 +1,10 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { Building2, Upload } from 'lucide-react';
+import { Award, Building2, Upload } from 'lucide-react';
+import { formatMoney } from '@/lib/utils/format';
 
 const BUSINESS_CATEGORIES = [
   'Hotels',
@@ -42,9 +43,32 @@ export default function RegisterBusinessPage() {
     ownerEmail: '',
     ownerPhone: '',
     ownerPassword: '',
+    planCode: 'essential',
+    promoCode: '',
   });
+  const [plans, setPlans] = useState<Array<{
+    id: string;
+    code: string;
+    name: string;
+    description: string;
+    annualPrice: number;
+    effectiveAnnualPrice: number;
+    currency: string;
+    maxStaff: number;
+    maxBranches: number;
+    promoLabel: string;
+  }>>([]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    fetch('/api/public/plans')
+      .then((r) => r.json())
+      .then((d) => {
+        if (Array.isArray(d.plans)) setPlans(d.plans);
+      })
+      .catch(() => {});
+  }, []);
 
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -97,7 +121,7 @@ export default function RegisterBusinessPage() {
             </Link>
             <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2 pt-1">
               <Building2 className="w-6 h-6 text-sky-400" />
-              Register Hospitality Business (Multi-Tenant Onboarding)
+              Register Hospitality Business — GNV Hospitality Management
             </h1>
             <p className="text-xs text-[var(--text-secondary)]">
               Provisions your isolated database workspace, public directory page, branches, starter departments, and CEO account.
@@ -261,12 +285,64 @@ export default function RegisterBusinessPage() {
             </div>
           </div>
 
+          <div className="space-y-4">
+            <h2 className="text-xs font-bold uppercase tracking-wider text-sky-400 flex items-center gap-1.5">
+              <Award className="w-4 h-4" />
+              4. Select Annual GNV Subscription Plan
+            </h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {plans.map((p) => {
+                const selected = form.planCode === p.code;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => setForm((prev) => ({ ...prev, planCode: p.code }))}
+                    className={`text-left rounded-2xl border p-4 transition flex flex-col justify-between gap-2 ${
+                      selected
+                        ? 'border-sky-500 bg-sky-500/15 ring-1 ring-sky-400'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-app)] hover:border-sky-500/40'
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-bold text-sm">{p.name}</span>
+                        {p.promoLabel && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400 font-semibold">
+                            {p.promoLabel}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-base font-bold text-sky-400 mt-1">
+                        {formatMoney(p.effectiveAnnualPrice, p.currency)}
+                        <span className="text-[11px] font-normal text-[var(--text-secondary)]"> /year</span>
+                      </div>
+                      <p className="text-[11px] text-[var(--text-secondary)] mt-1.5 line-clamp-2">{p.description}</p>
+                    </div>
+                    <div className="text-[11px] font-medium pt-2 border-t border-[var(--border-subtle)]">
+                      Up to {p.maxStaff} Staff • {p.maxBranches} Branch(es)
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="max-w-xs">
+              <label className="block text-xs text-[var(--text-secondary)] mb-1">Promotional / Offer Code (Optional)</label>
+              <input
+                value={form.promoCode}
+                onChange={setField('promoCode')}
+                placeholder="e.g. GNVWELCOME10"
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 uppercase text-xs"
+              />
+            </div>
+          </div>
+
           <button
             type="submit"
             disabled={loading}
             className="w-full rounded-xl bg-sky-600 hover:bg-sky-500 text-white py-3 font-bold text-sm disabled:opacity-50"
           >
-            {loading ? 'Provisioning Multi-Tenant Workspace...' : 'Create Business Workspace & Enter CEO Portal'}
+            {loading ? 'Provisioning Multi-Tenant Workspace...' : 'Create Business & Proceed to Subscription Activation'}
           </button>
         </form>
       </div>

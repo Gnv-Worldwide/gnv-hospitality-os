@@ -9,6 +9,7 @@ import {
 } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { createAndRouteOrder } from '@/lib/domain/orders';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
@@ -18,6 +19,7 @@ export async function POST(req: NextRequest) {
     requirePermission(session, PERMISSIONS.POS_ORDERS_MANAGE);
 
     const body = await req.json();
+    await assertSubscriptionAccess(await getDb(), session.businessId);
     const branchId = String(body.branchId || session.branchId || '');
     const departmentId = String(body.departmentId || session.departmentId || '');
     if (departmentId) {
