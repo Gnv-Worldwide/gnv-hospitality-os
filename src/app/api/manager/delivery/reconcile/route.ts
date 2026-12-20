@@ -1,0 +1,35 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getDb } from '@/lib/db/client';
+import { requirePermission, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
+import { PERMISSIONS } from '@/lib/auth/permissions';
+import { reconcileRiderCashRemittance } from '@/lib/domain/delivery';
+import { handleApiError } from '@/lib/utils/format';
+
+export async function POST(req: NextRequest) {
+  try {
+    const rawSession = await requireSession(req);
+    const session = requireTenantStaffSession(rawSession);
+    requirePermission(session, PERMISSIONS.DELIVERY_MANAGE);
+    const body = await req.json();
+    const db = await getDb();
+
+    if (!body.deliveryId) {
+      return NextResponse.json({ error: 'deliveryId is required' }, { status: 400 });
+    }
+
+    const result = await reconcileRiderCashRemittance(db, {
+      deliveryId: String(body.deliveryId),
+      businessId: session.businessId,
+      amountRemitted: Number(body.amountRemitted || 0),
+      riderPayoutAmount: body.riderPayoutAmount !== undefined ? Number(body.riderPayoutAmount) : undefined,
+      notes: body.notes ? String(body.notes) : undefined,
+      idempotencyKey: body.idempotencyKey ? String(body.idempotencyKey) : undefined,
+      actorUserId: session.userId,
+      actorName: session.fullName,
+    });
+
+    return NextResponse.json({ ok: true, ...result });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}

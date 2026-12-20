@@ -7,7 +7,54 @@ export function normalizePhone(rawPhone: string): string {
   const cleaned = rawPhone.trim().replace(/[\s\-().]/g, '');
   if (!cleaned) return '';
   if (cleaned.startsWith('00')) return `+${cleaned.slice(2)}`;
+  // Convert standard Nigerian 11-digit local numbers (e.g. 0803..., 0812..., 0701..., 0901..., 0912...) to +234
+  if (/^0[789][01]\d{8}$/.test(cleaned)) {
+    return `+234${cleaned.slice(1)}`;
+  }
+  // Convert 234803... (without leading +) to +234803...
+  if (/^234[789][01]\d{8}$/.test(cleaned)) {
+    return `+${cleaned}`;
+  }
   return cleaned;
+}
+
+export function validateAndNormalizePhone(
+  rawPhone: string
+): { valid: boolean; normalized: string; error?: string } {
+  const raw = String(rawPhone || '').trim();
+  if (!raw) {
+    return { valid: false, normalized: '', error: 'Phone number is required' };
+  }
+  // Reject alphabetic characters or unexpected symbols
+  if (/[a-zA-Z]/.test(raw) || !/^[+\d\s\-().]+$/.test(raw)) {
+    return {
+      valid: false,
+      normalized: '',
+      error: 'Phone number contains invalid characters. Use digits and an optional country code (e.g. +2348031234567).',
+    };
+  }
+  const normalized = normalizePhone(raw);
+  const digits = normalized.replace(/\D/g, '');
+  if (digits.length < 7 || digits.length > 15) {
+    return {
+      valid: false,
+      normalized: '',
+      error: 'Enter a valid Nigerian or international phone number (7 to 15 digits with country code, e.g. +2348031234567).',
+    };
+  }
+  if (/^0+$/.test(digits) || new Set(digits.split('')).size <= 1) {
+    return {
+      valid: false,
+      normalized: '',
+      error: 'Please enter a valid reachable phone number.',
+    };
+  }
+  const e164 = normalized.startsWith('+') ? `+${digits}` : `+${digits}`;
+  // Preserve explicit Nigerian local format conversion or E.164 international format
+  return {
+    valid: true,
+    normalized: normalized.startsWith('+') ? e164 : normalized,
+  };
 }
 
 function phoneMatchVariants(rawPhone: string): string[] {

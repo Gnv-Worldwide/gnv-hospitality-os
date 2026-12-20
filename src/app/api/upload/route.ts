@@ -1,38 +1,83 @@
 import { NextRequest, NextResponse } from 'next/server';
-import fs from 'node:fs/promises';
-import path from 'node:path';
+import { getDb } from '@/lib/db/client';
 import { getCurrentSession } from '@/lib/auth/session';
+import { recordAuditLog } from '@/lib/domain/audit';
+import { storeValidatedUpload } from '@/lib/storage/media';
+import { checkRateLimit } from '@/lib/utils/rate-limit';
 import { handleApiError } from '@/lib/utils/format';
-
-const ALLOWED_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml']);
-const MAX_BYTES = 5 * 1024 * 1024;
 
 export async function POST(req: NextRequest) {
   try {
+    const ip = req.headers.get('x-forwarded-for') || 'local';
+    if (!checkRateLimit(`upload:${ip}`, 30, 60_000).allowed) {
+      return NextResponse.json({ error: 'Too many uploads. Please wait a minute.' }, { status: 429 });
+    }
+
     const session = await getCurrentSession(req);
     const formData = await req.formData();
     const file = formData.get('file');
+    const purpose = String(formData.get('purpose') || 'brand_asset').trim();
+    const requestedPrivate =
+      String(formData.get('visibility') || '') === 'private' ||
+      purpose === 'transfer_proof' ||
+      purpose === 'private_document';
 
     if (!(file instanceof File)) {
       return NextResponse.json({ error: 'No image file provided' }, { status: 400 });
     }
-    if (!ALLOWED_TYPES.has(file.type)) {
-      return NextResponse.json({ error: 'Unsupported image type. Use PNG, JPEG, WEBP, or SVG.' }, { status: 400 });
-    }
-    if (file.size > MAX_BYTES) {
-      return NextResponse.json({ error: 'File exceeds 5MB limit' }, { status: 400 });
+
+    if (requestedPrivate && (!session || !session.businessId)) {
+      return NextResponse.json(
+        { error: 'Authenticated tenant session is required for private document uploads.' },
+        { status: 401 }
+      );
     }
 
-    const ext = file.type === 'image/png' ? 'png' : file.type === 'image/webp' ? 'webp' : file.type === 'image/svg+xml' ? 'svg' : 'jpg';
-    const safePrefix = session?.businessId ? session.businessId.replace(/[^a-zA-Z0-9_-]/g, '') : 'public';
-    const filename = `${safePrefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
-
-    const uploadDir = path.join(process.cwd(), 'data', 'uploads');
-    await fs.mkdir(uploadDir, { recursive: true });
     const bytes = Buffer.from(await file.arrayBuffer());
-    await fs.writeFile(path.join(uploadDir, filename), bytes);
+    const stored = await storeValidatedUpload({
+      bytes,
+      declaredMime: file.type,
+      businessId: session?.businessId || null,
+      visibility: requestedPrivate ? 'private' : 'public',
+      privateKind: requestedPrivate ? (purpose === 'guest_id' ? 'guest_id' : 'private_doc') : undefined,
+      userId: session?.userId || null,
+    });
 
-    return NextResponse.json({ url: `/api/uploads/${filename}` }, { status: 201 });
+    if (session?.userId) {
+      try {
+        const db = await getDb();
+        await recordAuditLog(db, {
+          businessId: session.businessId,
+          branchId: session.branchId,
+          actorUserId: session.userId,
+          actorName: session.fullName,
+          action: requestedPrivate ? 'private_file_uploaded' : 'public_asset_uploaded',
+          entityType: 'media_upload',
+          entityId: stored.filename,
+          newValue: {
+            purpose,
+            provider: stored.provider,
+            mimeType: stored.mimeType,
+            visibility: stored.visibility,
+          },
+        });
+      } catch {
+        // Non-blocking audit write during early pre-tenant onboarding
+      }
+    }
+
+    return NextResponse.json(
+      {
+        url: stored.url,
+        filename: stored.filename,
+        mimeType: stored.mimeType,
+        provider: stored.provider,
+        visibility: stored.visibility,
+        signedUrl: stored.signedUrl,
+        signedExpiresAt: stored.signedExpiresAt,
+      },
+      { status: 201 }
+    );
   } catch (err) {
     return handleApiError(err);
   }

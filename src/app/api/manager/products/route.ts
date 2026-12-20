@@ -3,6 +3,7 @@ import { getDb, newId, withTransaction } from '@/lib/db/client';
 import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { getPlatformDomainConfig } from '@/lib/domain/qr';
 import { recordStockMovement } from '@/lib/domain/inventory';
 import { handleApiError } from '@/lib/utils/format';
 
@@ -76,7 +77,23 @@ export async function GET(req: NextRequest) {
       )
       .all(...args);
 
-    return NextResponse.json({ products, productCategories, recipes, roomCategories, rooms, tables });
+    const domainConfig = await getPlatformDomainConfig(db);
+    const bizProfile = (await db
+      .prepare(`SELECT custom_domain FROM business_profiles WHERE business_id = ?`)
+      .get(session.businessId)) as { custom_domain?: string } | undefined;
+
+    return NextResponse.json({
+      products,
+      productCategories,
+      recipes,
+      roomCategories,
+      rooms,
+      tables,
+      qrDomain: {
+        centralQrDomain: domainConfig.centralQrDomain,
+        customDomain: bizProfile?.custom_domain || '',
+      },
+    });
   } catch (err) {
     return handleApiError(err);
   }

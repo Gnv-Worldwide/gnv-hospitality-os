@@ -2,11 +2,13 @@ import crypto from 'node:crypto';
 import type { DbClient } from '@/lib/db/client';
 import { newId, nowIso, withTransaction } from '@/lib/db/client';
 import { AuthError } from '@/lib/auth/errors';
+import { decryptSecret, encryptSecret, maskSecret } from '@/lib/auth/crypto';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { getPublicBrandBaseUrl } from '@/lib/brand/assets';
 import { getPaymentGatewayAdapter } from '@/lib/payments/providers';
 import { DomainError, generateRef, safeJsonParse } from '@/lib/utils/format';
 import { issueOrUpdateLicenceForSubscription, LicenceStatus } from './licensing';
-import { dispatchSubscriptionNotification } from './notifications';
+import { dispatchSubscriptionNotification, type DeferredSubscriptionNotice } from './notifications';
 import {
   ensureDefaultSubscriptionPlans,
   evaluatePromoCode,
@@ -28,6 +30,7 @@ export interface PlatformBankConfig {
   bankName: string;
   accountName: string;
   accountNumber: string;
+  swiftCode: string;
   instructions: string;
   supportEmail: string;
   supportPhone: string;
@@ -35,12 +38,13 @@ export interface PlatformBankConfig {
 }
 
 const DEFAULT_PLATFORM_SETTINGS: PlatformBankConfig = {
-  companyName: 'GNV Worldwide Ltd.',
-  bankName: process.env.GNV_BANK_NAME || 'Configure GNV Bank Name in Super Admin',
-  accountName: process.env.GNV_BANK_ACCOUNT_NAME || 'GNV Worldwide Hospitality Ltd.',
-  accountNumber: process.env.GNV_BANK_ACCOUNT_NUMBER || '0000000000',
+  companyName: 'GNV WORLDWIDE LIMITED',
+  bankName: process.env.GNV_BANK_NAME || 'UBA (United Bank for Africa)',
+  accountName: process.env.GNV_BANK_ACCOUNT_NAME || 'GNV WORLDWIDE LIMITED',
+  accountNumber: process.env.GNV_BANK_ACCOUNT_NUMBER || '1032106454',
+  swiftCode: process.env.GNV_BANK_SWIFT_CODE || 'UNAFNGLA',
   instructions:
-    'Transfer the exact annual invoice total to GNV Worldwide and include your Payment Reference. Upload or submit your transfer reference below for Super Admin verification.',
+    'Transfer the exact annual invoice total to GNV WORLDWIDE LIMITED (UBA: 1032106454 • SWIFT: UNAFNGLA) and include your Payment Reference. Submit your transfer details below for Super Admin verification.',
   supportEmail: process.env.GNV_SUPPORT_EMAIL || 'billing@gnvworldwide.com',
   supportPhone: process.env.GNV_SUPPORT_PHONE || '+234 800 GNV CARE',
   defaultGraceDays: 7,
@@ -88,6 +92,7 @@ export async function updatePlatformBankConfig(
     bankName: String(config.bankName ?? current.bankName).trim(),
     accountName: String(config.accountName ?? current.accountName).trim(),
     accountNumber: String(config.accountNumber ?? current.accountNumber).trim(),
+    swiftCode: String(config.swiftCode ?? current.swiftCode).trim().toUpperCase(),
     instructions: String(config.instructions ?? current.instructions).trim(),
     supportEmail: String(config.supportEmail ?? current.supportEmail).trim(),
     supportPhone: String(config.supportPhone ?? current.supportPhone).trim(),
@@ -119,21 +124,156 @@ export async function updatePlatformBankConfig(
   return next;
 }
 
-export function getPlatformGatewayPublicStatus() {
-  const paystackSecret = process.env.GNV_PAYSTACK_SECRET_KEY || process.env.PAYSTACK_SECRET_KEY || '';
-  const paystackPublic = process.env.GNV_PAYSTACK_PUBLIC_KEY || process.env.NEXT_PUBLIC_GNV_PAYSTACK_PUBLIC_KEY || '';
-  const flwSecret = process.env.GNV_FLUTTERWAVE_SECRET_KEY || process.env.FLUTTERWAVE_SECRET_KEY || '';
-  const flwPublic = process.env.GNV_FLUTTERWAVE_PUBLIC_KEY || process.env.NEXT_PUBLIC_GNV_FLUTTERWAVE_PUBLIC_KEY || '';
+interface StoredPlatformGatewayEntry {
+  provider: 'paystack';
+  mode: 'test' | 'live';
+  publicKey: string;
+  secretKeyEncrypted: string;
+  webhookSecretEncrypted: string;
+  connectionStatus: string;
+  lastVerifiedAt?: string;
+}
+
+type StoredPlatformGatewaysMap = Partial<Record<'paystack', StoredPlatformGatewayEntry>>;
+
+async function getStoredPlatformGatewaysMap(db: DbClient): Promise<StoredPlatformGatewaysMap> {
+  const row = (await db
+    .prepare(`SELECT value_json FROM platform_settings WHERE key = 'gnv_gateway_config'`)
+    .get()) as { value_json: string } | undefined;
+  return row ? safeJsonParse<StoredPlatformGatewaysMap>(row.value_json, {}) : {};
+}
+
+export async function resolvePlatformGatewayCredentials(
+  db: DbClient,
+  provider: 'paystack' = 'paystack'
+): Promise<{
+  publicKey: string;
+  secretKey: string;
+  webhookSecret: string;
+  mode: 'test' | 'live';
+  source: 'env' | 'platform_settings' | 'none';
+}> {
+  if ((provider as string) !== 'paystack') {
+    throw new DomainError('Only Paystack is supported for GNV subscription billing.', 400);
+  }
+  const stored = (await getStoredPlatformGatewaysMap(db)).paystack;
+  const dbSecret = decryptSecret(stored?.secretKeyEncrypted);
+  const dbWebhook = decryptSecret(stored?.webhookSecretEncrypted);
+  const dbPublic = stored?.publicKey || '';
+
+  const envSecret = process.env.GNV_PAYSTACK_SECRET_KEY || process.env.PAYSTACK_SECRET_KEY || '';
+  const envPublic = process.env.GNV_PAYSTACK_PUBLIC_KEY || process.env.NEXT_PUBLIC_GNV_PAYSTACK_PUBLIC_KEY || '';
+  const envWebhook = process.env.GNV_PAYSTACK_WEBHOOK_SECRET || '';
+
+  const secretKey = dbSecret || envSecret;
+  const publicKey = dbPublic || envPublic;
+  const webhookSecret = dbWebhook || envWebhook || secretKey;
+
+  const isLive = secretKey.startsWith('sk_live_') || publicKey.startsWith('pk_live_');
+
+  const mode: 'test' | 'live' =
+    stored?.mode || (isLive ? 'live' : 'test');
+
+  return {
+    publicKey,
+    secretKey,
+    webhookSecret,
+    mode,
+    source: dbSecret ? 'platform_settings' : envSecret ? 'env' : 'none',
+  };
+}
+
+export async function savePlatformGatewayConfig(
+  db: DbClient,
+  params: {
+    provider: 'paystack';
+    mode: 'test' | 'live';
+    publicKey: string;
+    secretKey?: string;
+    webhookSecret?: string;
+    actorUserId: string;
+    actorName: string;
+  }
+) {
+  const existingMap = await getStoredPlatformGatewaysMap(db);
+  const prev = existingMap[params.provider];
+  const resolvedPublic = params.publicKey.trim() || prev?.publicKey || '';
+  const resolvedSecret = params.secretKey?.trim() || decryptSecret(prev?.secretKeyEncrypted);
+  const resolvedWebhook = params.webhookSecret?.trim() || decryptSecret(prev?.webhookSecretEncrypted);
+
+  if (!resolvedPublic || !resolvedSecret) {
+    throw new DomainError(
+      `Both ${params.provider.toUpperCase()} Public Key and Secret Key are required for GNV subscription billing.`,
+      400
+    );
+  }
+
+  const adapter = getPaymentGatewayAdapter(params.provider);
+  const validation = await adapter.validateCredentials({
+    provider: params.provider,
+    mode: params.mode,
+    publicKey: resolvedPublic,
+    secretKey: resolvedSecret,
+  });
+
+  if (!validation.valid) {
+    throw new DomainError(validation.message, 400, 'INVALID_GATEWAY_CREDENTIALS');
+  }
+
+  const now = nowIso();
+  const nextMap: StoredPlatformGatewaysMap = {
+    ...existingMap,
+    [params.provider]: {
+      provider: params.provider,
+      mode: params.mode,
+      publicKey: resolvedPublic,
+      secretKeyEncrypted: encryptSecret(resolvedSecret),
+      webhookSecretEncrypted: resolvedWebhook ? encryptSecret(resolvedWebhook) : '',
+      connectionStatus: validation.connectionStatus,
+      lastVerifiedAt: now,
+    },
+  };
+
+  const existingRow = await db.prepare(`SELECT key FROM platform_settings WHERE key = 'gnv_gateway_config'`).get();
+  if (existingRow) {
+    await db
+      .prepare(`UPDATE platform_settings SET value_json = ?, updated_by_user_id = ?, updated_at = ? WHERE key = 'gnv_gateway_config'`)
+      .run(JSON.stringify(nextMap), params.actorUserId, now);
+  } else {
+    await db
+      .prepare(`INSERT INTO platform_settings (key, value_json, updated_by_user_id, updated_at) VALUES ('gnv_gateway_config', ?, ?, ?)`)
+      .run(JSON.stringify(nextMap), params.actorUserId, now);
+  }
+
+  await recordAuditLog(db, {
+    businessId: null,
+    actorUserId: params.actorUserId,
+    actorName: params.actorName,
+    action: 'platform_subscription_gateway_updated',
+    entityType: 'platform_settings',
+    entityId: `gnv_gateway_config:${params.provider}`,
+    newValue: {
+      provider: params.provider,
+      mode: params.mode,
+      publicKey: resolvedPublic,
+      secretMask: maskSecret(resolvedSecret),
+      connectionStatus: validation.connectionStatus,
+    },
+  });
+
+  return validation;
+}
+
+export async function getPlatformGatewayPublicStatus(db: DbClient) {
+  const ps = await resolvePlatformGatewayCredentials(db, 'paystack');
   return {
     paystack: {
-      configuredLive: Boolean(paystackSecret && !paystackSecret.includes('demo')),
-      mode: paystackSecret.startsWith('sk_live_') ? 'live' : 'test',
-      publicKey: paystackPublic,
-    },
-    flutterwave: {
-      configuredLive: Boolean(flwSecret && !flwSecret.includes('demo')),
-      mode: flwSecret.includes('FLWSECK-') && !flwSecret.includes('_TEST') ? 'live' : 'test',
-      publicKey: flwPublic,
+      configuredLive: Boolean(ps.secretKey && !ps.secretKey.includes('demo')),
+      hasSecretKey: Boolean(ps.secretKey),
+      secretMask: maskSecret(ps.secretKey),
+      mode: ps.mode,
+      publicKey: ps.publicKey,
+      source: ps.source,
     },
   };
 }
@@ -158,16 +298,20 @@ export async function initializeOnboardingChecklist(db: DbClient, businessId: st
     .prepare(`SELECT step_key FROM business_onboarding_steps WHERE business_id = ?`)
     .all(businessId)) as Array<{ step_key: string }>;
   const existingSet = new Set(existing.map((r) => r.step_key));
-  for (const step of ONBOARDING_CHECKLIST_DEFINITION) {
-    if (!existingSet.has(step.stepKey)) {
-      await db
-        .prepare(
-          `INSERT INTO business_onboarding_steps (id, business_id, step_key, title, is_completed)
-           VALUES (?, ?, ?, ?, 0)`
-        )
-        .run(newId('obd'), businessId, step.stepKey, step.title);
-    }
+  const missing = ONBOARDING_CHECKLIST_DEFINITION.filter((step) => !existingSet.has(step.stepKey));
+  if (missing.length === 0) return;
+
+  const placeholders = missing.map(() => `(?, ?, ?, ?, 0)`).join(', ');
+  const args: unknown[] = [];
+  for (const step of missing) {
+    args.push(newId('obd'), businessId, step.stepKey, step.title);
   }
+  await db
+    .prepare(
+      `INSERT INTO business_onboarding_steps (id, business_id, step_key, title, is_completed)
+       VALUES ${placeholders}`
+    )
+    .run(...args);
 }
 
 export async function computeOnboardingProgress(db: DbClient, businessId: string) {
@@ -295,6 +439,7 @@ export async function setupSubscriptionOnBusinessRegistration(
     promoCode?: string;
     activateTrial?: boolean;
     actorUserId: string;
+    deferExternalDispatch?: boolean;
   }
 ) {
   await ensureDefaultSubscriptionPlans(db);
@@ -352,7 +497,7 @@ export async function setupSubscriptionOnBusinessRegistration(
       notes: 'Complimentary 14-day onboarding trial licence',
     });
 
-    await dispatchSubscriptionNotification(db, {
+    const deferredNotice: DeferredSubscriptionNotice | null = await dispatchSubscriptionNotification(db, {
       businessId: params.businessId,
       subscriptionId: subId,
       milestone: 'registration',
@@ -361,6 +506,7 @@ export async function setupSubscriptionOnBusinessRegistration(
       notifyPlatformAdmins: true,
       adminTitle: `New Hospitality Business Registered: ${params.businessName}`,
       adminMessage: `${params.businessName} registered on a 14-day onboarding trial (${plan.name}).`,
+      deferExternalDispatch: params.deferExternalDispatch,
     });
 
     return {
@@ -369,6 +515,7 @@ export async function setupSubscriptionOnBusinessRegistration(
       licenceNumber: lic.licenceNumber,
       invoice: null,
       requiresPayment: false,
+      deferredNotice,
     };
   }
 
@@ -446,15 +593,16 @@ export async function setupSubscriptionOnBusinessRegistration(
       .run(promo.offerId);
   }
 
-  await dispatchSubscriptionNotification(db, {
+  const deferredNotice: DeferredSubscriptionNotice | null = await dispatchSubscriptionNotification(db, {
     businessId: params.businessId,
     subscriptionId: subId,
     milestone: 'registration',
     title: `Complete Your GNV ${plan.name} Subscription`,
-    message: `Invoice ${invoiceNumber} (${plan.currency} ${promo.finalAmount.toLocaleString()}) has been generated. Pay via Paystack, Flutterwave, or Bank Transfer to activate licence ${lic.licenceNumber}.`,
+    message: `Invoice ${invoiceNumber} (${plan.currency} ${promo.finalAmount.toLocaleString()}) has been generated. Pay via Paystack or Bank Transfer to activate licence ${lic.licenceNumber}.`,
     notifyPlatformAdmins: true,
     adminTitle: `New Business Registered (Awaiting Payment): ${params.businessName}`,
     adminMessage: `${params.businessName} selected ${plan.name}. Invoice ${invoiceNumber} generated.`,
+    deferExternalDispatch: params.deferExternalDispatch,
   });
 
   return {
@@ -470,6 +618,7 @@ export async function setupSubscriptionOnBusinessRegistration(
       status: 'unpaid',
     },
     requiresPayment: true,
+    deferredNotice,
   };
 }
 
@@ -562,7 +711,7 @@ export async function activateOrRenewSubscriptionFromVerifiedPayment(
     invoiceId: string;
     paymentId: string;
     paymentRef: string;
-    provider: 'paystack' | 'flutterwave' | 'bank_transfer' | 'manual_comp';
+    provider: 'paystack' | 'bank_transfer' | 'manual_comp';
     providerRef: string;
     paidAmount: number;
     verifiedByUserId?: string | null;
@@ -796,31 +945,23 @@ export async function initiateGnvSubscriptionGatewayPayment(
   params: {
     businessId: string;
     invoiceId: string;
-    provider: 'paystack' | 'flutterwave';
+    provider: 'paystack';
     payerEmail: string;
     callbackUrl?: string;
   }
 ) {
+  if ((params.provider as string) !== 'paystack') {
+    throw new DomainError('Only Paystack is supported for subscription gateway payments.', 400);
+  }
   const invoice = (await db
     .prepare(`SELECT * FROM subscription_invoices WHERE id = ? AND business_id = ?`)
     .get(params.invoiceId, params.businessId)) as Record<string, unknown> | undefined;
   if (!invoice) throw new DomainError('Subscription invoice not found.', 404);
   if (String(invoice.status) === 'paid') throw new DomainError('Invoice is already paid.', 400);
 
-  const secretKey =
-    params.provider === 'paystack'
-      ? process.env.GNV_PAYSTACK_SECRET_KEY || process.env.PAYSTACK_SECRET_KEY || ''
-      : process.env.GNV_FLUTTERWAVE_SECRET_KEY || process.env.FLUTTERWAVE_SECRET_KEY || '';
-  const publicKey =
-    params.provider === 'paystack'
-      ? process.env.GNV_PAYSTACK_PUBLIC_KEY || process.env.NEXT_PUBLIC_GNV_PAYSTACK_PUBLIC_KEY || ''
-      : process.env.GNV_FLUTTERWAVE_PUBLIC_KEY || process.env.NEXT_PUBLIC_GNV_FLUTTERWAVE_PUBLIC_KEY || '';
+  const { secretKey, publicKey, mode } = await resolvePlatformGatewayCredentials(db, params.provider);
 
-  const mode: 'test' | 'live' =
-    secretKey.startsWith('sk_live_') || (secretKey.includes('FLWSECK-') && !secretKey.includes('_TEST'))
-      ? 'live'
-      : 'test';
-
+  const platformBank = await getPlatformBankConfig(db);
   const paymentId = newId('spay');
   const paymentRef = generateRef('GNV-SUB');
 
@@ -840,12 +981,24 @@ export async function initiateGnvSubscriptionGatewayPayment(
       Number(invoice.total_amount),
       String(invoice.currency || 'NGN'),
       params.payerEmail,
-      JSON.stringify({ mode, invoiceNumber: invoice.invoice_number }),
+      JSON.stringify({
+        mode,
+        invoiceNumber: invoice.invoice_number,
+        settlementAccount: {
+          bankName: platformBank.bankName,
+          accountName: platformBank.accountName,
+          accountNumber: platformBank.accountNumber,
+          swiftCode: platformBank.swiftCode,
+        },
+      }),
       nowIso()
     );
 
   const adapter = getPaymentGatewayAdapter(params.provider);
-  const initResult = adapter.initializeTransaction(
+  const appBase =
+    getPublicBrandBaseUrl() ||
+    (process.env.NODE_ENV === 'production' ? 'https://hospitalityos.ng' : 'http://localhost:3000');
+  const initResult = await adapter.initializeTransaction(
     secretKey
       ? {
           id: `gnv_${params.provider}`,
@@ -871,8 +1024,15 @@ export async function initiateGnvSubscriptionGatewayPayment(
       currency: String(invoice.currency || 'NGN'),
       customerEmail: params.payerEmail,
       reference: paymentRef,
+      scope: 'gnv_subscription',
+      metadata: {
+        scope: 'gnv_subscription',
+        invoiceId: params.invoiceId,
+        targetBusinessId: params.businessId,
+        subscriptionPaymentId: paymentId,
+      },
       requestedMode: mode,
-      callbackUrl: params.callbackUrl,
+      callbackUrl: params.callbackUrl || `${appBase}/manager?tab=subscription&paymentRef=${encodeURIComponent(paymentRef)}`,
     }
   );
 
@@ -884,7 +1044,15 @@ export async function initiateGnvSubscriptionGatewayPayment(
     currency: String(invoice.currency || 'NGN'),
     mode: initResult.mode,
     publicKey,
-    instructions: initResult.instructions,
+    authorizationUrl: initResult.authorizationUrl,
+    requiresExternalRedirect: initResult.requiresExternalRedirect,
+    settlementAccount: {
+      bankName: platformBank.bankName,
+      accountName: platformBank.accountName,
+      accountNumber: platformBank.accountNumber,
+      swiftCode: platformBank.swiftCode,
+    },
+    instructions: `${initResult.instructions} Benefiting account: ${platformBank.accountName} (${platformBank.bankName} • ${platformBank.accountNumber} • SWIFT: ${platformBank.swiftCode}).`,
   };
 }
 
@@ -912,19 +1080,12 @@ export async function verifyGnvSubscriptionGatewayPayment(
     };
   }
 
-  const provider = String(payment.provider) as 'paystack' | 'flutterwave';
-  if (provider !== 'paystack' && provider !== 'flutterwave') {
-    throw new DomainError('Only Paystack or Flutterwave transactions use gateway verification.', 400);
+  const provider = String(payment.provider);
+  if (provider !== 'paystack') {
+    throw new DomainError('Only Paystack transactions use gateway verification.', 400);
   }
 
-  const secretKey =
-    provider === 'paystack'
-      ? process.env.GNV_PAYSTACK_SECRET_KEY || process.env.PAYSTACK_SECRET_KEY || ''
-      : process.env.GNV_FLUTTERWAVE_SECRET_KEY || process.env.FLUTTERWAVE_SECRET_KEY || '';
-  const mode: 'test' | 'live' =
-    secretKey.startsWith('sk_live_') || (secretKey.includes('FLWSECK-') && !secretKey.includes('_TEST'))
-      ? 'live'
-      : 'test';
+  const { secretKey, mode } = await resolvePlatformGatewayCredentials(db, 'paystack');
 
   const adapter = getPaymentGatewayAdapter(provider);
   const result = await adapter.verifyTransaction(
@@ -949,15 +1110,25 @@ export async function verifyGnvSubscriptionGatewayPayment(
     {
       reference: params.paymentRef,
       expectedAmount: Number(payment.amount),
+      expectedCurrency: String(payment.currency || 'NGN'),
       confirmSandbox: params.confirmSandbox,
       simulatedSuccess: params.simulatedSuccess,
     }
   );
 
   if (!result.verified) {
+    if (result.status === 'pending') {
+      return {
+        verified: false,
+        status: result.status,
+        message: result.message,
+      };
+    }
+
+    const mappedStatus = result.status === 'refunded' ? 'refunded' : 'failed';
     await db
-      .prepare(`UPDATE subscription_payments SET status = 'failed', rejection_reason = ? WHERE id = ?`)
-      .run(result.message, String(payment.id));
+      .prepare(`UPDATE subscription_payments SET status = ?, rejection_reason = ? WHERE id = ?`)
+      .run(mappedStatus, `${result.status.toUpperCase()}: ${result.message}`, String(payment.id));
     await db
       .prepare(`UPDATE subscription_invoices SET status = 'failed' WHERE id = ? AND status = 'unpaid'`)
       .run(String(payment.invoice_id));
@@ -966,12 +1137,12 @@ export async function verifyGnvSubscriptionGatewayPayment(
       businessId: params.businessId,
       subscriptionId: payment.subscription_id ? String(payment.subscription_id) : null,
       milestone: 'payment_failed',
-      title: 'GNV Subscription Payment Failed',
+      title: `GNV Subscription Payment ${result.status === 'abandoned' ? 'Abandoned' : 'Failed'}`,
       message: `${result.message} (Ref: ${params.paymentRef}). Please retry or pay via Bank Transfer.`,
       notifyPlatformAdmins: true,
     });
 
-    return { verified: false, message: result.message };
+    return { verified: false, status: result.status, message: result.message };
   }
 
   const eventKey = `platform_subscription:${provider}:${params.paymentRef}`;
@@ -1002,7 +1173,7 @@ export async function verifyGnvSubscriptionGatewayPayment(
     });
   });
 
-  return { verified: true, ...activated };
+  return { verified: true, status: 'successful', ...activated };
 }
 
 export async function submitGnvBankTransfer(
@@ -1150,7 +1321,7 @@ export async function getBusinessSubscriptionSummary(db: DbClient, businessId: s
     onboarding,
     notifications,
     platformBank,
-    platformGateways: getPlatformGatewayPublicStatus(),
+    platformGateways: await getPlatformGatewayPublicStatus(db),
   };
 }
 

@@ -3,6 +3,7 @@
 import React, { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { BrandLogo } from '@/components/ui/BrandLogo';
 
 export default function CustomerRegisterPage() {
   const router = useRouter();
@@ -37,6 +38,9 @@ export default function CustomerRegisterPage() {
   return (
     <div className="min-h-screen bg-[var(--bg-app)] flex items-center justify-center p-4">
       <div className="w-full max-w-md rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-7 space-y-6 shadow-2xl">
+        <div className="flex justify-center">
+          <BrandLogo variant="full" size="sm" />
+        </div>
         <div>
           <Link href="/" className="text-xs font-semibold text-sky-400 hover:underline">
             ← Back to Directory

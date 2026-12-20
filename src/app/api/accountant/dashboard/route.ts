@@ -18,61 +18,14 @@ export async function GET(req: NextRequest) {
     const dateFrom = searchParams.get('dateFrom') || null;
     const dateTo = searchParams.get('dateTo') || null;
     const q = (searchParams.get('q') || '').trim().toLowerCase();
+    const listLimit = Math.max(20, Math.min(200, Number(searchParams.get('limit') || 100)));
 
     const db = await getDb();
-    const business = await db
-      .prepare(
-        `SELECT b.*, bp.logo_url, bp.phone, bp.email, bp.tax_id, bp.receipt_footer, bp.receipt_prefix
-         FROM businesses b
-         LEFT JOIN business_profiles bp ON bp.business_id = b.id
-         WHERE b.id = ?`
-      )
-      .get(session.businessId);
-
     const baseArgs = branchId ? [session.businessId, branchId] : [session.businessId];
     const brPayClause = branchId ? 'AND p.branch_id = ?' : '';
     const brChgClause = branchId ? 'AND fc.branch_id = ?' : '';
 
-    // 14 Accountant KPIs
-    const payKpi = (await db
-      .prepare(
-        `SELECT
-           COALESCE(SUM(CASE WHEN date(p.created_at) = date('now') AND p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE 0 END), 0) AS received_today,
-           COALESCE(SUM(CASE WHEN p.reservation_id IS NOT NULL AND p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE 0 END), 0) AS room_revenue_received,
-           COALESCE(SUM(CASE WHEN p.payment_type IN ('refund', 'reversal') THEN ABS(p.amount) ELSE 0 END), 0) AS total_refunds,
-           COALESCE(SUM(CASE WHEN p.payment_method = 'cash' AND p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE 0 END), 0) AS cash_received,
-           COALESCE(SUM(CASE WHEN p.payment_method = 'bank_transfer' AND p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE 0 END), 0) AS bank_transfers,
-           COALESCE(SUM(CASE WHEN p.payment_method = 'pos_card' AND p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE 0 END), 0) AS pos_card_payments,
-           COALESCE(SUM(CASE WHEN p.payment_method IN ('paystack', 'flutterwave', 'online') AND p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE 0 END), 0) AS online_payments
-         FROM payments p
-         WHERE p.business_id = ? AND p.status = 'completed' ${brPayClause}`
-      )
-      .get(...baseArgs)) as Record<string, number>;
-
-    const chargeKpi = (await db
-      .prepare(
-        `SELECT
-           COALESCE(SUM(CASE WHEN d.type = 'kitchen' AND fc.payment_status != 'reversed' THEN fc.total_amount ELSE 0 END), 0) AS kitchen_charges,
-           COALESCE(SUM(CASE WHEN d.type = 'bar' AND fc.payment_status != 'reversed' THEN fc.total_amount ELSE 0 END), 0) AS bar_charges,
-           COALESCE(SUM(CASE WHEN d.type IN ('kitchen', 'restaurant') AND fc.payment_status != 'reversed' THEN fc.total_amount ELSE 0 END), 0) AS restaurant_charges,
-           SUM(CASE WHEN fc.payment_status = 'paid' THEN 1 ELSE 0 END) AS paid_count,
-           SUM(CASE WHEN fc.payment_status = 'unpaid' THEN 1 ELSE 0 END) AS unpaid_count,
-           SUM(CASE WHEN fc.payment_status = 'partial' THEN 1 ELSE 0 END) AS partial_count
-         FROM folio_charges fc
-         JOIN departments d ON d.id = fc.department_id
-         WHERE fc.business_id = ? ${brChgClause}`
-      )
-      .get(...baseArgs)) as Record<string, number>;
-
-    const outRow = (await db
-      .prepare(
-        `SELECT COALESCE(SUM(balance_due), 0) AS total_outstanding
-         FROM customer_folios
-         WHERE business_id = ? AND status IN ('open', 'partial') ${branchId ? 'AND branch_id = ?' : ''}`
-      )
-      .get(...baseArgs)) as { total_outstanding: number };
-
-    // Live Departmental Transaction Feed
+    // Live Departmental Transaction Feed filter build
     const feedConds = ['fc.business_id = ?'];
     const feedArgs: string[] = [session.businessId];
     if (branchId) {
@@ -107,23 +60,6 @@ export async function GET(req: NextRequest) {
       feedArgs.push(lk, lk, lk, lk, lk, lk);
     }
 
-    const transactionsFeed = await db
-      .prepare(
-        `SELECT fc.*, f.folio_ref, f.customer_id, f.customer_name, f.customer_phone,
-                d.type AS department_type, br.name AS branch_name,
-                o.order_ref, o.status AS order_status,
-                r.booking_ref, r.status AS reservation_status
-         FROM folio_charges fc
-         JOIN customer_folios f ON f.id = fc.folio_id
-         JOIN departments d ON d.id = fc.department_id
-         JOIN branches br ON br.id = fc.branch_id
-         LEFT JOIN orders o ON fc.source_type = 'order' AND o.id = fc.source_id
-         LEFT JOIN reservations r ON fc.source_type = 'reservation' AND r.id = fc.source_id
-         WHERE ${feedConds.join(' AND ')}
-         ORDER BY fc.created_at DESC LIMIT 150`
-      )
-      .all(...feedArgs);
-
     const folioConds = ['f.business_id = ?'];
     const folioArgs: string[] = [session.businessId];
     if (branchId) {
@@ -137,18 +73,6 @@ export async function GET(req: NextRequest) {
       const lk = `%${q}%`;
       folioArgs.push(lk, lk, lk, lk, lk, session.businessId, lk, session.businessId, lk);
     }
-
-    const folios = await db
-      .prepare(
-        `SELECT f.*, br.name AS branch_name, r.booking_ref, r.status AS reservation_status
-         FROM customer_folios f
-         JOIN branches br ON br.id = f.branch_id
-         LEFT JOIN reservations r ON r.id = f.reservation_id
-         WHERE ${folioConds.join(' AND ')}
-         ORDER BY CASE f.status WHEN 'open' THEN 1 WHEN 'partial' THEN 2 WHEN 'paid' THEN 3 ELSE 4 END, f.updated_at DESC
-         LIMIT 100`
-      )
-      .all(...folioArgs);
 
     const payConds = ['p.business_id = ?'];
     const payArgs: string[] = [session.businessId];
@@ -173,63 +97,137 @@ export async function GET(req: NextRequest) {
       payArgs.push(dateTo);
     }
 
-    const payments = await db
-      .prepare(
-        `SELECT p.*, f.folio_ref, f.customer_name, f.location_label, d.name AS department_name, br.name AS branch_name,
-                bba.bank_name AS dest_bank_name, bba.account_number AS dest_account_number,
-                o.order_ref, r.booking_ref,
-                COALESCE(NULLIF(p.recorded_by_name, ''), u.full_name, 'System') AS collector_name
-         FROM payments p
-         LEFT JOIN customer_folios f ON f.id = p.folio_id
-         LEFT JOIN departments d ON d.id = p.department_id
-         JOIN branches br ON br.id = p.branch_id
-         LEFT JOIN business_bank_accounts bba ON bba.id = p.bank_account_id
-         LEFT JOIN orders o ON o.id = p.order_id
-         LEFT JOIN reservations r ON r.id = p.reservation_id
-         LEFT JOIN users u ON u.id = p.recorded_by_user_id
-         WHERE ${payConds.join(' AND ')}
-         ORDER BY p.created_at DESC LIMIT 120`
-      )
-      .all(...payArgs);
-
-    const pendingTransfers = await db
-      .prepare(
-        `SELECT bts.*, bba.bank_name, bba.account_name, bba.account_number, o.order_ref, r.booking_ref
-         FROM bank_transfer_submissions bts
-         LEFT JOIN business_bank_accounts bba ON bba.id = bts.bank_account_id
-         LEFT JOIN orders o ON o.id = bts.order_id
-         LEFT JOIN reservations r ON r.id = bts.reservation_id
-         WHERE bts.business_id = ?
-         ORDER BY CASE bts.status WHEN 'awaiting_verification' THEN 0 ELSE 1 END, bts.created_at DESC LIMIT 60`
-      )
-      .all(session.businessId);
-
-    const bankAccounts = await db
-      .prepare(`SELECT id, bank_name, account_name, account_number, purpose, is_default FROM business_bank_accounts WHERE business_id = ? AND is_active = 1`)
-      .all(session.businessId);
-
-    const closingReports = await db
-      .prepare(
-        `SELECT r.*, d.name AS department_name, b.name AS branch_name
-         FROM daily_closing_reports r
-         JOIN departments d ON d.id = r.department_id
-         JOIN branches b ON b.id = r.branch_id
-         WHERE r.business_id = ? ${branchId ? 'AND r.branch_id = ?' : ''}
-         ORDER BY r.closed_at DESC LIMIT 40`
-      )
-      .all(...baseArgs);
-
-    const branches = await db
-      .prepare(`SELECT id, name, city FROM branches WHERE business_id = ? AND is_active = 1`)
-      .all(session.businessId);
-    const departments = await db
-      .prepare(`SELECT id, name, type, branch_id FROM departments WHERE business_id = ? AND is_active = 1`)
-      .all(session.businessId);
-    const employees = await db
-      .prepare(
-        `SELECT u.id, u.full_name, e.role FROM employees e JOIN users u ON u.id = e.user_id WHERE e.business_id = ?`
-      )
-      .all(session.businessId);
+    const [
+      business,
+      payKpi,
+      chargeKpi,
+      outRow,
+      transactionsFeed,
+      folios,
+      payments,
+      pendingTransfers,
+      bankAccounts,
+      closingReports,
+      branches,
+      departments,
+      employees,
+    ] = await Promise.all([
+      db
+        .prepare(
+          `SELECT b.*, bp.logo_url, bp.phone, bp.email, bp.tax_id, bp.receipt_footer, bp.receipt_prefix
+           FROM businesses b
+           LEFT JOIN business_profiles bp ON bp.business_id = b.id
+           WHERE b.id = ?`
+        )
+        .get(session.businessId),
+      db
+        .prepare(
+          `SELECT
+             COALESCE(SUM(CASE WHEN date(p.created_at) = date('now') AND p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE 0 END), 0) AS received_today,
+             COALESCE(SUM(CASE WHEN p.reservation_id IS NOT NULL AND p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE 0 END), 0) AS room_revenue_received,
+             COALESCE(SUM(CASE WHEN p.payment_type IN ('refund', 'reversal') THEN ABS(p.amount) ELSE 0 END), 0) AS total_refunds,
+             COALESCE(SUM(CASE WHEN p.payment_method = 'cash' AND p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE 0 END), 0) AS cash_received,
+             COALESCE(SUM(CASE WHEN p.payment_method = 'bank_transfer' AND p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE 0 END), 0) AS bank_transfers,
+             COALESCE(SUM(CASE WHEN p.payment_method = 'pos_card' AND p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE 0 END), 0) AS pos_card_payments,
+             COALESCE(SUM(CASE WHEN p.payment_method IN ('paystack', 'online') AND p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE 0 END), 0) AS online_payments
+           FROM payments p
+           WHERE p.business_id = ? AND p.status = 'completed' ${brPayClause}`
+        )
+        .get(...baseArgs) as Promise<Record<string, number>>,
+      db
+        .prepare(
+          `SELECT
+             COALESCE(SUM(CASE WHEN d.type = 'kitchen' AND fc.payment_status != 'reversed' THEN fc.total_amount ELSE 0 END), 0) AS kitchen_charges,
+             COALESCE(SUM(CASE WHEN d.type = 'bar' AND fc.payment_status != 'reversed' THEN fc.total_amount ELSE 0 END), 0) AS bar_charges,
+             COALESCE(SUM(CASE WHEN d.type IN ('kitchen', 'restaurant') AND fc.payment_status != 'reversed' THEN fc.total_amount ELSE 0 END), 0) AS restaurant_charges,
+             SUM(CASE WHEN fc.payment_status = 'paid' THEN 1 ELSE 0 END) AS paid_count,
+             SUM(CASE WHEN fc.payment_status = 'unpaid' THEN 1 ELSE 0 END) AS unpaid_count,
+             SUM(CASE WHEN fc.payment_status = 'partial' THEN 1 ELSE 0 END) AS partial_count
+           FROM folio_charges fc
+           JOIN departments d ON d.id = fc.department_id
+           WHERE fc.business_id = ? ${brChgClause}`
+        )
+        .get(...baseArgs) as Promise<Record<string, number>>,
+      db
+        .prepare(
+          `SELECT COALESCE(SUM(balance_due), 0) AS total_outstanding
+           FROM customer_folios
+           WHERE business_id = ? AND status IN ('open', 'partial') ${branchId ? 'AND branch_id = ?' : ''}`
+        )
+        .get(...baseArgs) as Promise<{ total_outstanding: number }>,
+      db
+        .prepare(
+          `SELECT fc.*, f.folio_ref, f.customer_id, f.customer_name, f.customer_phone,
+                  d.type AS department_type, br.name AS branch_name,
+                  o.order_ref, o.status AS order_status,
+                  r.booking_ref, r.status AS reservation_status
+           FROM folio_charges fc
+           JOIN customer_folios f ON f.id = fc.folio_id
+           JOIN departments d ON d.id = fc.department_id
+           JOIN branches br ON br.id = fc.branch_id
+           LEFT JOIN orders o ON fc.source_type = 'order' AND o.id = fc.source_id
+           LEFT JOIN reservations r ON fc.source_type = 'reservation' AND r.id = fc.source_id
+           WHERE ${feedConds.join(' AND ')}
+           ORDER BY fc.created_at DESC LIMIT ?`
+        )
+        .all(...feedArgs, listLimit),
+      db
+        .prepare(
+          `SELECT f.*, br.name AS branch_name, r.booking_ref, r.status AS reservation_status
+           FROM customer_folios f
+           JOIN branches br ON br.id = f.branch_id
+           LEFT JOIN reservations r ON r.id = f.reservation_id
+           WHERE ${folioConds.join(' AND ')}
+           ORDER BY CASE f.status WHEN 'open' THEN 1 WHEN 'partial' THEN 2 WHEN 'paid' THEN 3 ELSE 4 END, f.updated_at DESC
+           LIMIT ?`
+        )
+        .all(...folioArgs, listLimit),
+      db
+        .prepare(
+          `SELECT p.*, f.folio_ref, f.customer_name, f.location_label, d.name AS department_name, br.name AS branch_name,
+                  bba.bank_name AS dest_bank_name, bba.account_number AS dest_account_number,
+                  o.order_ref, r.booking_ref,
+                  COALESCE(NULLIF(p.recorded_by_name, ''), u.full_name, 'System') AS collector_name
+           FROM payments p
+           LEFT JOIN customer_folios f ON f.id = p.folio_id
+           LEFT JOIN departments d ON d.id = p.department_id
+           JOIN branches br ON br.id = p.branch_id
+           LEFT JOIN business_bank_accounts bba ON bba.id = p.bank_account_id
+           LEFT JOIN orders o ON o.id = p.order_id
+           LEFT JOIN reservations r ON r.id = p.reservation_id
+           LEFT JOIN users u ON u.id = p.recorded_by_user_id
+           WHERE ${payConds.join(' AND ')}
+           ORDER BY p.created_at DESC LIMIT ?`
+        )
+        .all(...payArgs, listLimit),
+      db
+        .prepare(
+          `SELECT bts.*, bba.bank_name, bba.account_name, bba.account_number, o.order_ref, r.booking_ref
+           FROM bank_transfer_submissions bts
+           LEFT JOIN business_bank_accounts bba ON bba.id = bts.bank_account_id
+           LEFT JOIN orders o ON o.id = bts.order_id
+           LEFT JOIN reservations r ON r.id = bts.reservation_id
+           WHERE bts.business_id = ?
+           ORDER BY CASE bts.status WHEN 'awaiting_verification' THEN 0 ELSE 1 END, bts.created_at DESC LIMIT 60`
+        )
+        .all(session.businessId),
+      db
+        .prepare(`SELECT id, bank_name, account_name, account_number, purpose, is_default FROM business_bank_accounts WHERE business_id = ? AND is_active = 1`)
+        .all(session.businessId),
+      db
+        .prepare(
+          `SELECT r.*, d.name AS department_name, b.name AS branch_name
+           FROM daily_closing_reports r
+           JOIN departments d ON d.id = r.department_id
+           JOIN branches b ON b.id = r.branch_id
+           WHERE r.business_id = ? ${branchId ? 'AND r.branch_id = ?' : ''}
+           ORDER BY r.closed_at DESC LIMIT 40`
+        )
+        .all(...baseArgs),
+      db.prepare(`SELECT id, name, city FROM branches WHERE business_id = ? AND is_active = 1`).all(session.businessId),
+      db.prepare(`SELECT id, name, type, branch_id FROM departments WHERE business_id = ? AND is_active = 1`).all(session.businessId),
+      db.prepare(`SELECT u.id, u.full_name, e.role FROM employees e JOIN users u ON u.id = e.user_id WHERE e.business_id = ?`).all(session.businessId),
+    ]);
 
     return NextResponse.json({
       business,

@@ -98,8 +98,9 @@ export async function recordStockMovement(
     allowNegative?: boolean;
   }
 ): Promise<{ movementId: string; previousQty: number; newQty: number; product: ProductRow }> {
+  const lockClause = db.dialect === 'postgres' ? ' FOR UPDATE' : '';
   const product = (await db
-    .prepare(`SELECT * FROM products WHERE id = ? AND business_id = ?`)
+    .prepare(`SELECT * FROM products WHERE id = ? AND business_id = ?${lockClause}`)
     .get(params.productId, params.businessId)) as ProductRow | undefined;
 
   if (!product) {
@@ -247,15 +248,23 @@ export async function deductInventoryForSaleItem(
     product.bottle_volume_ml > 0 &&
     params.servingUnit !== 'bottle'
   ) {
-    const servingMl = params.servingVolumeMl || product.serving_size_ml || 50;
+    // Re-read with row lock under PostgreSQL to serialize concurrent pours from the same open bottle
+    const lockedFractional =
+      db.dialect === 'postgres'
+        ? ((await db
+            .prepare(`SELECT * FROM products WHERE id = ? AND business_id = ? FOR UPDATE`)
+            .get(product.id, params.businessId)) as ProductRow | undefined) || product
+        : product;
+
+    const servingMl = params.servingVolumeMl || lockedFractional.serving_size_ml || 50;
     const totalMlNeeded = quantity * servingMl;
-    let openRemaining = Number(product.open_bottle_remaining_ml || 0);
+    let openRemaining = Number(lockedFractional.open_bottle_remaining_ml || 0);
     let closedBottlesNeeded = 0;
 
     if (openRemaining < totalMlNeeded) {
       const deficit = totalMlNeeded - openRemaining;
-      closedBottlesNeeded = Math.ceil(deficit / product.bottle_volume_ml);
-      openRemaining += closedBottlesNeeded * product.bottle_volume_ml;
+      closedBottlesNeeded = Math.ceil(deficit / lockedFractional.bottle_volume_ml);
+      openRemaining += closedBottlesNeeded * lockedFractional.bottle_volume_ml;
     }
 
     const newOpenRemaining = Number((openRemaining - totalMlNeeded).toFixed(2));
@@ -265,11 +274,11 @@ export async function deductInventoryForSaleItem(
         businessId: params.businessId,
         branchId: params.branchId,
         departmentId: params.departmentId,
-        productId: product.id,
+        productId: lockedFractional.id,
         shiftId: params.shiftId,
         movementType: 'sold',
         quantityDelta: -closedBottlesNeeded,
-        reason: `Opened ${closedBottlesNeeded} bottle(s) for ${quantity} ${params.servingUnit || 'serving'}(s) (${totalMlNeeded} mL) of ${product.name}`,
+        reason: `Opened ${closedBottlesNeeded} bottle(s) for ${quantity} ${params.servingUnit || 'serving'}(s) (${totalMlNeeded} mL) of ${lockedFractional.name}`,
         referenceType: 'order',
         referenceId: params.orderId,
         performedByUserId: params.performedByUserId,
@@ -288,13 +297,13 @@ export async function deductInventoryForSaleItem(
           params.businessId,
           params.branchId,
           params.departmentId,
-          product.id,
+          lockedFractional.id,
           params.shiftId ?? null,
-          product.current_qty,
-          product.current_qty,
-          roundMoney((servingMl / product.bottle_volume_ml) * product.purchase_price),
+          lockedFractional.current_qty,
+          lockedFractional.current_qty,
+          roundMoney((servingMl / lockedFractional.bottle_volume_ml) * lockedFractional.purchase_price),
           params.orderId,
-          `Poured ${quantity}x ${params.servingUnit || 'serving'} (${totalMlNeeded} mL) from open bottle of ${product.name}; ${newOpenRemaining} mL remaining`,
+          `Poured ${quantity}x ${params.servingUnit || 'serving'} (${totalMlNeeded} mL) from open bottle of ${lockedFractional.name}; ${newOpenRemaining} mL remaining`,
           params.performedByUserId ?? null,
           params.clientTxId ?? null
         );
@@ -302,9 +311,9 @@ export async function deductInventoryForSaleItem(
 
     await db
       .prepare(`UPDATE products SET open_bottle_remaining_ml = ?, updated_at = datetime('now') WHERE id = ?`)
-      .run(newOpenRemaining, product.id);
+      .run(newOpenRemaining, lockedFractional.id);
 
-    const fractionalLineCost = roundMoney((totalMlNeeded / product.bottle_volume_ml) * product.purchase_price);
+    const fractionalLineCost = roundMoney((totalMlNeeded / lockedFractional.bottle_volume_ml) * lockedFractional.purchase_price);
     return {
       unitCost: roundMoney(fractionalLineCost / Math.max(1, quantity)),
       lineCost: fractionalLineCost,

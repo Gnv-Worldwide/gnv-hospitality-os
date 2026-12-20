@@ -49,8 +49,31 @@ export function handleApiError(error: unknown): NextResponse {
   if (error instanceof DomainError) {
     return Response.json({ error: error.message, code: error.code }, { status: error.status }) as unknown as NextResponse;
   }
+  const rawMsg = error instanceof Error ? error.message : String(error || '');
+  const lowMsg = rawMsg.toLowerCase();
+  if (
+    lowMsg.includes('connection timeout') ||
+    lowMsg.includes('connection terminated') ||
+    lowMsg.includes('timeout exceeded') ||
+    lowMsg.includes('etimedout') ||
+    lowMsg.includes('econnreset')
+  ) {
+    console.error('[API DB Timeout]', rawMsg);
+    return Response.json(
+      {
+        error: 'Database connection timed out temporarily. No duplicate account was created — please try again in a few seconds.',
+        code: 'DB_CONNECTION_TIMEOUT',
+      },
+      { status: 503 }
+    ) as unknown as NextResponse;
+  }
   console.error('[API Error]', error);
-  const message = error instanceof Error ? error.message : 'Internal server error';
+  const isProd = process.env.NODE_ENV === 'production';
+  const message = isProd
+    ? 'Internal server error'
+    : error instanceof Error
+      ? error.message
+      : 'Internal server error';
   return Response.json({ error: message }, { status: 500 }) as unknown as NextResponse;
 }
 

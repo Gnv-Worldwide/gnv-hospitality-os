@@ -128,18 +128,40 @@ function normalizePgParams(params: unknown[]): unknown[] {
   return params.map((p) => (p === undefined ? null : p));
 }
 
-function createPgClient(queryable: Pool | PoolClient): DbClient {
+function isTransientPoolQueryError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return (
+    msg.includes('connection timeout') ||
+    msg.includes('connection terminated') ||
+    msg.includes('etimedout') ||
+    msg.includes('econnreset')
+  );
+}
+
+function createPgClient(queryable: Pool | PoolClient, allowReadRetry = false): DbClient {
+  const runRead = async (pgSql: string, params: unknown[]) => {
+    try {
+      return await queryable.query(pgSql, params);
+    } catch (err) {
+      if (allowReadRetry && isTransientPoolQueryError(err)) {
+        await new Promise((r) => setTimeout(r, 120));
+        return await queryable.query(pgSql, params);
+      }
+      throw err;
+    }
+  };
+
   return {
     dialect: 'postgres',
     prepare(sql: string): DbStatement {
       const pgSql = translateSqlForPg(sql);
       return {
         async get<T = Record<string, unknown>>(...params: unknown[]): Promise<T | undefined> {
-          const res = await queryable.query(pgSql, normalizePgParams(params));
+          const res = await runRead(pgSql, normalizePgParams(params));
           return res.rows[0] as T | undefined;
         },
         async all<T = Record<string, unknown>>(...params: unknown[]): Promise<T[]> {
-          const res = await queryable.query(pgSql, normalizePgParams(params));
+          const res = await runRead(pgSql, normalizePgParams(params));
           return res.rows as T[];
         },
         async run(...params: unknown[]): Promise<DbRunResult> {
@@ -220,12 +242,59 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
   ensureColumnSqlite(database, 'business_profiles', 'delivery_fee', 'REAL NOT NULL DEFAULT 0');
   ensureColumnSqlite(database, 'reservations', 'payment_choice', "TEXT NOT NULL DEFAULT 'pay_at_business'");
   ensureColumnSqlite(database, 'reservations', 'gateway_ref', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'business_profiles', 'guest_registration_config_json', "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumnSqlite(database, 'customers', 'city', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'customers', 'state_region', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'customers', 'country', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'customers', 'nationality', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'customers', 'gender', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'customers', 'privacy_consent_at', 'TEXT');
+  ensureColumnSqlite(database, 'guest_registrations', 'id_expiry_status', "TEXT NOT NULL DEFAULT 'not_provided'");
+  ensureColumnSqlite(database, 'guest_registrations', 'id_document_storage_provider', "TEXT NOT NULL DEFAULT 'local_encrypted'");
+  ensureColumnSqlite(database, 'guest_registrations', 'id_purge_attempts', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'guest_registrations', 'id_purge_last_error', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'businesses', 'registration_stage', "TEXT NOT NULL DEFAULT 'completed'");
+  ensureColumnSqlite(database, 'businesses', 'delivery_assignment_mode', "TEXT NOT NULL DEFAULT 'hybrid'");
+  ensureColumnSqlite(database, 'businesses', 'allow_grouped_deliveries', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'businesses', 'delivery_fee_bearer', "TEXT NOT NULL DEFAULT 'customer'");
+  ensureColumnSqlite(database, 'businesses', 'free_delivery_threshold', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'businesses', 'min_delivery_order_amount', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'businesses', 'max_delivery_distance_km', 'REAL NOT NULL DEFAULT 25');
+  ensureColumnSqlite(database, 'businesses', 'allow_cash_on_delivery', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumnSqlite(database, 'businesses', 'allow_rider_decline', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumnSqlite(database, 'businesses', 'customer_notification_template_json', "TEXT NOT NULL DEFAULT '{}'");
 
   database.exec(`
     CREATE INDEX IF NOT EXISTS idx_payment_configs_business ON payment_provider_configs(business_id, provider);
     CREATE INDEX IF NOT EXISTS idx_bank_accounts_business ON business_bank_accounts(business_id, is_active);
     CREATE INDEX IF NOT EXISTS idx_bank_transfers_business ON bank_transfer_submissions(business_id, status);
     CREATE INDEX IF NOT EXISTS idx_virtual_accounts_business ON virtual_payment_accounts(business_id, transaction_ref);
+    CREATE INDEX IF NOT EXISTS idx_order_items_dept_order ON order_items(department_order_id);
+    CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
+    CREATE INDEX IF NOT EXISTS idx_order_items_product ON order_items(product_id);
+    CREATE INDEX IF NOT EXISTS idx_dept_orders_order ON department_orders(order_id);
+    CREATE INDEX IF NOT EXISTS idx_dept_orders_biz_dept_created ON department_orders(business_id, department_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_orders_customer_created ON orders(customer_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_orders_gateway_ref ON orders(gateway_ref);
+    CREATE INDEX IF NOT EXISTS idx_orders_biz_status_created ON orders(business_id, status, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_reservations_customer_created ON reservations(customer_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_reservations_room_active_dates ON reservations(room_id, status, check_in_date, check_out_date);
+    CREATE INDEX IF NOT EXISTS idx_reservations_gateway_ref ON reservations(gateway_ref);
+    CREATE INDEX IF NOT EXISTS idx_payments_biz_dept_created ON payments(business_id, department_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_payments_biz_created ON payments(business_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_payments_recorded_by ON payments(recorded_by_user_id, business_id, status);
+    CREATE INDEX IF NOT EXISTS idx_tables_biz_branch ON tables(business_id, branch_id, table_number);
+    CREATE INDEX IF NOT EXISTS idx_tables_qr_token ON tables(qr_token);
+    CREATE INDEX IF NOT EXISTS idx_rooms_qr_token ON rooms(qr_token);
+    CREATE INDEX IF NOT EXISTS idx_closing_reports_biz_closed ON daily_closing_reports(business_id, closed_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_products_marketplace ON products(is_active, is_available, product_type, selling_price);
+    CREATE INDEX IF NOT EXISTS idx_businesses_status_created ON businesses(status, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_folio_charges_source ON folio_charges(folio_id, source_type, source_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_token_active ON sessions(token_hash, expires_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_biz_client_tx_unique ON orders(business_id, client_tx_id) WHERE client_tx_id IS NOT NULL AND client_tx_id != '';
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_biz_client_tx_unique ON payments(business_id, client_tx_id) WHERE client_tx_id IS NOT NULL AND client_tx_id != '';
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_movements_biz_client_tx_unique ON stock_movements(business_id, client_tx_id) WHERE client_tx_id IS NOT NULL AND client_tx_id != '';
+    CREATE INDEX IF NOT EXISTS idx_sync_receipts_client_tx_entity ON sync_receipts(client_tx_id, entity_type);
   `);
 }
 
@@ -268,50 +337,113 @@ function getPgPool(): Pool {
   configurePgTypes();
   const connStr = process.env.DATABASE_URL!;
   const isLocal = connStr.includes('localhost') || connStr.includes('127.0.0.1');
+  const isSessionPooler = connStr.includes('pooler.supabase.com:5432');
+  const defaultPoolMax = isSessionPooler
+    ? process.env.VERCEL
+      ? 3
+      : 10
+    : process.env.VERCEL
+      ? 10
+      : 25;
+  const poolMax = Math.max(2, Math.min(100, Number(process.env.PG_POOL_MAX || defaultPoolMax)));
   const pool = new Pool({
     connectionString: connStr,
-    max: 10,
-    idleTimeoutMillis: 30000,
+    max: poolMax,
+    idleTimeoutMillis: process.env.VERCEL ? 10000 : 20000,
     connectionTimeoutMillis: 15000,
+    statement_timeout: 15000,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10000,
+    allowExitOnIdle: Boolean(process.env.VERCEL),
+    application_name: 'hospitality_os',
     ssl: isLocal && !connStr.includes('sslmode=require') ? undefined : { rejectUnauthorized: false },
+  });
+  pool.on('error', () => {
+    // Prevent idle pooled Supavisor socket termination from crashing Node workers
   });
   globalForDb.__hospitalityPgPool = pool;
   return pool;
 }
 
+async function runPgMigrationFile(pool: Pool, filename: string): Promise<void> {
+  const migrationPath = path.resolve(process.cwd(), 'supabase', 'migrations', filename);
+  if (fs.existsSync(migrationPath)) {
+    const sql = fs.readFileSync(migrationPath, 'utf8');
+    await pool.query(sql);
+  }
+}
+
 async function ensurePgReady(pool: Pool): Promise<void> {
   if (!globalForDb.__hospitalityPgReady) {
     globalForDb.__hospitalityPgReady = (async () => {
-      const check = await pool.query(
-        "SELECT 1 AS ok FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'users'"
+      try {
+      // Single batched metadata round-trip instead of 8 sequential cold-start queries
+      const meta = await pool.query(
+        `SELECT
+           (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN (
+             'users','subscription_plans','email_otp_codes','global_food_catalogue','business_email_contacts','guest_registrations'
+           )) AS table_cnt,
+           (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'guest_registrations' AND column_name = 'id_expiry_status') AS col_cnt,
+           (SELECT COUNT(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = 'business_profiles' AND rowsecurity = true) AS rls_cnt,
+           (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_order_items_dept_order') AS perf_idx_cnt,
+           (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_orders_biz_client_tx_unique') AS integrity_cnt,
+           (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_sync_receipts_client_tx_entity') AS reg_stage_cnt,
+           (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_deliveries_biz_status') AS deliv_cnt,
+           (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_hr_payroll_runs_biz') AS ent_013_cnt`
       );
-      if (check.rows.length === 0) {
-        const migrationPath = path.resolve(
-          process.cwd(),
-          'supabase',
-          'migrations',
-          '001_initial_schema.sql'
-        );
-        if (fs.existsSync(migrationPath)) {
-          const migrationSql = fs.readFileSync(migrationPath, 'utf8');
-          await pool.query(migrationSql);
-        }
+      const row = meta.rows[0] as { table_cnt: number; col_cnt: number; rls_cnt: number; perf_idx_cnt: number; integrity_cnt: number; reg_stage_cnt: number; deliv_cnt: number; ent_013_cnt: number };
+      if (row && Number(row.table_cnt) >= 6 && Number(row.col_cnt) >= 1 && Number(row.rls_cnt) >= 1 && Number(row.perf_idx_cnt) >= 1 && Number(row.integrity_cnt) >= 1 && Number(row.reg_stage_cnt) >= 1 && Number(row.deliv_cnt) >= 1 && Number(row.ent_013_cnt) >= 1) {
+        return;
       }
 
-      const subCheck = await pool.query(
-        "SELECT 1 AS ok FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'subscription_plans'"
+      const existingTables = new Set<string>(
+        (
+          await pool.query(
+            `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN (
+               'users','subscription_plans','email_otp_codes','global_food_catalogue','business_email_contacts','guest_registrations'
+             )`
+          )
+        ).rows.map((r: { table_name: string }) => r.table_name)
       );
-      if (subCheck.rows.length === 0) {
-        const mig002 = path.resolve(
-          process.cwd(),
-          'supabase',
-          'migrations',
-          '002_saas_subscriptions_licensing.sql'
-        );
-        if (fs.existsSync(mig002)) {
-          const sql002 = fs.readFileSync(mig002, 'utf8');
-          await pool.query(sql002);
+
+      const migrationConn = (process.env.DIRECT_URL || process.env.DATABASE_URL || '').trim();
+      const useDirectForDdl = Boolean(migrationConn && migrationConn !== process.env.DATABASE_URL?.trim());
+      const ddlPool = useDirectForDdl
+        ? new Pool({
+            connectionString: migrationConn,
+            max: 2,
+            connectionTimeoutMillis: 15000,
+            ssl:
+              (migrationConn.includes('localhost') || migrationConn.includes('127.0.0.1')) &&
+              !migrationConn.includes('sslmode=require')
+                ? undefined
+                : { rejectUnauthorized: false },
+          })
+        : pool;
+
+      try {
+        if (!existingTables.has('users')) await runPgMigrationFile(ddlPool, '001_initial_schema.sql');
+        if (!existingTables.has('subscription_plans')) await runPgMigrationFile(ddlPool, '002_saas_subscriptions_licensing.sql');
+        if (!existingTables.has('email_otp_codes')) await runPgMigrationFile(ddlPool, '003_email_otp_verification.sql');
+        if (!existingTables.has('global_food_catalogue')) await runPgMigrationFile(ddlPool, '004_smart_menu_whitelabel_qr.sql');
+        if (!existingTables.has('business_email_contacts')) await runPgMigrationFile(ddlPool, '005_super_admin_email_centre.sql');
+        if (!existingTables.has('guest_registrations')) await runPgMigrationFile(ddlPool, '006_hotel_guest_registration.sql');
+
+        if (!row || Number(row.col_cnt) === 0) await runPgMigrationFile(ddlPool, '007_security_hardening_rls_and_docs.sql');
+        if (!row || Number(row.rls_cnt) === 0) await runPgMigrationFile(ddlPool, '008_restricted_app_role_and_rls_enforcement.sql');
+        if (!row || Number(row.perf_idx_cnt) === 0) await runPgMigrationFile(ddlPool, '009_performance_indexes.sql');
+        if (!row || Number(row.integrity_cnt) === 0) await runPgMigrationFile(ddlPool, '010_storage_policies_and_constraints.sql');
+        if (!row || Number(row.reg_stage_cnt) === 0) await runPgMigrationFile(ddlPool, '011_registration_idempotency_and_status.sql');
+        if (!row || Number(row.deliv_cnt) === 0) await runPgMigrationFile(ddlPool, '012_delivery_riders_eta_tracking.sql');
+        if (!row || Number(row.ent_013_cnt) === 0) await runPgMigrationFile(ddlPool, '013_enterprise_hr_housekeeping_procurement_support.sql');
+      } finally {
+        if (useDirectForDdl) {
+          await ddlPool.end().catch(() => {});
         }
+      }
+      } catch (err) {
+        globalForDb.__hospitalityPgReady = undefined;
+        throw err;
       }
     })();
   }
@@ -324,7 +456,29 @@ export async function getDb(): Promise<DbClient> {
   }
   const pool = getPgPool();
   await ensurePgReady(pool);
-  return createPgClient(pool);
+  return createPgClient(pool, true);
+}
+
+function isTransientPgConnectError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return (
+    msg.includes('connection timeout') ||
+    msg.includes('connection terminated') ||
+    msg.includes('etimedout') ||
+    msg.includes('econnreset')
+  );
+}
+
+async function acquirePgClient(pool: Pool): Promise<PoolClient> {
+  try {
+    return await pool.connect();
+  } catch (err) {
+    if (isTransientPgConnectError(err)) {
+      await new Promise((r) => setTimeout(r, 150));
+      return await pool.connect();
+    }
+    throw err;
+  }
 }
 
 export async function withTransaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
@@ -353,22 +507,71 @@ export async function withTransaction<T>(fn: (tx: DbClient) => Promise<T>): Prom
 
   const pool = getPgPool();
   await ensurePgReady(pool);
-  const client = await pool.connect();
+  const client = await acquirePgClient(pool);
   const txClient = createPgClient(client);
+  let destroyConn = false;
   try {
     await client.query('BEGIN');
     const result = await fn(txClient);
     await client.query('COMMIT');
     return result;
   } catch (err) {
+    if (isTransientPgConnectError(err)) destroyConn = true;
     try {
       await client.query('ROLLBACK');
     } catch {
-      // ignore rollback failure
+      destroyConn = true;
     }
     throw err;
   } finally {
-    client.release();
+    client.release(destroyConn);
+  }
+}
+
+/**
+ * Executes work inside a database transaction with PostgreSQL transaction-local
+ * tenant context (`set_config('app.current_business_id', $1, true)`), equivalent
+ * to `SET LOCAL app.current_business_id`. Because `is_local = true` scopes the
+ * setting strictly to this transaction, pooled connections cannot leak tenant
+ * context across requests after COMMIT or ROLLBACK.
+ */
+export async function withTenantTransaction<T>(
+  businessId: string,
+  fn: (tx: DbClient) => Promise<T>
+): Promise<T> {
+  const cleanBusinessId = String(businessId || '').trim();
+  if (!cleanBusinessId) {
+    throw new Error('withTenantTransaction requires a non-empty businessId');
+  }
+
+  if (useSqlite()) {
+    return withTransaction(fn);
+  }
+
+  const pool = getPgPool();
+  await ensurePgReady(pool);
+  const client = await acquirePgClient(pool);
+  const txClient = createPgClient(client);
+  let destroyConn = false;
+  try {
+    await client.query('BEGIN');
+    await client.query('SET LOCAL ROLE hospitality_rls_enforced');
+    await client.query("SELECT set_config('app.current_business_id', $1, true)", [
+      cleanBusinessId,
+    ]);
+    const result = await fn(txClient);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    if (isTransientPgConnectError(err)) destroyConn = true;
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      destroyConn = true;
+    }
+    throw err;
+  } finally {
+    client.release(destroyConn);
   }
 }
 

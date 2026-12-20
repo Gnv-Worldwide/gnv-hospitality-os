@@ -3,9 +3,14 @@ import { hashPassword } from '@/lib/auth/crypto';
 import { ROLE_DEFAULT_PERMISSIONS } from '@/lib/auth/permissions';
 import { ensureDefaultSubscriptionPlans } from '@/lib/saas/plans';
 import { ensureBusinessSubscriptionInitialized } from '@/lib/saas/subscriptions';
+import { ensureGlobalCatalogueSeeded } from '@/lib/menu/catalogue';
+import { ensureDefaultMealPeriods } from '@/lib/menu/scheduler';
+import { ensureDefaultEmailTemplates, syncBusinessEmailDirectory } from '@/lib/email/centre';
 
 export async function ensureGnvPlatformBaseline(db: DbClient): Promise<void> {
   await ensureDefaultSubscriptionPlans(db);
+  await ensureGlobalCatalogueSeeded(db);
+  await ensureDefaultEmailTemplates(db);
   const pwHash = hashPassword('GnvSuperAdmin2027!');
 
   const superAdmin = await db
@@ -32,10 +37,81 @@ export async function ensureGnvPlatformBaseline(db: DbClient): Promise<void> {
       .run(pwHash);
   }
 
+  const billingCfg = await db
+    .prepare(`SELECT key FROM platform_settings WHERE key = 'gnv_billing_config'`)
+    .get();
+  if (!billingCfg) {
+    await db
+      .prepare(
+        `INSERT INTO platform_settings (key, value_json, updated_by_user_id)
+         VALUES ('gnv_billing_config', ?, 'usr_gnv_superadmin')`
+      )
+      .run(
+        JSON.stringify({
+          companyName: 'GNV WORLDWIDE LIMITED',
+          bankName: 'UBA (United Bank for Africa)',
+          accountName: 'GNV WORLDWIDE LIMITED',
+          accountNumber: '1032106454',
+          swiftCode: 'UNAFNGLA',
+          instructions:
+            'Transfer the exact annual invoice total to GNV WORLDWIDE LIMITED (UBA: 1032106454 • SWIFT: UNAFNGLA) and include your Payment Reference. Submit your transfer details below for Super Admin verification.',
+          supportEmail: 'billing@gnvworldwide.com',
+          supportPhone: '+234 800 GNV CARE',
+          defaultGraceDays: 7,
+        })
+      );
+  }
+
   const allBiz = (await db.prepare(`SELECT id FROM businesses`).all()) as Array<{ id: string }>;
   for (const b of allBiz) {
     await ensureBusinessSubscriptionInitialized(db, b.id);
+    await ensureDefaultMealPeriods(db, b.id);
   }
+  // Backfill newly added hotel guest-ID permissions for legacy front-office & management roles
+  const staffToUpgrade = (await db
+    .prepare(
+      `SELECT id, role, permissions_json FROM employees
+       WHERE role IN ('ceo', 'manager', 'branch_manager', 'receptionist', 'supervisor')`
+    )
+    .all()) as Array<{ id: string; role: string; permissions_json: string }>;
+
+  for (const emp of staffToUpgrade) {
+    let perms: string[] = [];
+    try {
+      const parsed = JSON.parse(emp.permissions_json || '[]');
+      if (Array.isArray(parsed)) perms = parsed;
+    } catch {
+      perms = [];
+    }
+    let changed = false;
+    if (!perms.includes('customers.id.view') && perms.includes('customers.view')) {
+      perms.push('customers.id.view');
+      changed = true;
+    }
+    if (
+      emp.role !== 'supervisor' &&
+      !perms.includes('customers.id.manage') &&
+      perms.includes('customers.manage')
+    ) {
+      perms.push('customers.id.manage');
+      changed = true;
+    }
+    if (emp.role === 'ceo') {
+      for (const p of ROLE_DEFAULT_PERMISSIONS.ceo) {
+        if (!perms.includes(p)) {
+          perms.push(p);
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      await db
+        .prepare(`UPDATE employees SET permissions_json = ? WHERE id = ?`)
+        .run(JSON.stringify(perms), emp.id);
+    }
+  }
+
+  await syncBusinessEmailDirectory(db);
 }
 
 export async function seedDevelopmentDemoData(): Promise<{ seeded: boolean; message: string }> {

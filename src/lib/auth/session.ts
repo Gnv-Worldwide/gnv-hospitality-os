@@ -24,6 +24,8 @@ export interface AuthSession {
   role: string | null;
   permissions: string[];
   customerId: string | null;
+  riderId: string | null;
+  riderType: 'business_owned' | 'external_pool' | null;
 }
 
 export async function createUserSession(params: {
@@ -71,16 +73,18 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
     .prepare(
       `SELECT s.id AS session_id, s.user_id, s.business_id AS session_business_id, s.branch_id AS session_branch_id,
               s.expires_at, s.revoked_at,
-              u.email, u.full_name, u.portal_type, u.platform_role, u.is_active AS user_active,
+              u.email, u.full_name, u.portal_type, u.platform_role, u.email_verified, u.is_active AS user_active,
               e.id AS employee_id, e.business_id AS emp_business_id, e.branch_id AS emp_branch_id,
               e.department_id, e.role, e.permissions_json, e.status AS emp_status,
               d.type AS department_type, d.name AS department_name,
-              c.id AS customer_id
+              c.id AS customer_id,
+              rd.id AS rider_id, rd.rider_type, rd.business_id AS rider_business_id, rd.branch_id AS rider_branch_id, rd.account_status AS rider_status
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        LEFT JOIN employees e ON e.user_id = u.id
        LEFT JOIN departments d ON d.id = e.department_id
        LEFT JOIN customers c ON c.user_id = u.id
+       LEFT JOIN riders rd ON rd.user_id = u.id
        WHERE s.token_hash = ?`
     )
     .get(tokenHash)) as Record<string, unknown> | undefined;
@@ -88,9 +92,13 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
   if (!row) return null;
   if (row.revoked_at) return null;
   if (!row.user_active) return null;
+  if (Number(row.email_verified ?? 1) === 0) return null;
   if (new Date(String(row.expires_at)).getTime() <= Date.now()) return null;
 
   if (row.employee_id && row.emp_status !== 'active') {
+    return null;
+  }
+  if (row.rider_id && row.rider_status !== 'active') {
     return null;
   }
 
@@ -103,6 +111,9 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
       permissions = [];
     }
   }
+  if (row.rider_id && !permissions.includes(PERMISSIONS.RIDER_OPERATIONS)) {
+    permissions = [...permissions, PERMISSIONS.RIDER_OPERATIONS];
+  }
 
   return {
     sessionId: String(row.session_id),
@@ -111,15 +122,17 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
     fullName: String(row.full_name),
     portalType: row.portal_type as 'customer' | 'staff' | 'ceo' | 'platform_admin',
     platformRole: (row.platform_role || null) as string | null,
-    businessId: (row.emp_business_id || row.session_business_id || null) as string | null,
-    branchId: (row.emp_branch_id || row.session_branch_id || null) as string | null,
+    businessId: (row.emp_business_id || row.rider_business_id || row.session_business_id || null) as string | null,
+    branchId: (row.emp_branch_id || row.rider_branch_id || row.session_branch_id || null) as string | null,
     departmentId: (row.department_id || null) as string | null,
     departmentType: (row.department_type || null) as string | null,
     departmentName: (row.department_name || null) as string | null,
     employeeId: (row.employee_id || null) as string | null,
-    role: (row.role || null) as string | null,
+    role: (row.role || (row.rider_id ? 'rider' : null)) as string | null,
     permissions,
     customerId: (row.customer_id || null) as string | null,
+    riderId: (row.rider_id || null) as string | null,
+    riderType: (row.rider_type || null) as 'business_owned' | 'external_pool' | null,
   };
 }
 
@@ -177,6 +190,15 @@ export function requireManagementSession(session: AuthSession): AuthSession & { 
     throw new AuthError('CEO or manager authorization required', 403, 'FORBIDDEN_ROLE');
   }
   return tenantSession;
+}
+
+export function requireRiderSession(
+  session: AuthSession
+): AuthSession & { riderId: string; riderType: 'business_owned' | 'external_pool' } {
+  if (!session.riderId || !session.riderType || !session.permissions.includes(PERMISSIONS.RIDER_OPERATIONS)) {
+    throw new AuthError('Active rider authorization required', 403, 'FORBIDDEN_RIDER_PORTAL');
+  }
+  return session as AuthSession & { riderId: string; riderType: 'business_owned' | 'external_pool' };
 }
 
 export function requireAccountantSession(session: AuthSession): AuthSession & { businessId: string } {

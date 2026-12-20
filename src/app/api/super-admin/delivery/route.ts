@@ -1,0 +1,118 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getDb } from '@/lib/db/client';
+import { requirePlatformAdminSession, requireSession } from '@/lib/auth/session';
+import {
+  listExternalPoolForSuperAdmin,
+  registerRider,
+  updateRiderAdminStatus,
+  upsertExternalProvider,
+} from '@/lib/domain/delivery';
+import { handleApiError } from '@/lib/utils/format';
+
+export async function GET(req: NextRequest) {
+  try {
+    const raw = await requireSession(req);
+    requirePlatformAdminSession(raw, { requireSuperAdmin: true });
+    const db = await getDb();
+    const data = await listExternalPoolForSuperAdmin(db);
+    return NextResponse.json(data);
+  } catch (err) {
+    return handleApiError(err);
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const raw = await requireSession(req);
+    const admin = requirePlatformAdminSession(raw, { requireSuperAdmin: true });
+    const body = await req.json();
+    const db = await getDb();
+
+    if (body.kind === 'provider') {
+      const provider = await upsertExternalProvider(db, {
+        id: body.id ? String(body.id) : undefined,
+        name: String(body.name || ''),
+        code: String(body.code || ''),
+        serviceAreas: Array.isArray(body.serviceAreas) ? body.serviceAreas : [],
+        baseFee: body.baseFee !== undefined ? Number(body.baseFee) : 1000,
+        perKmFee: body.perKmFee !== undefined ? Number(body.perKmFee) : 150,
+        platformCommissionPct: body.platformCommissionPct !== undefined ? Number(body.platformCommissionPct) : 10,
+        isActive: body.isActive !== false,
+        approvalStatus: body.approvalStatus || 'approved',
+        notes: body.notes ? String(body.notes) : '',
+      });
+      return NextResponse.json({ ok: true, provider }, { status: 201 });
+    }
+
+    const rider = await registerRider(db, {
+      riderType: 'external_pool',
+      businessId: null,
+      externalProviderId: body.externalProviderId ? String(body.externalProviderId) : null,
+      fullName: String(body.fullName || ''),
+      phone: String(body.phone || ''),
+      email: String(body.email || ''),
+      password: String(body.password || ''),
+      photoUrl: body.photoUrl ? String(body.photoUrl) : '',
+      idReference: body.idReference ? String(body.idReference) : '',
+      vehicleType: body.vehicleType || 'motorcycle',
+      vehiclePlate: body.vehiclePlate ? String(body.vehiclePlate) : '',
+      serviceCities: Array.isArray(body.serviceCities) ? body.serviceCities : [],
+      emergencyContact: body.emergencyContact ? String(body.emergencyContact) : '',
+      maxActiveDeliveries: body.maxActiveDeliveries ? Number(body.maxActiveDeliveries) : 2,
+      isApproved: body.isApproved !== false,
+      actorUserId: admin.userId,
+      actorName: admin.fullName,
+    });
+
+    return NextResponse.json({ ok: true, rider }, { status: 201 });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}
+
+export async function PATCH(req: NextRequest) {
+  try {
+    const raw = await requireSession(req);
+    const admin = requirePlatformAdminSession(raw, { requireSuperAdmin: true });
+    const body = await req.json();
+    const db = await getDb();
+
+    if (body.kind === 'provider') {
+      const provider = await upsertExternalProvider(db, {
+        id: String(body.id || ''),
+        name: String(body.name || ''),
+        code: String(body.code || ''),
+        serviceAreas: Array.isArray(body.serviceAreas) ? body.serviceAreas : [],
+        baseFee: body.baseFee !== undefined ? Number(body.baseFee) : undefined,
+        perKmFee: body.perKmFee !== undefined ? Number(body.perKmFee) : undefined,
+        platformCommissionPct: body.platformCommissionPct !== undefined ? Number(body.platformCommissionPct) : undefined,
+        isActive: body.isActive,
+        approvalStatus: body.approvalStatus,
+        notes: body.notes,
+      });
+      return NextResponse.json({ ok: true, provider });
+    }
+
+    if (!body.riderId) {
+      return NextResponse.json({ error: 'riderId is required' }, { status: 400 });
+    }
+
+    const rider = await updateRiderAdminStatus(db, {
+      riderId: String(body.riderId),
+      isSuperAdmin: true,
+      accountStatus: body.accountStatus,
+      isApproved: body.isApproved,
+      availabilityStatus: body.availabilityStatus,
+      serviceCities: Array.isArray(body.serviceCities) ? body.serviceCities : undefined,
+      maxActiveDeliveries: body.maxActiveDeliveries !== undefined ? Number(body.maxActiveDeliveries) : undefined,
+      vehicleType: body.vehicleType,
+      vehiclePlate: body.vehiclePlate,
+      actorUserId: admin.userId,
+      actorName: admin.fullName,
+    });
+
+    return NextResponse.json({ ok: true, rider });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}

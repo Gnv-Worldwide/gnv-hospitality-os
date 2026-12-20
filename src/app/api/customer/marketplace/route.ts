@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
+import { normalizeGuestRegistrationConfig } from '@/lib/domain/guest-registration';
 import { handleApiError, safeJsonParse } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -9,23 +10,61 @@ export async function GET(req: NextRequest) {
     const category = (searchParams.get('category') || '').trim();
     const db = await getDb();
 
-    const businessesRaw = (await db
-      .prepare(
-        `SELECT b.id, b.slug, b.name, b.category, b.currency, b.tax_rate, b.service_charge_rate,
-                b.supports_delivery, b.delivery_fee,
-                bp.logo_url, bp.cover_url, bp.description, bp.phone, bp.email,
-                bp.operating_hours, bp.services_json, bp.rating_avg, bp.review_count,
-                br.id AS primary_branch_id, br.name AS branch_name, br.address, br.city, br.state, br.country,
-                (SELECT MIN(r.price_per_night) FROM rooms r WHERE r.business_id = b.id AND r.is_active = 1) AS min_room_price,
-                (SELECT MIN(p.selling_price) FROM products p WHERE p.business_id = b.id AND p.is_active = 1 AND p.is_available = 1 AND p.selling_price > 0) AS min_menu_price,
-                (SELECT COUNT(*) FROM rooms r WHERE r.business_id = b.id AND r.is_active = 1 AND r.status = 'available') AS available_rooms_count
-         FROM businesses b
-         JOIN business_profiles bp ON bp.business_id = b.id
-         LEFT JOIN branches br ON br.business_id = b.id AND br.is_primary = 1
-         WHERE b.status = 'active'
-         ORDER BY bp.rating_avg DESC, b.created_at DESC`
-      )
-      .all()) as Array<Record<string, unknown>>;
+    const [businessesRaw, roomsRaw, itemsRaw] = await Promise.all([
+      db
+        .prepare(
+          `SELECT b.id, b.slug, b.name, b.category, b.currency, b.tax_rate, b.service_charge_rate,
+                  b.supports_delivery, b.delivery_fee,
+                  bp.logo_url, bp.cover_url, bp.description, bp.phone, bp.email,
+                  bp.operating_hours, bp.services_json, bp.rating_avg, bp.review_count,
+                  bp.guest_registration_config_json,
+                  br.id AS primary_branch_id, br.name AS branch_name, br.address, br.city, br.state, br.country,
+                  (SELECT MIN(r.price_per_night) FROM rooms r WHERE r.business_id = b.id AND r.is_active = 1) AS min_room_price,
+                  (SELECT MIN(p.selling_price) FROM products p WHERE p.business_id = b.id AND p.is_active = 1 AND p.is_available = 1 AND p.selling_price > 0) AS min_menu_price,
+                  (SELECT COUNT(*) FROM rooms r WHERE r.business_id = b.id AND r.is_active = 1 AND r.status = 'available') AS available_rooms_count
+           FROM businesses b
+           JOIN business_profiles bp ON bp.business_id = b.id
+           LEFT JOIN branches br ON br.business_id = b.id AND br.is_primary = 1
+           WHERE b.status = 'active'
+           ORDER BY bp.rating_avg DESC, b.created_at DESC`
+        )
+        .all() as Promise<Array<Record<string, unknown>>>,
+      db
+        .prepare(
+          `SELECT r.id, r.business_id, r.branch_id, r.room_number, r.floor, r.price_per_night, r.description, r.images_json, r.status,
+                  rc.name AS category_name, rc.max_occupancy, rc.amenities_json,
+                  b.name AS business_name, b.slug AS business_slug, b.currency, b.tax_rate, b.service_charge_rate,
+                  br.name AS branch_name, br.city, br.state
+           FROM rooms r
+           JOIN room_categories rc ON rc.id = r.category_id
+           JOIN businesses b ON b.id = r.business_id AND b.status = 'active'
+           JOIN branches br ON br.id = r.branch_id
+           WHERE r.is_active = 1 AND r.status IN ('available', 'reserved')
+           ORDER BY r.price_per_night ASC
+           LIMIT 24`
+        )
+        .all() as Promise<Array<Record<string, unknown>>>,
+      db
+        .prepare(
+          `SELECT p.id, p.business_id, p.branch_id, p.department_id, p.category_id, p.name, p.description, p.image_url,
+                  p.product_type, p.unit, p.selling_price, p.original_price, p.is_popular, p.special_offer_label,
+                  p.is_fractional, p.bottle_volume_ml, p.serving_size_ml, p.current_qty, p.is_recipe_item,
+                  d.name AS department_name, d.type AS department_type,
+                  COALESCE(pc.name, CASE WHEN p.product_type = 'beverage' THEN 'Drinks' WHEN p.product_type = 'service' THEN 'Services' ELSE 'Dishes' END) AS category_name,
+                  b.name AS business_name, b.slug AS business_slug, b.currency, b.tax_rate, b.service_charge_rate,
+                  b.supports_delivery, b.delivery_fee,
+                  br.name AS branch_name, br.city, br.state
+           FROM products p
+           JOIN departments d ON d.id = p.department_id
+           JOIN businesses b ON b.id = p.business_id AND b.status = 'active'
+           JOIN branches br ON br.id = p.branch_id
+           LEFT JOIN product_categories pc ON pc.id = p.category_id
+           WHERE p.is_active = 1 AND p.is_available = 1 AND p.product_type != 'ingredient' AND p.selling_price > 0
+           ORDER BY p.is_popular DESC, (CASE WHEN p.special_offer_label != '' THEN 0 ELSE 1 END), p.created_at DESC
+           LIMIT 120`
+        )
+        .all() as Promise<Array<Record<string, unknown>>>,
+    ]);
 
     const businesses = businessesRaw.map((row) => ({
       id: String(row.id),
@@ -55,6 +94,7 @@ export async function GET(req: NextRequest) {
       minRoomPrice: row.min_room_price != null ? Number(row.min_room_price) : null,
       minMenuPrice: row.min_menu_price != null ? Number(row.min_menu_price) : null,
       availableRoomsCount: Number(row.available_rooms_count || 0),
+      guestRegistrationConfig: normalizeGuestRegistrationConfig(row.guest_registration_config_json),
     }));
 
     const featuredHotels = businesses.filter((b) => ['Hotels', 'Resorts', 'Guest houses'].includes(b.category));
@@ -62,22 +102,6 @@ export async function GET(req: NextRequest) {
     const featuredBarsLounges = businesses.filter(
       (b) => ['Bars', 'Clubs', 'Lounges'].includes(b.category) || b.services.some((s) => /bar|cocktail|lounge/i.test(s))
     );
-
-    const roomsRaw = (await db
-      .prepare(
-        `SELECT r.id, r.business_id, r.branch_id, r.room_number, r.floor, r.price_per_night, r.description, r.images_json, r.status,
-                rc.name AS category_name, rc.max_occupancy, rc.amenities_json,
-                b.name AS business_name, b.slug AS business_slug, b.currency, b.tax_rate, b.service_charge_rate,
-                br.name AS branch_name, br.city, br.state
-         FROM rooms r
-         JOIN room_categories rc ON rc.id = r.category_id
-         JOIN businesses b ON b.id = r.business_id AND b.status = 'active'
-         JOIN branches br ON br.id = r.branch_id
-         WHERE r.is_active = 1 AND r.status IN ('available', 'reserved')
-         ORDER BY r.price_per_night ASC
-         LIMIT 24`
-      )
-      .all()) as Array<Record<string, unknown>>;
 
     const availableRooms = roomsRaw.map((rm) => ({
       id: String(rm.id),
@@ -100,26 +124,6 @@ export async function GET(req: NextRequest) {
       description: String(rm.description || ''),
       status: String(rm.status),
     }));
-
-    const itemsRaw = (await db
-      .prepare(
-        `SELECT p.id, p.business_id, p.branch_id, p.department_id, p.category_id, p.name, p.description, p.image_url,
-                p.product_type, p.unit, p.selling_price, p.original_price, p.is_popular, p.special_offer_label,
-                p.is_fractional, p.bottle_volume_ml, p.serving_size_ml, p.current_qty, p.is_recipe_item,
-                d.name AS department_name, d.type AS department_type,
-                COALESCE(pc.name, CASE WHEN p.product_type = 'beverage' THEN 'Drinks' WHEN p.product_type = 'service' THEN 'Services' ELSE 'Dishes' END) AS category_name,
-                b.name AS business_name, b.slug AS business_slug, b.currency, b.tax_rate, b.service_charge_rate,
-                b.supports_delivery, b.delivery_fee,
-                br.name AS branch_name, br.city, br.state
-         FROM products p
-         JOIN departments d ON d.id = p.department_id
-         JOIN businesses b ON b.id = p.business_id AND b.status = 'active'
-         JOIN branches br ON br.id = p.branch_id
-         LEFT JOIN product_categories pc ON pc.id = p.category_id
-         WHERE p.is_active = 1 AND p.is_available = 1 AND p.product_type != 'ingredient' AND p.selling_price > 0
-         ORDER BY p.is_popular DESC, (CASE WHEN p.special_offer_label != '' THEN 0 ELSE 1 END), p.created_at DESC`
-      )
-      .all()) as Array<Record<string, unknown>>;
 
     const filteredItems = itemsRaw.filter((it) => {
       if (category && category !== 'All' && String(it.category_name).toLowerCase() !== category.toLowerCase()) {
@@ -144,20 +148,27 @@ export async function GET(req: NextRequest) {
     const foodCategories = Array.from(new Set(itemsRaw.filter((i) => i.product_type === 'prepared_food').map((i) => String(i.category_name))));
     const drinkCategories = Array.from(new Set(itemsRaw.filter((i) => i.product_type === 'beverage').map((i) => String(i.category_name))));
 
-    return NextResponse.json({
-      businesses,
-      featuredHotels,
-      featuredRestaurants,
-      featuredBarsLounges,
-      availableRooms,
-      popularFood,
-      popularDrinks,
-      specialOffers,
-      allFoods,
-      allDrinks,
-      foodCategories,
-      drinkCategories,
-    });
+    return NextResponse.json(
+      {
+        businesses,
+        featuredHotels,
+        featuredRestaurants,
+        featuredBarsLounges,
+        availableRooms,
+        popularFood,
+        popularDrinks,
+        specialOffers,
+        allFoods,
+        allDrinks,
+        foodCategories,
+        drinkCategories,
+      },
+      {
+        headers: {
+          'Cache-Control': 'public, s-maxage=5, stale-while-revalidate=15',
+        },
+      }
+    );
   } catch (err) {
     return handleApiError(err);
   }

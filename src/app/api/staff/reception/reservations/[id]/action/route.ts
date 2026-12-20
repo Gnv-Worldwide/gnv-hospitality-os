@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTransaction } from '@/lib/db/client';
+import { getDb, withTenantTransaction } from '@/lib/db/client';
 import {
   assertSameBusinessOrAlert,
   requirePermission,
@@ -31,7 +31,15 @@ export async function POST(
     }
     await assertSameBusinessOrAlert(session, res.business_id, `reservation ${body.action}`);
 
-    const result = await withTransaction((tx) =>
+    const hasIdPayload = Boolean(
+      body.idDetails &&
+        (body.idDetails.idType || body.idDetails.idNumber || body.idDetails.idDocumentDataUrl)
+    );
+    if (hasIdPayload) {
+      requirePermission(session, PERMISSIONS.GUEST_ID_MANAGE);
+    }
+
+    const result = await withTenantTransaction(session.businessId, (tx) =>
       performReservationAction(tx, {
         businessId: session.businessId,
         reservationId: id,
@@ -41,6 +49,7 @@ export async function POST(
         newCheckOutDate: body.newCheckOutDate,
         paymentAmount: body.paymentAmount !== undefined ? Number(body.paymentAmount) : undefined,
         paymentMethod: body.paymentMethod,
+        idDetails: body.idDetails,
       })
     );
 

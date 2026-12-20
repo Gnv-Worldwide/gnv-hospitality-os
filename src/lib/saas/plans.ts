@@ -35,7 +35,7 @@ export const FEATURE_LABELS: Record<SaasFeatureKey, string> = {
   housekeeping: 'Housekeeping & Laundry Operations',
   expense_management: 'Operating Expense & Vendor Tracking',
   advanced_reports: 'Executive P&L, Variance & Exportable Reports',
-  payment_integrations: 'Business Paystack, Flutterwave & Bank Config',
+  payment_integrations: 'Business Paystack & Bank Settlement Config',
   multi_department: 'Unlimited Multi-Department Management',
   advanced_permissions: 'Granular RBAC & Management Approval Workflows',
   audit_logs: 'Immutable Loss Prevention & Audit Trail',
@@ -148,6 +148,10 @@ const DEFAULT_PLANS = [
 ];
 
 export async function ensureDefaultSubscriptionPlans(db: DbClient): Promise<void> {
+  const countRow = (await db.prepare(`SELECT COUNT(*) AS cnt FROM subscription_plans`).get()) as { cnt: number } | undefined;
+  if (countRow && Number(countRow.cnt) >= DEFAULT_PLANS.length) {
+    return;
+  }
   const existing = (await db.prepare(`SELECT code FROM subscription_plans`).all()) as Array<{ code: string }>;
   const existingCodes = new Set(existing.map((r) => r.code));
   for (const plan of DEFAULT_PLANS) {

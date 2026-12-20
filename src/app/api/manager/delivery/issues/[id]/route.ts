@@ -1,0 +1,34 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getDb } from '@/lib/db/client';
+import { requirePermission, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
+import { PERMISSIONS } from '@/lib/auth/permissions';
+import { resolveDeliveryIssue } from '@/lib/domain/delivery';
+import { handleApiError } from '@/lib/utils/format';
+
+export async function PATCH(
+  req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+) {
+  try {
+    const rawSession = await requireSession(req);
+    const session = requireTenantStaffSession(rawSession);
+    requirePermission(session, PERMISSIONS.DELIVERY_MANAGE);
+    const { id } = await context.params;
+    const body = await req.json();
+    const db = await getDb();
+
+    const result = await resolveDeliveryIssue(db, {
+      issueId: id,
+      businessId: session.businessId,
+      actorUserId: session.userId,
+      actorName: session.fullName,
+      status: body.status || 'resolved',
+      resolutionNotes: String(body.resolutionNotes || ''),
+      newRiderId: body.newRiderId ? String(body.newRiderId) : undefined,
+    });
+
+    return NextResponse.json({ ok: true, ...result });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}

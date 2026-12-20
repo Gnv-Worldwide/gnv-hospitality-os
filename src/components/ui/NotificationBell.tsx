@@ -31,8 +31,21 @@ export function NotificationBell() {
 
   useEffect(() => {
     loadNotifications();
-    const id = setInterval(loadNotifications, 15_000);
-    return () => clearInterval(id);
+    const id = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        loadNotifications();
+      }
+    }, 30_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        loadNotifications();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [loadNotifications]);
 
   const markAllRead = async () => {

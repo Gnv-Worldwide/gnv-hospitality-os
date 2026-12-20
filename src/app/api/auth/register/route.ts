@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, withTransaction } from '@/lib/db/client';
 import { hashPassword } from '@/lib/auth/crypto';
 import { createUserSession, SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { normalizePhone } from '@/lib/domain/customers';
 import { checkRateLimit } from '@/lib/utils/rate-limit';
 import { handleApiError } from '@/lib/utils/format';
 
@@ -41,8 +42,8 @@ export async function POST(req: NextRequest) {
         .run(userId, email, phone, passwordHash, fullName);
 
       await tx
-        .prepare(`INSERT INTO customers (id, user_id, full_name, email, phone) VALUES (?, ?, ?, ?, ?)`)
-        .run(customerId, userId, fullName, email, phone);
+        .prepare(`INSERT INTO customers (id, user_id, full_name, email, phone, phone_normalized) VALUES (?, ?, ?, ?, ?, ?)`)
+        .run(customerId, userId, fullName, email, phone, normalizePhone(phone));
     });
 
     const session = await createUserSession({

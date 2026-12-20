@@ -1,6 +1,9 @@
 import type { DbClient } from '@/lib/db/client';
 import { newId, nowIso } from '@/lib/db/client';
 import { createNotification } from '@/lib/domain/audit';
+import { getPublicBrandBaseUrl } from '@/lib/brand/assets';
+import { sendTransactionalEmail } from '@/lib/email/mailer';
+import { renderBrandedPlatformEmail } from '@/lib/email/templates';
 
 export type SubscriptionMilestone =
   | 'registration'
@@ -10,36 +13,48 @@ export type SubscriptionMilestone =
   | 'reminder_30d'
   | 'reminder_14d'
   | 'reminder_7d'
+  | 'reminder_3d'
+  | 'reminder_1d'
+  | 'reminder_0d'
   | 'grace_period'
   | 'expired'
+  | 'post_expiry'
   | 'suspended'
   | 'reactivated'
   | 'renewal_success'
   | 'payment_failed';
 
-async function sendOptionalEmail(to: string, subject: string, body: string): Promise<{ status: string; ref: string }> {
-  const host = process.env.SMTP_HOST?.trim();
-  const user = process.env.SMTP_USER?.trim();
-  const pass = process.env.SMTP_PASS?.trim();
-  if (!host || !user || !pass || !to) {
-    return { status: 'skipped_unconfigured', ref: '' };
+async function sendOptionalEmail(
+  to: string,
+  subject: string,
+  body: string,
+  businessName?: string
+): Promise<{ status: string; ref: string }> {
+  if (!to) return { status: 'skipped_unconfigured', ref: '' };
+  const rendered = renderBrandedPlatformEmail({
+    category: 'subscription',
+    subject,
+    heading: subject,
+    bodyHtml: `<p>${body.replace(/\n/g, '<br/>')}</p>`,
+    ctaLabel: 'Open Subscription & Billing',
+    ctaUrl: `${getPublicBrandBaseUrl() || (process.env.NODE_ENV === 'production' ? 'https://hospitalityos.ng' : '')}/manager?tab=subscription`,
+    tokens: { business_name: businessName || 'Hospitality Partner' },
+    footerText: 'GNV Worldwide • Hospitality OS Platform Communications.',
+    supportEmail: 'support@gnvworldwide.com',
+  });
+  const res = await sendTransactionalEmail({
+    to,
+    subject: rendered.subject,
+    text: rendered.text,
+    html: rendered.html,
+  });
+  if (res.delivered) {
+    return { status: 'sent', ref: res.messageId || res.channel };
   }
-  try {
-    // Dynamic webhook/SMTP bridge if SMTP_WEBHOOK_URL is provided; direct SMTP requires nodemailer package.
-    const relayUrl = process.env.EMAIL_WEBHOOK_URL?.trim();
-    if (!relayUrl) {
-      return { status: 'queued', ref: `smtp-pending:${user}` };
-    }
-    const res = await fetch(relayUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ to, subject, text: body }),
-      signal: AbortSignal.timeout(5000),
-    });
-    return { status: res.ok ? 'sent' : 'failed', ref: `http-${res.status}` };
-  } catch {
-    return { status: 'failed', ref: '' };
-  }
+  return {
+    status: res.channel === 'dev_console' ? 'queued' : 'failed',
+    ref: res.error || res.channel,
+  };
 }
 
 async function sendOptionalWhatsApp(phone: string, body: string): Promise<{ status: string; ref: string }> {
@@ -69,6 +84,73 @@ async function sendOptionalWhatsApp(phone: string, body: string): Promise<{ stat
   }
 }
 
+export interface DeferredSubscriptionNotice {
+  businessId: string;
+  subscriptionId: string | null;
+  milestone: SubscriptionMilestone;
+  title: string;
+  message: string;
+  targetEmail: string;
+  targetPhone: string;
+}
+
+export async function deliverDeferredSubscriptionNotice(
+  db: DbClient,
+  notice: DeferredSubscriptionNotice
+): Promise<void> {
+  const now = nowIso();
+  if (notice.targetEmail) {
+    try {
+      const emailRes = await sendOptionalEmail(notice.targetEmail, notice.title, notice.message);
+      await db
+        .prepare(
+          `INSERT INTO subscription_notifications
+           (id, business_id, subscription_id, milestone, channel, recipient, subject, body, delivery_status, external_ref, created_at)
+           VALUES (?, ?, ?, ?, 'email', ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          newId('snt'),
+          notice.businessId,
+          notice.subscriptionId,
+          notice.milestone,
+          notice.targetEmail,
+          notice.title,
+          notice.message,
+          emailRes.status,
+          emailRes.ref,
+          now
+        );
+    } catch (err) {
+      console.error('[Deferred Subscription Email Error]', err);
+    }
+  }
+  if (notice.targetPhone) {
+    try {
+      const waRes = await sendOptionalWhatsApp(notice.targetPhone, `${notice.title}: ${notice.message}`);
+      await db
+        .prepare(
+          `INSERT INTO subscription_notifications
+           (id, business_id, subscription_id, milestone, channel, recipient, subject, body, delivery_status, external_ref, created_at)
+           VALUES (?, ?, ?, ?, 'whatsapp', ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          newId('snt'),
+          notice.businessId,
+          notice.subscriptionId,
+          notice.milestone,
+          notice.targetPhone,
+          notice.title,
+          notice.message,
+          waRes.status,
+          waRes.ref,
+          now
+        );
+    } catch (err) {
+      console.error('[Deferred Subscription WhatsApp Error]', err);
+    }
+  }
+}
+
 export async function dispatchSubscriptionNotification(
   db: DbClient,
   params: {
@@ -81,8 +163,9 @@ export async function dispatchSubscriptionNotification(
     notifyPlatformAdmins?: boolean;
     adminTitle?: string;
     adminMessage?: string;
+    deferExternalDispatch?: boolean;
   }
-): Promise<void> {
+): Promise<DeferredSubscriptionNotice | null> {
   const now = nowIso();
 
   // 1. Notify Business CEOs & Managers in-app
@@ -128,9 +211,39 @@ export async function dispatchSubscriptionNotification(
       now
     );
 
-  // 2. Email & WhatsApp dispatch hooks
+  // 2. Email & WhatsApp dispatch hooks (deferred until after transaction commit when requested)
   const targetEmail = ceos[0]?.email || bizProfile?.email || '';
   const targetPhone = ceos[0]?.phone || bizProfile?.phone || '';
+
+  if (params.deferExternalDispatch) {
+    // 3. Notify GNV Platform Admins in-app first, then return external email/WhatsApp payload
+    if (params.notifyPlatformAdmins) {
+      const admins = (await db
+        .prepare(`SELECT id, platform_role FROM users WHERE portal_type = 'platform_admin' AND is_active = 1`)
+        .all()) as Array<{ id: string; platform_role: string }>;
+
+      for (const adm of admins) {
+        await createNotification(db, {
+          businessId: null,
+          recipientUserId: adm.id,
+          recipientRole: adm.platform_role || 'super_admin',
+          category: `platform_${params.milestone}`,
+          title: params.adminTitle || params.title,
+          message: params.adminMessage || params.message,
+          linkUrl: '/super-admin',
+        });
+      }
+    }
+    return {
+      businessId: params.businessId,
+      subscriptionId: params.subscriptionId ?? null,
+      milestone: params.milestone,
+      title: params.title,
+      message: params.message,
+      targetEmail,
+      targetPhone,
+    };
+  }
 
   if (targetEmail) {
     const emailRes = await sendOptionalEmail(targetEmail, params.title, params.message);
@@ -194,4 +307,5 @@ export async function dispatchSubscriptionNotification(
       });
     }
   }
+  return null;
 }

@@ -41,17 +41,26 @@ const CATEGORIES = [
   'Event centres',
 ];
 
-export function BusinessDirectory({ compact = false }: { compact?: boolean }) {
-  const [businesses, setBusinesses] = useState<PublicBusiness[]>([]);
-  const [loading, setLoading] = useState(true);
+export function BusinessDirectory({
+  compact = false,
+  initialBusinesses,
+}: {
+  compact?: boolean;
+  initialBusinesses?: PublicBusiness[];
+}) {
+  const [businesses, setBusinesses] = useState<PublicBusiness[]>(initialBusinesses || []);
+  const [loading, setLoading] = useState(!initialBusinesses);
+  const [loadErr, setLoadErr] = useState('');
   const [q, setQ] = useState('');
   const [category, setCategory] = useState('All');
   const [location, setLocation] = useState('');
   const [service, setService] = useState('');
   const [coords, setCoords] = useState<{ lat: number; lng: number } | null>(null);
+  const [visibleCount, setVisibleCount] = useState(9);
 
-  const loadDirectory = useCallback(async () => {
+  const loadDirectory = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
+    setLoadErr('');
     try {
       const params = new URLSearchParams();
       if (q) params.set('q', q);
@@ -62,17 +71,41 @@ export function BusinessDirectory({ compact = false }: { compact?: boolean }) {
         params.set('lat', String(coords.lat));
         params.set('lng', String(coords.lng));
       }
-      const res = await fetch(`/api/public/businesses?${params.toString()}`);
+      const res = await fetch(`/api/public/businesses?${params.toString()}`, { signal });
+      if (!res.ok) {
+        throw new Error('Unable to load venues right now.');
+      }
       const data = await res.json();
       setBusinesses(data.businesses || []);
+      setVisibleCount(9);
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
+      setLoadErr('Could not load hospitality directory. Tap Retry to refresh.');
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [q, category, location, service, coords]);
 
+  const isInitialMountRef = React.useRef(true);
+  const skipInitialFetchRef = React.useRef(Boolean(initialBusinesses));
+
   useEffect(() => {
-    loadDirectory();
-  }, [loadDirectory]);
+    if (skipInitialFetchRef.current && !q && category === 'All' && !location && !service && !coords) {
+      skipInitialFetchRef.current = false;
+      isInitialMountRef.current = false;
+      return;
+    }
+    const controller = new AbortController();
+    const delay = isInitialMountRef.current ? 0 : 200;
+    isInitialMountRef.current = false;
+    const timer = setTimeout(() => {
+      loadDirectory(controller.signal);
+    }, delay);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [loadDirectory, q, category, location, service, coords]);
 
   const useNearby = () => {
     if (!navigator.geolocation) return;
@@ -154,6 +187,17 @@ export function BusinessDirectory({ compact = false }: { compact?: boolean }) {
             <div key={i} className="h-64 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] animate-pulse" />
           ))}
         </div>
+      ) : loadErr ? (
+        <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 p-6 text-center space-y-2">
+          <div className="text-sm font-semibold text-rose-400">{loadErr}</div>
+          <button
+            type="button"
+            onClick={() => loadDirectory()}
+            className="rounded-xl bg-sky-600 hover:bg-sky-500 text-white px-4 py-2 text-xs font-semibold"
+          >
+            Retry
+          </button>
+        </div>
       ) : businesses.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)] p-10 text-center space-y-3">
           <Building2 className="w-8 h-8 text-[var(--text-secondary)] mx-auto" />
@@ -169,8 +213,9 @@ export function BusinessDirectory({ compact = false }: { compact?: boolean }) {
           </Link>
         </div>
       ) : (
+        <div className="space-y-4">
         <div className={`grid grid-cols-1 md:grid-cols-2 ${compact ? 'lg:grid-cols-3' : 'lg:grid-cols-3'} gap-5`}>
-          {businesses.map((biz) => (
+          {businesses.slice(0, visibleCount).map((biz, idx) => (
             <Link
               key={biz.id}
               href={`/b/${biz.slug}`}
@@ -178,8 +223,15 @@ export function BusinessDirectory({ compact = false }: { compact?: boolean }) {
             >
               <div>
                 {biz.coverUrl && (
-                  <div className="h-32 w-full overflow-hidden relative">
-                    <img src={biz.coverUrl} alt={biz.name} className="w-full h-full object-cover group-hover:scale-105 transition duration-300" />
+                  <div className="h-32 w-full overflow-hidden relative bg-[var(--bg-elevated)]">
+                    <img
+                      src={biz.coverUrl}
+                      alt={biz.name}
+                      loading={idx < 3 ? 'eager' : 'lazy'}
+                      decoding="async"
+                      fetchPriority={idx === 0 ? 'high' : 'auto'}
+                      className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
+                    />
                     <span className="absolute top-2.5 right-2.5 px-2.5 py-0.5 rounded-full bg-black/65 text-white text-[10px] font-semibold">
                       {biz.operatingHours}
                     </span>
@@ -190,7 +242,7 @@ export function BusinessDirectory({ compact = false }: { compact?: boolean }) {
                   <div className="flex items-center gap-3 min-w-0">
                     <div className="w-11 h-11 rounded-xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center font-bold text-sky-400 shrink-0 overflow-hidden">
                       {biz.logoUrl ? (
-                        <img src={biz.logoUrl} alt={biz.name} className="w-full h-full object-cover" />
+                        <img src={biz.logoUrl} alt={biz.name} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                       ) : (
                         biz.name.slice(0, 2).toUpperCase()
                       )}
@@ -266,6 +318,18 @@ export function BusinessDirectory({ compact = false }: { compact?: boolean }) {
               </div>
             </Link>
           ))}
+        </div>
+        {businesses.length > visibleCount && (
+          <div className="flex justify-center pt-2">
+            <button
+              type="button"
+              onClick={() => setVisibleCount((c) => c + 9)}
+              className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-elevated)] px-5 py-2.5 text-xs font-semibold"
+            >
+              Show More Venues ({businesses.length - visibleCount} remaining)
+            </button>
+          </div>
+        )}
         </div>
       )}
     </div>

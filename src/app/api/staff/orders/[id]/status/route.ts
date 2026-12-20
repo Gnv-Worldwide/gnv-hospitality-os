@@ -9,6 +9,7 @@ import {
 } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { updateDepartmentOrderStatus } from '@/lib/domain/orders';
+import { triggerAutoRiderDispatchWhenReady } from '@/lib/domain/order-workflow';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function PATCH(
@@ -54,6 +55,10 @@ export async function PATCH(
         reason: String(body.reason || ''),
       })
     );
+
+    if (result.masterStatus === 'ready') {
+      await triggerAutoRiderDispatchWhenReady(db, result.orderId, session.businessId).catch(() => null);
+    }
 
     return NextResponse.json(result);
   } catch (err) {

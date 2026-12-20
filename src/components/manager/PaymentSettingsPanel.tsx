@@ -30,7 +30,7 @@ type SubSection =
   | 'history';
 
 interface GatewayInfo {
-  provider: 'paystack' | 'flutterwave';
+  provider: 'paystack';
   publicKey: string;
   hasSecretKey: boolean;
   secretMask: string;
@@ -93,17 +93,6 @@ export function PaymentSettingsPanel({
     supportsVirtualAccounts: true,
   });
 
-  // Flutterwave state
-  const [fwForm, setFwForm] = useState({
-    mode: 'test' as 'test' | 'live',
-    publicKey: '',
-    secretKey: '',
-    encryptionKey: '',
-    webhookSecret: '',
-    isEnabled: true,
-    supportsVirtualAccounts: true,
-  });
-
   // Bank Account Form
   const [bankForm, setBankForm] = useState({
     bankName: '',
@@ -141,16 +130,6 @@ export function PaymentSettingsPanel({
           publicKey: ps.publicKey || '',
           isEnabled: ps.isEnabled,
           supportsVirtualAccounts: ps.supportsVirtualAccounts,
-        }));
-      }
-      const fw = (json.gateways || []).find((g: GatewayInfo) => g.provider === 'flutterwave');
-      if (fw) {
-        setFwForm((f) => ({
-          ...f,
-          mode: fw.mode || 'test',
-          publicKey: fw.publicKey || '',
-          isEnabled: fw.isEnabled,
-          supportsVirtualAccounts: fw.supportsVirtualAccounts,
         }));
       }
     } catch {
@@ -220,7 +199,6 @@ export function PaymentSettingsPanel({
 
   const currency = data.business.currency || 'NGN';
   const psGw = data.gateways.find((g) => g.provider === 'paystack')!;
-  const fwGw = data.gateways.find((g) => g.provider === 'flutterwave')!;
   const activeBanks = data.bankAccounts.filter((b) => b.is_active === 1);
   const awaitingTransfers = data.pendingTransfers.filter((t) => t.status === 'awaiting_verification');
 
@@ -236,7 +214,7 @@ export function PaymentSettingsPanel({
               <CreditCard className="w-4 h-4 text-sky-400" /> Payment Settings &amp; Independent Receiving Accounts
             </h2>
             <p className="text-xs text-[var(--text-secondary)]">
-              Connect {data.business.name}&apos;s own Paystack, Flutterwave, and bank accounts. Customer payments settle directly to your verified destinations.
+              Connect {data.business.name}&apos;s own Paystack merchant account and bank accounts. Customer payments settle directly to your verified destinations.
             </p>
           </div>
           <button
@@ -293,7 +271,7 @@ export function PaymentSettingsPanel({
       {/* 1. PAYMENT OVERVIEW */}
       {sub === 'overview' && (
         <div className="space-y-5">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-1">
               <div className="text-xs text-[var(--text-secondary)]">Paystack Connection</div>
               <div className={`text-sm font-bold uppercase ${psGw.connectionStatus === 'verified' ? 'text-emerald-400' : 'text-amber-400'}`}>
@@ -301,15 +279,6 @@ export function PaymentSettingsPanel({
               </div>
               <div className="text-[11px] text-[var(--text-secondary)]">
                 {psGw.merchantId || 'Not yet connected'}
-              </div>
-            </div>
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-1">
-              <div className="text-xs text-[var(--text-secondary)]">Flutterwave Connection</div>
-              <div className={`text-sm font-bold uppercase ${fwGw.connectionStatus === 'verified' ? 'text-emerald-400' : 'text-amber-400'}`}>
-                {fwGw.connectionStatus} ({fwGw.mode})
-              </div>
-              <div className="text-[11px] text-[var(--text-secondary)]">
-                {fwGw.merchantId || 'Not yet connected'}
               </div>
             </div>
             <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-1">
@@ -356,9 +325,9 @@ export function PaymentSettingsPanel({
         </div>
       )}
 
-      {/* 2. ONLINE PAYMENT GATEWAYS (PAYSTACK & FLUTTERWAVE) */}
+      {/* 2. ONLINE PAYMENT GATEWAYS (PAYSTACK) */}
       {sub === 'gateways' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="max-w-2xl">
           {/* PAYSTACK */}
           <form
             onSubmit={async (e) => {
@@ -435,7 +404,7 @@ export function PaymentSettingsPanel({
                 required
                 value={psForm.publicKey}
                 onChange={(e) => setPsForm((f) => ({ ...f, publicKey: e.target.value }))}
-                placeholder="pk_test_xxxxxxxxxxxx"
+                placeholder="pk_test_..."
                 className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 font-mono"
               />
             </div>
@@ -448,7 +417,7 @@ export function PaymentSettingsPanel({
                 required={!psGw.hasSecretKey}
                 value={psForm.secretKey}
                 onChange={(e) => setPsForm((f) => ({ ...f, secretKey: e.target.value }))}
-                placeholder="sk_test_xxxxxxxxxxxx"
+                placeholder="sk_test_..."
                 className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 font-mono"
               />
             </div>
@@ -469,137 +438,6 @@ export function PaymentSettingsPanel({
                 <button
                   type="button"
                   onClick={() => runAction({ action: 'disconnect_gateway', provider: 'paystack' }, 'Paystack disconnected cleanly.')}
-                  className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-rose-500/40 text-rose-400 font-semibold"
-                >
-                  <Power className="w-3.5 h-3.5" /> Disconnect
-                </button>
-              )}
-            </div>
-          </form>
-
-          {/* FLUTTERWAVE */}
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              await runAction(
-                {
-                  action: 'save_gateway',
-                  provider: 'flutterwave',
-                  mode: fwForm.mode,
-                  publicKey: fwForm.publicKey,
-                  secretKey: fwForm.secretKey || undefined,
-                  encryptionKey: fwForm.encryptionKey || undefined,
-                  webhookSecret: fwForm.webhookSecret || undefined,
-                  isEnabled: fwForm.isEnabled,
-                  supportsVirtualAccounts: fwForm.supportsVirtualAccounts,
-                },
-                'Flutterwave merchant credentials verified & encrypted cleanly.'
-              );
-              setFwForm((f) => ({ ...f, secretKey: '', encryptionKey: '', webhookSecret: '' }));
-            }}
-            className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4 text-xs"
-          >
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="text-base font-bold">Flutterwave Merchant Connection</h3>
-                <p className="text-[11px] text-[var(--text-secondary)]">
-                  Connect {data.business.name}&apos;s independent Flutterwave merchant account.
-                </p>
-              </div>
-              <span
-                className={`px-2.5 py-1 rounded-full text-[11px] font-bold uppercase ${
-                  fwGw.connectionStatus === 'verified'
-                    ? 'bg-emerald-500/15 text-emerald-400'
-                    : 'bg-slate-500/20 text-[var(--text-secondary)]'
-                }`}
-              >
-                {fwGw.connectionStatus}
-              </span>
-            </div>
-
-            <div className="rounded-xl bg-[var(--bg-elevated)] p-3 space-y-1 text-[11px]">
-              <div>Merchant ID: <strong>{fwGw.merchantId || 'Not connected'}</strong> • Mode: <strong className="uppercase">{fwGw.mode}</strong></div>
-              <div>Secret Key: <strong>{fwGw.hasSecretKey ? fwGw.secretMask : 'Not stored'}</strong> • Encryption Key: <strong>{fwGw.hasEncryptionKey ? 'Stored (Encrypted)' : 'Not set'}</strong></div>
-              <div>Last Verified: <strong>{fwGw.lastVerifiedAt || 'Never'}</strong></div>
-              <div>Last Transaction: <strong>{fwGw.lastTransactionAt || 'None'}</strong></div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-[var(--text-secondary)] mb-1">Environment Mode</label>
-                <select
-                  value={fwForm.mode}
-                  onChange={(e) => setFwForm((f) => ({ ...f, mode: e.target.value as 'test' | 'live' }))}
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-                >
-                  <option value="test">Test Mode (Sandbox)</option>
-                  <option value="live">Live Mode (Production)</option>
-                </select>
-              </div>
-              <div className="flex items-end pb-2">
-                <label className="flex items-center gap-2 cursor-pointer font-semibold">
-                  <input
-                    type="checkbox"
-                    checked={fwForm.isEnabled}
-                    onChange={(e) => setFwForm((f) => ({ ...f, isEnabled: e.target.checked }))}
-                  />
-                  Enable Flutterwave Checkout
-                </label>
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-[var(--text-secondary)] mb-1">Flutterwave Public Key (FLWPUBK...)</label>
-              <input
-                required
-                value={fwForm.publicKey}
-                onChange={(e) => setFwForm((f) => ({ ...f, publicKey: e.target.value }))}
-                placeholder="FLWPUBK_TEST-xxxxxxxx"
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 font-mono"
-              />
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <div>
-                <label className="block text-[var(--text-secondary)] mb-1">Secret Key {fwGw.hasSecretKey ? '(blank = keep)' : ''}</label>
-                <input
-                  type="password"
-                  required={!fwGw.hasSecretKey}
-                  value={fwForm.secretKey}
-                  onChange={(e) => setFwForm((f) => ({ ...f, secretKey: e.target.value }))}
-                  placeholder="FLWSECK_TEST-..."
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 font-mono"
-                />
-              </div>
-              <div>
-                <label className="block text-[var(--text-secondary)] mb-1">Encryption Key (Optional)</label>
-                <input
-                  type="password"
-                  value={fwForm.encryptionKey}
-                  onChange={(e) => setFwForm((f) => ({ ...f, encryptionKey: e.target.value }))}
-                  placeholder="FLWSECK_TEST..."
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 font-mono"
-                />
-              </div>
-            </div>
-            <div>
-              <label className="block text-[var(--text-secondary)] mb-1">Webhook Verification Hash (verif-hash)</label>
-              <input
-                type="password"
-                value={fwForm.webhookSecret}
-                onChange={(e) => setFwForm((f) => ({ ...f, webhookSecret: e.target.value }))}
-                placeholder="Webhook secret hash"
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 font-mono"
-              />
-            </div>
-
-            <div className="flex flex-wrap gap-2 pt-1">
-              <button type="submit" className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-semibold">
-                Verify &amp; Save Configuration
-              </button>
-              {fwGw.connectionStatus === 'verified' && (
-                <button
-                  type="button"
-                  onClick={() => runAction({ action: 'disconnect_gateway', provider: 'flutterwave' }, 'Flutterwave disconnected cleanly.')}
                   className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-rose-500/40 text-rose-400 font-semibold"
                 >
                   <Power className="w-3.5 h-3.5" /> Disconnect
@@ -963,10 +801,9 @@ export function PaymentSettingsPanel({
       {/* 8. TRANSACTION RECONCILIATION & PLATFORM SUBSCRIPTION SEPARATION */}
       {sub === 'reconciliation' && (
         <div className="space-y-5 text-xs">
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
             {[
               ['Paystack Verified', data.reconciliation.paystack_total || 0, 'text-emerald-400'],
-              ['Flutterwave Verified', data.reconciliation.flutterwave_total || 0, 'text-sky-400'],
               ['Verified Transfers', data.reconciliation.bank_transfer_total || 0, 'text-indigo-400'],
               ['Virtual Accounts', data.reconciliation.virtual_account_total || 0, 'text-teal-400'],
               ['POS Terminals', data.reconciliation.pos_total || 0, 'text-[var(--text-primary)]'],

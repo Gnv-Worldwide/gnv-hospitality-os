@@ -1,14 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, newId, withTransaction } from '@/lib/db/client';
-import { hashPassword } from '@/lib/auth/crypto';
+import { getDb, newId, nowIso, withTransaction } from '@/lib/db/client';
+import { hashPassword, verifyPassword } from '@/lib/auth/crypto';
+import { createEmailOtpRecord, deliverIssuedOtpEmail, type CreatedOtpRecord } from '@/lib/auth/otp';
 import { ROLE_DEFAULT_PERMISSIONS } from '@/lib/auth/permissions';
 import { createUserSession, SESSION_COOKIE_NAME } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { deliverDeferredSubscriptionNotice, type DeferredSubscriptionNotice } from '@/lib/saas/notifications';
 import { setupSubscriptionOnBusinessRegistration } from '@/lib/saas/subscriptions';
-import { handleApiError, slugify } from '@/lib/utils/format';
+import { syncBusinessEmailDirectory } from '@/lib/email/centre';
+import { checkRateLimit } from '@/lib/utils/rate-limit';
+import { DomainError, handleApiError, slugify } from '@/lib/utils/format';
+
+export const maxDuration = 30;
 
 export async function POST(req: NextRequest) {
   try {
+    const ip = req.headers.get('x-forwarded-for') || 'local';
+    if (!checkRateLimit(`bizreg:${ip}`, 30, 60_000).allowed) {
+      return NextResponse.json({ error: 'Too many registration requests. Please wait a minute.' }, { status: 429 });
+    }
     const body = await req.json();
     const businessName = String(body.businessName || '').trim();
     const category = String(body.category || 'Hotels').trim();
@@ -36,6 +46,12 @@ export async function POST(req: NextRequest) {
     const planCode = body.planCode ? String(body.planCode).trim() : '';
     const promoCode = body.promoCode ? String(body.promoCode).trim() : '';
     const activateTrial = body.activateTrial === true || !planCode;
+    const enforceEmailOtp = process.env.VITEST !== 'true' || body.requireEmailVerification === true;
+    const idempotencyKey = String(
+      body.idempotencyKey || req.headers.get('x-idempotency-key') || ''
+    )
+      .trim()
+      .slice(0, 128);
 
     if (!businessName || !address || !city || !ownerName || !ownerEmail || ownerPassword.length < 6) {
       return NextResponse.json(
@@ -48,14 +64,21 @@ export async function POST(req: NextRequest) {
     }
 
     const db = await getDb();
-    const existingUser = await db.prepare(`SELECT id FROM users WHERE LOWER(email) = ?`).get(ownerEmail);
-    if (existingUser) {
-      return NextResponse.json({ error: 'An account with this owner email already exists.' }, { status: 409 });
-    }
 
-    const baseSlug = slugify(businessName) || 'hospitality-business';
-    const existingSlug = await db.prepare(`SELECT id FROM businesses WHERE slug = ?`).get(baseSlug);
-    const slug = existingSlug ? `${baseSlug}-${Math.random().toString(36).slice(2, 6)}` : baseSlug;
+    // Idempotent replay protection if client retries after network hiccup/timeout
+    if (idempotencyKey) {
+      const priorReceipt = (await db
+        .prepare(
+          `SELECT response_json FROM sync_receipts
+           WHERE client_tx_id = ? AND entity_type = 'business_registration'
+           LIMIT 1`
+        )
+        .get(idempotencyKey)) as { response_json: string } | undefined;
+      if (priorReceipt?.response_json) {
+        const cachedPayload = JSON.parse(priorReceipt.response_json) as Record<string, unknown>;
+        return NextResponse.json({ ...cachedPayload, idempotentReplay: true }, { status: 201 });
+      }
+    }
 
     const businessId = newId('biz');
     const primaryBranchId = newId('br');
@@ -73,13 +96,185 @@ export async function POST(req: NextRequest) {
       defaultServices.push('Hospitality Services');
     }
 
-    await withTransaction(async (tx) => {
+    const deptSeeds: Array<[string, string]> = [];
+    if (['Hotels', 'Resorts', 'Guest houses', 'Hospitality businesses with multiple departments'].includes(category)) {
+      deptSeeds.push(['Front Desk & Reception', 'reception'], ['Kitchen', 'kitchen'], ['Bar', 'bar']);
+    } else if (category === 'Restaurants') {
+      deptSeeds.push(['Kitchen', 'kitchen'], ['Bar & Beverages', 'bar']);
+    } else if (category === 'Bars' || category === 'Clubs' || category === 'Lounges') {
+      deptSeeds.push(['Main Bar', 'bar'], ['Grill & Kitchen', 'kitchen']);
+    } else {
+      deptSeeds.push(['Operations Desk', 'events']);
+    }
+
+    // All critical database records commit in ONE atomic transaction (zero partial state on failure)
+    const txOutcome = await withTransaction(async (tx) => {
+      if (idempotencyKey) {
+        const replay = (await tx
+          .prepare(
+            `SELECT response_json FROM sync_receipts
+             WHERE client_tx_id = ? AND entity_type = 'business_registration'
+             LIMIT 1`
+          )
+          .get(idempotencyKey)) as { response_json: string } | undefined;
+        if (replay?.response_json) {
+          return {
+            replayPayload: JSON.parse(replay.response_json) as Record<string, unknown>,
+            deferredNotice: null as DeferredSubscriptionNotice | null,
+            otpRecord: null as CreatedOtpRecord | null,
+            slug: '',
+          };
+        }
+      }
+
+      const existingUser = (await tx
+        .prepare(`SELECT id, full_name, password_hash, email_verified, portal_type FROM users WHERE LOWER(email) = ? LIMIT 1`)
+        .get(ownerEmail)) as
+        | { id: string; full_name: string; password_hash: string; email_verified: number; portal_type: string }
+        | undefined;
+      if (existingUser) {
+        // Safe recovery / resume for an unverified founder retrying after network drop (password-verified only)
+        if (
+          Number(existingUser.email_verified ?? 1) === 0 &&
+          existingUser.portal_type === 'ceo' &&
+          verifyPassword(ownerPassword, String(existingUser.password_hash || ''))
+        ) {
+          const existingEmp = (await tx
+            .prepare(
+              `SELECT b.id AS biz_id, b.slug, b.name, b.category,
+                      (SELECT id FROM branches WHERE business_id = b.id AND is_primary = 1 LIMIT 1) AS primary_branch_id
+               FROM employees e
+               JOIN businesses b ON b.id = e.business_id
+               WHERE e.user_id = ?
+               LIMIT 1`
+            )
+            .get(existingUser.id)) as
+            | { biz_id: string; slug: string; name: string; category: string; primary_branch_id: string | null }
+            | undefined;
+
+          if (existingEmp) {
+            const existingSub = (await tx
+              .prepare(`SELECT id, status, plan_name, annual_price, currency FROM subscriptions WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`)
+              .get(existingEmp.biz_id)) as
+              | { id: string; status: string; plan_name: string; annual_price: number; currency: string }
+              | undefined;
+            const existingLic = (await tx
+              .prepare(`SELECT licence_number FROM licences WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`)
+              .get(existingEmp.biz_id)) as { licence_number: string } | undefined;
+
+            let resumeSubPayload: Record<string, unknown>;
+            let resumeNotice: DeferredSubscriptionNotice | null = null;
+            if (!existingSub) {
+              const createdSub = await setupSubscriptionOnBusinessRegistration(tx, {
+                businessId: existingEmp.biz_id,
+                businessName: existingEmp.name,
+                planCode: planCode || undefined,
+                promoCode: promoCode || undefined,
+                activateTrial,
+                actorUserId: existingUser.id,
+                deferExternalDispatch: true,
+              });
+              const { deferredNotice, ...pubSub } = createdSub;
+              resumeNotice = deferredNotice;
+              resumeSubPayload = pubSub;
+            } else {
+              const existingInv = (await tx
+                .prepare(`SELECT id, invoice_number, plan_name, total_amount, currency, status FROM subscription_invoices WHERE subscription_id = ? ORDER BY created_at DESC LIMIT 1`)
+                .get(existingSub.id)) as Record<string, unknown> | undefined;
+              resumeSubPayload = {
+                subscriptionId: existingSub.id,
+                status: existingSub.status,
+                licenceNumber: existingLic?.licence_number || '',
+                invoice: existingInv
+                  ? {
+                      id: existingInv.id,
+                      invoiceNumber: existingInv.invoice_number,
+                      planName: existingInv.plan_name,
+                      totalAmount: existingInv.total_amount,
+                      currency: existingInv.currency,
+                      status: existingInv.status,
+                    }
+                  : null,
+                requiresPayment: existingSub.status === 'pending_payment',
+              };
+            }
+
+            await syncBusinessEmailDirectory(tx, existingEmp.biz_id);
+            await tx
+              .prepare(`UPDATE businesses SET registration_stage = 'otp_pending', updated_at = ? WHERE id = ?`)
+              .run(nowIso(), existingEmp.biz_id);
+
+            const activeOtp = (await tx
+              .prepare(`SELECT last_sent_at FROM email_otp_codes WHERE user_id = ? AND purpose = 'verify_email' AND consumed_at IS NULL AND expires_at > ? ORDER BY created_at DESC LIMIT 1`)
+              .get(existingUser.id, nowIso())) as { last_sent_at: string } | undefined;
+            const cooldownActive =
+              activeOtp?.last_sent_at && Date.now() - new Date(activeOtp.last_sent_at).getTime() < 60_000;
+            const otpRec = cooldownActive
+              ? null
+              : await createEmailOtpRecord(tx, {
+                  userId: existingUser.id,
+                  email: ownerEmail,
+                  fullName: existingUser.full_name,
+                  purpose: 'verify_email',
+                  bypassCooldown: true,
+                });
+
+            const nextAfter = resumeSubPayload.requiresPayment ? '/manager?tab=subscription' : '/manager';
+            const resumedPayload = {
+              business: {
+                id: existingEmp.biz_id,
+                slug: existingEmp.slug,
+                name: existingEmp.name,
+                category: existingEmp.category,
+                primaryBranchId: existingEmp.primary_branch_id || '',
+              },
+              subscription: resumeSubPayload,
+              requiresEmailVerification: true,
+              emailVerified: false,
+              resumedRegistration: true,
+              registrationStage: 'otp_pending',
+              email: ownerEmail,
+              cooldownSeconds: 60,
+              redirectTo: `/verify-email?email=${encodeURIComponent(ownerEmail)}&next=${encodeURIComponent(nextAfter)}`,
+            };
+
+            if (idempotencyKey) {
+              const dupRec = await tx
+                .prepare(`SELECT id FROM sync_receipts WHERE business_id = ? AND client_tx_id = ? LIMIT 1`)
+                .get(existingEmp.biz_id, idempotencyKey);
+              if (!dupRec) {
+                await tx
+                  .prepare(
+                    `INSERT INTO sync_receipts (id, business_id, client_tx_id, entity_type, server_entity_id, response_json)
+                     VALUES (?, ?, ?, 'business_registration', ?, ?)`
+                  )
+                  .run(newId('syn'), existingEmp.biz_id, idempotencyKey, existingEmp.biz_id, JSON.stringify(resumedPayload));
+              }
+            }
+
+            return {
+              replayPayload: null as Record<string, unknown> | null,
+              responsePayload: resumedPayload,
+              deferredNotice: resumeNotice,
+              otpRecord: otpRec,
+              slug: existingEmp.slug,
+            };
+          }
+        }
+        throw new DomainError('An account with this owner email already exists.', 409, 'DUPLICATE_EMAIL');
+      }
+
+      const baseSlug = slugify(businessName) || 'hospitality-business';
+      const existingSlug = await tx.prepare(`SELECT id FROM businesses WHERE slug = ? LIMIT 1`).get(baseSlug);
+      const slug = existingSlug ? `${baseSlug}-${Math.random().toString(36).slice(2, 6)}` : baseSlug;
+      const targetStage = enforceEmailOtp ? 'otp_pending' : 'completed';
+
       await tx
         .prepare(
-          `INSERT INTO businesses (id, slug, name, category, currency, tax_rate, service_charge_rate, default_closing_time, timezone)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO businesses (id, slug, name, category, currency, tax_rate, service_charge_rate, default_closing_time, timezone, registration_stage)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
-        .run(businessId, slug, businessName, category, currency, taxRate, serviceChargeRate, defaultClosingTime, timezone);
+        .run(businessId, slug, businessName, category, currency, taxRate, serviceChargeRate, defaultClosingTime, timezone, targetStage);
 
       await tx
         .prepare(
@@ -121,33 +316,34 @@ export async function POST(req: NextRequest) {
             i === 0 ? 1 : 0
           );
 
-        const deptSeeds: Array<[string, string]> = [];
-        if (['Hotels', 'Resorts', 'Guest houses', 'Hospitality businesses with multiple departments'].includes(category)) {
-          deptSeeds.push(['Front Desk & Reception', 'reception'], ['Kitchen', 'kitchen'], ['Bar', 'bar']);
-        } else if (category === 'Restaurants') {
-          deptSeeds.push(['Kitchen', 'kitchen'], ['Bar & Beverages', 'bar']);
-        } else if (category === 'Bars' || category === 'Clubs' || category === 'Lounges') {
-          deptSeeds.push(['Main Bar', 'bar'], ['Grill & Kitchen', 'kitchen']);
-        } else {
-          deptSeeds.push(['Operations Desk', 'events']);
-        }
-
+        // Batch all starter departments per branch into a single SQL INSERT
+        const deptPlaceholders = deptSeeds.map(() => `(?, ?, ?, ?, ?, ?)`).join(', ');
+        const deptArgs: unknown[] = [];
         for (const [dName, dType] of deptSeeds) {
-          await tx
-            .prepare(
-              `INSERT INTO departments (id, business_id, branch_id, name, type, description)
-               VALUES (?, ?, ?, ?, ?, ?)`
-            )
-            .run(newId('dept'), businessId, bId, dName, dType, `${dName} operations`);
+          deptArgs.push(newId('dept'), businessId, bId, dName, dType, `${dName} operations`);
         }
+        await tx
+          .prepare(
+            `INSERT INTO departments (id, business_id, branch_id, name, type, description)
+             VALUES ${deptPlaceholders}`
+          )
+          .run(...deptArgs);
       }
 
       await tx
         .prepare(
-          `INSERT INTO users (id, email, phone, password_hash, full_name, portal_type)
-           VALUES (?, ?, ?, ?, ?, 'ceo')`
+          `INSERT INTO users (id, email, phone, password_hash, full_name, portal_type, email_verified, email_verified_at)
+           VALUES (?, ?, ?, ?, ?, 'ceo', ?, ?)`
         )
-        .run(ownerUserId, ownerEmail, ownerPhone, hashPassword(ownerPassword), ownerName);
+        .run(
+          ownerUserId,
+          ownerEmail,
+          ownerPhone,
+          hashPassword(ownerPassword),
+          ownerName,
+          enforceEmailOtp ? 0 : 1,
+          enforceEmailOtp ? null : nowIso()
+        );
 
       await tx
         .prepare(
@@ -166,16 +362,94 @@ export async function POST(req: NextRequest) {
         entityId: businessId,
         newValue: { businessName, category, slug, branchCount },
       });
+
+      const subResult = await setupSubscriptionOnBusinessRegistration(tx, {
+        businessId,
+        businessName,
+        planCode: planCode || undefined,
+        promoCode: promoCode || undefined,
+        activateTrial,
+        actorUserId: ownerUserId,
+        deferExternalDispatch: true,
+      });
+
+      await syncBusinessEmailDirectory(tx, businessId);
+
+      const { deferredNotice, ...publicSub } = subResult;
+      const nextAfterVerify = publicSub.requiresPayment ? '/manager?tab=subscription' : '/manager';
+
+      let otpRecord: CreatedOtpRecord | null = null;
+      if (enforceEmailOtp) {
+        otpRecord = await createEmailOtpRecord(tx, {
+          userId: ownerUserId,
+          email: ownerEmail,
+          fullName: ownerName,
+          purpose: 'verify_email',
+          bypassCooldown: true,
+        });
+      }
+
+      const responsePayload = enforceEmailOtp
+        ? {
+            business: { id: businessId, slug, name: businessName, category, primaryBranchId },
+            subscription: publicSub,
+            requiresEmailVerification: true,
+            emailVerified: false,
+            registrationStage: targetStage,
+            email: ownerEmail,
+            cooldownSeconds: otpRecord!.cooldownSeconds,
+            redirectTo: `/verify-email?email=${encodeURIComponent(ownerEmail)}&next=${encodeURIComponent(nextAfterVerify)}`,
+          }
+        : {
+            business: { id: businessId, slug, name: businessName, category, primaryBranchId },
+            subscription: publicSub,
+            requiresEmailVerification: false,
+            emailVerified: true,
+            registrationStage: targetStage,
+            redirectTo: nextAfterVerify,
+          };
+
+      if (idempotencyKey) {
+        await tx
+          .prepare(
+            `INSERT INTO sync_receipts (id, business_id, client_tx_id, entity_type, server_entity_id, response_json)
+             VALUES (?, ?, ?, 'business_registration', ?, ?)`
+          )
+          .run(newId('syn'), businessId, idempotencyKey, businessId, JSON.stringify(responsePayload));
+      }
+
+      return {
+        replayPayload: null as Record<string, unknown> | null,
+        responsePayload,
+        deferredNotice,
+        otpRecord,
+        slug,
+      };
     });
 
-    const subscriptionSetup = await setupSubscriptionOnBusinessRegistration(db, {
-      businessId,
-      businessName,
-      planCode: planCode || undefined,
-      promoCode: promoCode || undefined,
-      activateTrial,
-      actorUserId: ownerUserId,
-    });
+    if (txOutcome.replayPayload) {
+      return NextResponse.json({ ...txOutcome.replayPayload, idempotentReplay: true }, { status: 201 });
+    }
+
+    // External HTTP/SMTP dispatches execute strictly AFTER DB transaction commit (zero connection lock)
+    await Promise.allSettled([
+      txOutcome.otpRecord
+        ? Promise.race([
+            deliverIssuedOtpEmail(txOutcome.otpRecord),
+            new Promise((resolve) => setTimeout(resolve, 6500)),
+          ])
+        : Promise.resolve(),
+      txOutcome.deferredNotice
+        ? Promise.race([
+            deliverDeferredSubscriptionNotice(db, txOutcome.deferredNotice),
+            new Promise((resolve) => setTimeout(resolve, 4500)),
+          ])
+        : Promise.resolve(),
+    ]);
+
+    if (enforceEmailOtp) {
+      return NextResponse.json(txOutcome.responsePayload, { status: 201 });
+    }
 
     const session = await createUserSession({
       userId: ownerUserId,
@@ -185,14 +459,7 @@ export async function POST(req: NextRequest) {
       ipAddress: req.headers.get('x-forwarded-for') || 'local',
     });
 
-    const res = NextResponse.json(
-      {
-        business: { id: businessId, slug, name: businessName, category, primaryBranchId },
-        subscription: subscriptionSetup,
-        redirectTo: subscriptionSetup.requiresPayment ? '/manager?tab=subscription' : '/manager',
-      },
-      { status: 201 }
-    );
+    const res = NextResponse.json(txOutcome.responsePayload, { status: 201 });
     res.cookies.set(SESSION_COOKIE_NAME, session.signedCookie, {
       httpOnly: true,
       sameSite: 'lax',

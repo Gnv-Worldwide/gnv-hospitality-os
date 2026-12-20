@@ -35,8 +35,16 @@ export const PERMISSIONS = {
 
   CUSTOMERS_VIEW: 'customers.view',
   CUSTOMERS_MANAGE: 'customers.manage',
+  GUEST_ID_VIEW: 'customers.id.view',
+  GUEST_ID_MANAGE: 'customers.id.manage',
   BILLING_ADD_CHARGE: 'billing.add_charge',
   ACCOUNTANT_PORTAL: 'accountant.portal',
+  DELIVERY_MANAGE: 'delivery.manage',
+  RIDER_OPERATIONS: 'rider.operations',
+  HR_MANAGE: 'hr.manage',
+  PAYROLL_MANAGE: 'payroll.manage',
+  HOUSEKEEPING_MANAGE: 'housekeeping.manage',
+  PROCUREMENT_MANAGE: 'procurement.manage',
 } as const;
 
 export type Permission = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];
@@ -45,6 +53,7 @@ export type StaffRole =
   | 'ceo'
   | 'manager'
   | 'branch_manager'
+  | 'delivery_manager'
   | 'supervisor'
   | 'receptionist'
   | 'kitchen'
@@ -55,7 +64,8 @@ export type StaffRole =
   | 'storekeeper'
   | 'inventory_officer'
   | 'accountant'
-  | 'security';
+  | 'security'
+  | 'rider';
 
 const ALL_PERMISSIONS: Permission[] = Object.values(PERMISSIONS);
 
@@ -85,6 +95,22 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<StaffRole, Permission[]> = {
     PERMISSIONS.EXPENSES_RECORD,
     PERMISSIONS.STAFF_MANAGE,
     PERMISSIONS.LOSS_PREVENTION_MANAGE,
+    PERMISSIONS.CUSTOMERS_VIEW,
+    PERMISSIONS.CUSTOMERS_MANAGE,
+    PERMISSIONS.GUEST_ID_VIEW,
+    PERMISSIONS.GUEST_ID_MANAGE,
+    PERMISSIONS.DELIVERY_MANAGE,
+    PERMISSIONS.HR_MANAGE,
+    PERMISSIONS.HOUSEKEEPING_MANAGE,
+    PERMISSIONS.PROCUREMENT_MANAGE,
+  ],
+  delivery_manager: [
+    PERMISSIONS.POS_ORDERS_VIEW,
+    PERMISSIONS.POS_ORDERS_MANAGE,
+    PERMISSIONS.DELIVERY_MANAGE,
+    PERMISSIONS.REPORTS_DEPARTMENT,
+    PERMISSIONS.CUSTOMERS_VIEW,
+    PERMISSIONS.EXPENSES_RECORD,
   ],
   supervisor: [
     PERMISSIONS.POS_ORDERS_VIEW,
@@ -97,6 +123,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<StaffRole, Permission[]> = {
     PERMISSIONS.REPORTS_DEPARTMENT,
     PERMISSIONS.CUSTOMERS_VIEW,
     PERMISSIONS.CUSTOMERS_MANAGE,
+    PERMISSIONS.GUEST_ID_VIEW,
     PERMISSIONS.BILLING_ADD_CHARGE,
   ],
   receptionist: [
@@ -109,7 +136,10 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<StaffRole, Permission[]> = {
     PERMISSIONS.REPORTS_DEPARTMENT,
     PERMISSIONS.CUSTOMERS_VIEW,
     PERMISSIONS.CUSTOMERS_MANAGE,
+    PERMISSIONS.GUEST_ID_VIEW,
+    PERMISSIONS.GUEST_ID_MANAGE,
     PERMISSIONS.BILLING_ADD_CHARGE,
+    PERMISSIONS.HOUSEKEEPING_MANAGE,
   ],
   kitchen: [
     PERMISSIONS.POS_ORDERS_VIEW,
@@ -154,6 +184,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<StaffRole, Permission[]> = {
     PERMISSIONS.POS_ORDERS_VIEW,
     PERMISSIONS.POS_ORDERS_MANAGE,
     PERMISSIONS.ROOMS_VIEW,
+    PERMISSIONS.HOUSEKEEPING_MANAGE,
     PERMISSIONS.INVENTORY_VIEW,
     PERMISSIONS.INVENTORY_WASTAGE,
     PERMISSIONS.SHIFT_OPEN_CLOSE,
@@ -177,6 +208,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<StaffRole, Permission[]> = {
     PERMISSIONS.INVENTORY_APPROVE,
     PERMISSIONS.PRODUCTS_CREATE,
     PERMISSIONS.REPORTS_DEPARTMENT,
+    PERMISSIONS.PROCUREMENT_MANAGE,
   ],
   accountant: [
     PERMISSIONS.ACCOUNTANT_PORTAL,
@@ -187,6 +219,8 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<StaffRole, Permission[]> = {
     PERMISSIONS.REPORTS_DEPARTMENT,
     PERMISSIONS.REPORTS_EXECUTIVE,
     PERMISSIONS.EXPENSES_RECORD,
+    PERMISSIONS.PAYROLL_MANAGE,
+    PERMISSIONS.PROCUREMENT_MANAGE,
     PERMISSIONS.INVENTORY_VIEW,
     PERMISSIONS.CUSTOMERS_VIEW,
     PERMISSIONS.CUSTOMERS_MANAGE,
@@ -197,8 +231,11 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<StaffRole, Permission[]> = {
     PERMISSIONS.SHIFT_OPEN_CLOSE,
     PERMISSIONS.REPORTS_DEPARTMENT,
   ],
+  rider: [
+    PERMISSIONS.RIDER_OPERATIONS,
+  ],
 };
 
 export function isManagementRole(role: string | null | undefined): boolean {
-  return role === 'ceo' || role === 'manager' || role === 'branch_manager';
+  return role === 'ceo' || role === 'manager' || role === 'branch_manager' || role === 'delivery_manager';
 }

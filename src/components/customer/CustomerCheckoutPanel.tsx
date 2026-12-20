@@ -60,14 +60,26 @@ export function CustomerCheckoutPanel({
   const [confirmPhone, setConfirmPhone] = useState(customerPhone);
   const [deliveryAddress, setDeliveryAddress] = useState(savedAddresses[0] || '');
   const [deliveryInstructions, setDeliveryInstructions] = useState('');
+  const [deliveryZones, setDeliveryZones] = useState<Array<{ id: string; name: string; delivery_fee: number; estimated_delivery_minutes: number }>>([]);
+  const [selectedZoneId, setSelectedZoneId] = useState('');
+  const [customerCoords, setCustomerCoords] = useState<{ lat: number; lng: number } | null>(null);
+  const [deliveryQuote, setDeliveryQuote] = useState<{
+    deliverable: boolean;
+    reason?: string | null;
+    customerFee: number;
+    freeDeliveryApplied?: boolean;
+    estimatedDeliveryMinutes?: number;
+    allowCashOnDelivery?: boolean;
+    notice?: string;
+  } | null>(null);
   const [specialInstructions, setSpecialInstructions] = useState('');
   const [paymentChoice, setPaymentChoice] = useState<
     | 'online_paystack'
-    | 'online_flutterwave'
     | 'bank_transfer'
     | 'virtual_account'
     | 'pay_at_counter'
     | 'pay_at_restaurant'
+    | 'pay_on_delivery'
     | 'charge_to_room'
   >('online_paystack');
   const [checkoutConfig, setCheckoutConfig] = useState<{
@@ -107,10 +119,17 @@ export function CustomerCheckoutPanel({
     Promise.all([
       fetch(`/api/public/businesses/${encodeURIComponent(business.businessSlug)}?branchId=${encodeURIComponent(business.branchId)}`).then((r) => r.json()),
       fetch(`/api/customer/checkout-options?businessId=${encodeURIComponent(business.businessId)}`).then((r) => r.json()),
+      fetch(`/api/customer/delivery-quote?businessId=${encodeURIComponent(business.businessId)}&branchId=${encodeURIComponent(business.branchId)}`).then((r) => r.json()),
     ])
-      .then(([bizJson, payCfg]) => {
+      .then(([bizJson, payCfg, dqJson]) => {
         setTables(bizJson.tables || []);
         setDepartments(bizJson.departments || []);
+        if (dqJson?.zones) {
+          setDeliveryZones(dqJson.zones);
+          if (dqJson.zones.length > 0 && !selectedZoneId) {
+            setSelectedZoneId(dqJson.zones[0].id);
+          }
+        }
         if (bizJson.tables?.length > 0 && !selectedTableId) {
           setSelectedTableId(bizJson.tables[0].id);
           setTableOrRoomLabel(`Table ${bizJson.tables[0].table_number}`);
@@ -121,7 +140,6 @@ export function CustomerCheckoutPanel({
             (payCfg.methods as Array<{ key: string; enabled: boolean }>).filter((m) => m.enabled).map((m) => m.key)
           );
           if (enabledKeys.has('paystack')) setPaymentChoice('online_paystack');
-          else if (enabledKeys.has('flutterwave')) setPaymentChoice('online_flutterwave');
           else if (enabledKeys.has('bank_transfer')) setPaymentChoice('bank_transfer');
           else if (enabledKeys.has('cash')) setPaymentChoice('pay_at_counter');
         }
@@ -206,7 +224,36 @@ export function CustomerCheckoutPanel({
     );
   }
 
-  const deliveryFee = orderType === 'delivery' && business.supportsDelivery ? business.deliveryFee : 0;
+  useEffect(() => {
+    if (!business || orderType !== 'delivery') {
+      setDeliveryQuote(null);
+      return;
+    }
+    fetch('/api/customer/delivery-quote', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        businessId: business.businessId,
+        branchId: business.branchId,
+        zoneId: selectedZoneId || null,
+        orderSubtotal: subtotal,
+        customerLat: customerCoords?.lat ?? null,
+        customerLng: customerCoords?.lng ?? null,
+      }),
+    })
+      .then((r) => r.json())
+      .then((j) => {
+        if (j?.quote) setDeliveryQuote(j.quote);
+      })
+      .catch(() => undefined);
+  }, [business, orderType, selectedZoneId, subtotal, customerCoords]);
+
+  const deliveryFee =
+    orderType === 'delivery' && business.supportsDelivery
+      ? deliveryQuote
+        ? deliveryQuote.customerFee
+        : business.deliveryFee
+      : 0;
   const grandTotal = Math.round((subtotal + taxAmount + serviceCharge + deliveryFee) * 100) / 100;
   const currency = business.currency || 'NGN';
 
@@ -263,6 +310,9 @@ export function CustomerCheckoutPanel({
           tableOrRoomLabel: resolvedLabel,
           deliveryAddress: orderType === 'delivery' ? deliveryAddress : '',
           deliveryInstructions: orderType === 'delivery' ? deliveryInstructions : '',
+          deliveryZoneId: orderType === 'delivery' ? selectedZoneId || null : null,
+          customerLat: orderType === 'delivery' && customerCoords ? customerCoords.lat : null,
+          customerLng: orderType === 'delivery' && customerCoords ? customerCoords.lng : null,
           specialInstructions,
           paymentChoice,
           items: items.map((it) => ({
@@ -298,9 +348,11 @@ export function CustomerCheckoutPanel({
           businessName: business.businessName,
           amount: json.totalAmount,
           currency,
-          provider: json.paymentGateway.provider === 'flutterwave' ? 'flutterwave' : 'paystack',
+          provider: 'paystack',
           gatewayRef: json.paymentGateway.reference,
           mode: json.paymentGateway.mode,
+          authorizationUrl: json.paymentGateway.authorizationUrl,
+          requiresExternalRedirect: json.paymentGateway.requiresExternalRedirect,
           instructions: json.paymentGateway.instructions,
         });
       } else if (paymentChoice === 'bank_transfer' && checkoutConfig?.defaultBankAccount) {
@@ -564,6 +616,46 @@ export function CustomerCheckoutPanel({
 
             {orderType === 'delivery' && (
               <div className="space-y-3 text-xs pt-1">
+                {deliveryZones.length > 0 && (
+                  <div>
+                    <label className="block text-[var(--text-secondary)] mb-1">Delivery Zone *</label>
+                    <select
+                      value={selectedZoneId}
+                      onChange={(e) => setSelectedZoneId(e.target.value)}
+                      className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                    >
+                      {deliveryZones.map((z) => (
+                        <option key={z.id} value={z.id}>
+                          {z.name} — {formatMoney(Number(z.delivery_fee || 0), currency)} (~{z.estimated_delivery_minutes}m)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!navigator.geolocation) return;
+                      navigator.geolocation.getCurrentPosition((pos) => {
+                        setCustomerCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 rounded-xl border border-sky-500/40 bg-sky-500/10 text-sky-300 px-3 py-1.5 text-[11px] font-semibold"
+                  >
+                    <MapPin className="w-3.5 h-3.5" />
+                    {customerCoords ? 'GPS Location Pinned ✓' : 'Use My Current GPS Location (Optional)'}
+                  </button>
+                  {deliveryQuote && (
+                    <span className={`text-[11px] font-semibold ${deliveryQuote.deliverable ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      {deliveryQuote.deliverable
+                        ? deliveryQuote.freeDeliveryApplied
+                          ? 'Free Delivery Applied!'
+                          : deliveryQuote.notice
+                        : deliveryQuote.reason}
+                    </span>
+                  )}
+                </div>
                 {savedAddresses.length > 0 && (
                   <div className="flex flex-wrap gap-1.5">
                     <span className="text-[var(--text-secondary)] flex items-center gap-1">
@@ -622,7 +714,6 @@ export function CustomerCheckoutPanel({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
               {[
                 { key: 'paystack', id: 'online_paystack', label: 'Paystack Online (Card / Transfer)', sub: 'Verified instant online checkout' },
-                { key: 'flutterwave', id: 'online_flutterwave', label: 'Flutterwave Online', sub: 'Card, USSD, or bank transfer' },
                 {
                   key: 'bank_transfer',
                   id: 'bank_transfer',
@@ -639,6 +730,16 @@ export function CustomerCheckoutPanel({
                 },
                 { key: 'cash', id: 'pay_at_restaurant', label: 'Pay at Restaurant / Table', sub: 'Settle via POS, transfer, or cash' },
                 { key: 'cash', id: 'pay_at_counter', label: 'Pay at Counter / Pickup', sub: 'Pay accountant or cashier directly' },
+                ...(orderType === 'delivery' && (deliveryQuote?.allowCashOnDelivery ?? true)
+                  ? [
+                      {
+                        key: 'cash',
+                        id: 'pay_on_delivery',
+                        label: 'Cash on Delivery (Rider Collects)',
+                        sub: 'Pay cash directly to assigned rider upon arrival',
+                      },
+                    ]
+                  : []),
                 ...(matchingActiveBookings.length > 0 || orderType === 'room_service'
                   ? [
                       {

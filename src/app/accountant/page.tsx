@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import {
   Activity,
@@ -15,11 +16,17 @@ import {
   Wallet,
 } from 'lucide-react';
 import { PortalShell, NavItem } from '@/components/ui/PortalShell';
-import { ReceiptPreviewModal } from '@/components/receipts/ReceiptPreviewModal';
+import { BrandLoadingScreen } from '@/components/ui/BrandLoadingScreen';
+import { PanelSkeleton } from '@/components/ui/PanelSkeleton';
+import { clearSensitiveOfflineCache, loadAuthorizedCache, saveAuthorizedCache } from '@/lib/offline/idb';
+import { subscribeRealtimeChannels } from '@/lib/events/realtime-client';
 import { formatMoney } from '@/lib/utils/format';
 
+const ReceiptPreviewModal = dynamic(() => import('@/components/receipts/ReceiptPreviewModal').then((m) => m.ReceiptPreviewModal));
+const DeviceSessionsPanel = dynamic(() => import('@/components/ui/DeviceSessionsPanel').then((m) => m.DeviceSessionsPanel), { loading: () => <PanelSkeleton /> });
+
 interface AccountantDashboardData {
-  business: { id: string; name: string; currency: string };
+  business: { id: string; name: string; currency: string; logo_url?: string };
   session: { fullName: string; role: string; permissions: string[] };
   kpis: {
     totalReceivedToday: number;
@@ -77,7 +84,7 @@ export default function AccountantPortalPage() {
     charges: Array<Record<string, unknown>>;
     payments: Array<Record<string, unknown>>;
   } | null>(null);
-  const [splitPayments, setSplitPayments] = useState<Array<{ method: 'cash' | 'bank_transfer' | 'pos_card' | 'paystack' | 'flutterwave'; amount: string; providerRef: string }>>([
+  const [splitPayments, setSplitPayments] = useState<Array<{ method: 'cash' | 'bank_transfer' | 'pos_card' | 'paystack'; amount: string; providerRef: string }>>([
     { method: 'cash', amount: '', providerRef: '' },
   ]);
   const [selectedChargeId, setSelectedChargeId] = useState<string>('');
@@ -87,17 +94,25 @@ export default function AccountantPortalPage() {
   const [receiptFolioId, setReceiptFolioId] = useState<string | null>(null);
 
   const loadDashboard = useCallback(async () => {
-    const qs = new URLSearchParams();
-    Object.entries(filters).forEach(([k, v]) => {
-      if (v) qs.set(k, v);
-    });
-    const res = await fetch(`/api/accountant/dashboard?${qs.toString()}`);
-    if (res.status === 401 || res.status === 403) {
-      router.push('/staff/login');
-      return;
-    }
-    if (res.ok) {
-      setData(await res.json());
+    try {
+      const qs = new URLSearchParams();
+      Object.entries(filters).forEach(([k, v]) => {
+        if (v) qs.set(k, v);
+      });
+      const res = await fetch(`/api/accountant/dashboard?${qs.toString()}`);
+      if (res.status === 401 || res.status === 403) {
+        await clearSensitiveOfflineCache();
+        router.push('/staff/login');
+        return;
+      }
+      if (res.ok) {
+        const json = await res.json();
+        setData(json);
+        await saveAuthorizedCache('accountant_dashboard_latest', json);
+      }
+    } catch {
+      const cached = await loadAuthorizedCache<AccountantDashboardData>('accountant_dashboard_latest');
+      if (cached) setData(cached);
     }
   }, [filters, router]);
 
@@ -105,10 +120,39 @@ export default function AccountantPortalPage() {
     loadDashboard();
   }, [loadDashboard]);
 
-  // Real-Time Server-Sent Events subscription (auto-updates feed without manual refresh)
+  // Real-Time Supabase Broadcast + local SSE fallback + visibility-aware polling ONLY when disconnected
   useEffect(() => {
+    let sseOpen = false;
+    let rtOpen = false;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const syncStatus = () => setSseConnected(sseOpen || rtOpen);
+    const scheduleRefresh = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+          loadDashboard();
+        }
+      }, 250);
+    };
+
+    const unsubRealtime = subscribeRealtimeChannels({
+      onConnectionChange: (ok) => {
+        rtOpen = ok;
+        syncStatus();
+      },
+      onEvent: (ev) => {
+        if (ev.type) {
+          setLiveBanner(`Live ${ev.type.replace('_', ' ')} update received`);
+        }
+        scheduleRefresh();
+      },
+    });
+
     const es = new EventSource('/api/accountant/stream');
-    es.addEventListener('connected', () => setSseConnected(true));
+    es.addEventListener('connected', () => {
+      sseOpen = true;
+      syncStatus();
+    });
     es.addEventListener('financial_event', (ev) => {
       try {
         const parsed = JSON.parse((ev as MessageEvent).data);
@@ -116,14 +160,32 @@ export default function AccountantPortalPage() {
       } catch {
         // ignore
       }
-      loadDashboard();
+      scheduleRefresh();
     });
-    es.onerror = () => setSseConnected(false);
+    es.onerror = () => {
+      sseOpen = false;
+      syncStatus();
+    };
 
-    const pollId = setInterval(loadDashboard, 15_000);
+    const pollId = setInterval(() => {
+      if (!sseOpen && !rtOpen && typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        loadDashboard();
+      }
+    }, 30_000);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        loadDashboard();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
     return () => {
+      unsubRealtime();
       es.close();
       clearInterval(pollId);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [loadDashboard]);
 
@@ -192,9 +254,10 @@ export default function AccountantPortalPage() {
 
   if (!data) {
     return (
-      <div className="min-h-screen bg-[var(--bg-app)] flex items-center justify-center text-sm text-[var(--text-secondary)]">
-        Loading Central Accountant Portal...
-      </div>
+      <BrandLoadingScreen
+        label="Loading Central Accountant Portal..."
+        sublabel="Powered by HOSPITALITY OS"
+      />
     );
   }
 
@@ -215,11 +278,14 @@ export default function AccountantPortalPage() {
     <PortalShell
       portalTitle={`${data.business.name} — Central Accountant Portal`}
       subtitle="Real-time Departmental Revenue, Master Customer Folios, Collections & Reconciliation"
+      businessLogoUrl={String(data.business?.logo_url || '')}
       userName={data.session.fullName}
       userRoleLabel={`${data.session.role?.toUpperCase()} • Central Financial Control`}
       navItems={navItems}
       activeTab={activeTab}
       onSelectTab={setActiveTab}
+      showOfflineBar
+      onSynced={loadDashboard}
     >
       <div className="space-y-6">
         {/* Real-Time Status Strip */}
@@ -276,9 +342,9 @@ export default function AccountantPortalPage() {
             ['POS / Card', formatMoney(k.totalPosCardPayments, currency), 'text-indigo-400'],
             ['Online Payments', formatMoney(k.totalOnlinePayments, currency), 'text-teal-400'],
           ].map(([label, val, cls]) => (
-            <div key={String(label)} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+            <div key={String(label)} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 sm:p-3 min-w-0">
               <div className="text-[10px] text-[var(--text-secondary)] truncate">{label}</div>
-              <div className={`text-sm font-bold tabular-nums mt-1 ${cls}`}>{val}</div>
+              <div className={`text-xs sm:text-sm font-bold tabular-nums break-words mt-1 ${cls}`}>{val}</div>
             </div>
           ))}
         </div>
@@ -342,7 +408,6 @@ export default function AccountantPortalPage() {
           >
             <option value="">All Payment Methods</option>
             <option value="paystack">Paystack</option>
-            <option value="flutterwave">Flutterwave</option>
             <option value="bank_transfer">Bank Transfer</option>
             <option value="virtual_account">Virtual Account</option>
             <option value="pos_card">POS / Card</option>
@@ -352,8 +417,53 @@ export default function AccountantPortalPage() {
 
         {/* LIVE TRANSACTION FEED */}
         {activeTab === 'feed' && (
-          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto space-y-3">
+          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 space-y-3">
             <h2 className="text-sm font-semibold">Live Departmental Transaction Feed ({data.transactionsFeed.length})</h2>
+            <div className="md:hidden space-y-2.5 text-xs">
+              {data.transactionsFeed.map((row) => (
+                <div key={String(row.id)} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-bold text-sky-400">{String(row.charge_ref)}</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                        row.payment_status === 'paid'
+                          ? 'bg-emerald-500/15 text-emerald-400'
+                          : row.payment_status === 'partial'
+                          ? 'bg-amber-500/15 text-amber-400'
+                          : row.payment_status === 'refunded' || row.payment_status === 'reversed'
+                          ? 'bg-slate-500/20 text-slate-300'
+                          : 'bg-rose-500/15 text-rose-400'
+                      }`}
+                    >
+                      {String(row.payment_status)}
+                    </span>
+                  </div>
+                  <div>
+                    <div className="font-semibold">{String(row.customer_name)}</div>
+                    <div className="text-[11px] text-[var(--text-secondary)]">
+                      {String(row.department_name)} • {String(row.location_label || 'Counter')} • By {String(row.employee_name)}
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-[var(--text-secondary)]">
+                    {String(row.quantity)}× {String(row.description)}
+                  </div>
+                  <div className="flex items-center justify-between pt-1">
+                    <div className="tabular-nums">
+                      <strong>{formatMoney(Number(row.total_amount), currency)}</strong>{' '}
+                      <span className="text-[10px] text-emerald-400">(Paid: {formatMoney(Number(row.amount_paid), currency)})</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openFolioCollector(String(row.folio_id))}
+                      className="px-3 py-1.5 rounded-lg bg-sky-600/20 text-sky-400 font-semibold"
+                    >
+                      Open Bill
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-xs text-left">
               <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
                 <tr>
@@ -420,6 +530,7 @@ export default function AccountantPortalPage() {
                 ))}
               </tbody>
             </table>
+            </div>
           </div>
         )}
 
@@ -607,9 +718,10 @@ export default function AccountantPortalPage() {
           </div>
         )}
 
-        {/* DEPARTMENT SHIFT CLOSING REPORTS */}
+        {/* DEPARTMENT SHIFT CLOSING REPORTS & DEVICE SECURITY */}
         {activeTab === 'reports' && (
-          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto">
+          <div className="space-y-6">
+          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 overflow-x-auto">
             <h2 className="text-sm font-semibold mb-3">Department Shift Closing Reports</h2>
             <table className="w-full text-xs text-left">
               <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
@@ -641,6 +753,8 @@ export default function AccountantPortalPage() {
                 ))}
               </tbody>
             </table>
+          </div>
+          <DeviceSessionsPanel />
           </div>
         )}
       </div>
@@ -793,7 +907,6 @@ export default function AccountantPortalPage() {
                       <option value="bank_transfer">Bank Transfer</option>
                       <option value="pos_card">POS / Card</option>
                       <option value="paystack">Paystack</option>
-                      <option value="flutterwave">Flutterwave</option>
                     </select>
                     <input
                       type="number"

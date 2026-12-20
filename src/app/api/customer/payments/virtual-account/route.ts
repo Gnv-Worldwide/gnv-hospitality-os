@@ -65,7 +65,13 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ virtualAccount: existing });
     }
 
-    const preferredProvider: GatewayProviderId = body.provider === 'flutterwave' ? 'flutterwave' : 'paystack';
+    if (body.provider === 'flutterwave') {
+      return NextResponse.json(
+        { error: 'Flutterwave virtual accounts have been removed. Only Paystack virtual accounts are supported.' },
+        { status: 400 }
+      );
+    }
+    const preferredProvider: GatewayProviderId = 'paystack';
     const gwConfig = (await db
       .prepare(`SELECT * FROM payment_provider_configs WHERE business_id = ? AND provider = ?`)
       .get(businessId, preferredProvider)) as GatewayConfigRow | undefined;

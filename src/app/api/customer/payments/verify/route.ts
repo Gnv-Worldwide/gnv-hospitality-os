@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTransaction } from '@/lib/db/client';
+import { getDb, withTenantTransaction } from '@/lib/db/client';
 import { requireSession } from '@/lib/auth/session';
 import { verifyPaymentWithProvider } from '@/lib/payments/providers';
 import { applyPaymentToFolio } from '@/lib/domain/folios';
@@ -16,7 +16,14 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const orderId = body.orderId ? String(body.orderId) : null;
     const reservationId = body.reservationId ? String(body.reservationId) : null;
-    const provider = (body.provider || 'paystack') as 'paystack' | 'flutterwave' | 'online';
+    const rawProvider = String(body.provider || 'paystack');
+    if (rawProvider === 'flutterwave') {
+      return NextResponse.json(
+        { error: 'Flutterwave has been removed. Only Paystack verification is supported.' },
+        { status: 400 }
+      );
+    }
+    const provider = rawProvider as 'paystack' | 'online';
     const gatewayRef = String(body.gatewayRef || '').trim();
     const confirmSandbox = Boolean(body.confirmSandbox);
 
@@ -39,7 +46,14 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'Order not found' }, { status: 404 });
       }
       if (ord.payment_status === 'paid') {
-        return NextResponse.json({ ok: true, alreadyPaid: true, orderRef: ord.order_ref, amountPaid: ord.amount_paid });
+        return NextResponse.json({
+          ok: true,
+          verified: true,
+          status: 'successful',
+          alreadyPaid: true,
+          orderRef: ord.order_ref,
+          amountPaid: ord.amount_paid,
+        });
       }
       businessId = String(ord.business_id);
       folioId = String(ord.folio_id || '');
@@ -53,7 +67,14 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'Reservation not found' }, { status: 404 });
       }
       if (Number(resv.balance_due) <= 0.01) {
-        return NextResponse.json({ ok: true, alreadyPaid: true, bookingRef: resv.booking_ref, amountPaid: resv.amount_paid });
+        return NextResponse.json({
+          ok: true,
+          verified: true,
+          status: 'successful',
+          alreadyPaid: true,
+          bookingRef: resv.booking_ref,
+          amountPaid: resv.amount_paid,
+        });
       }
       businessId = String(resv.business_id);
       folioId = String(resv.folio_id || '');
@@ -65,32 +86,52 @@ export async function POST(req: NextRequest) {
       folioChargeId = resCharge?.id || null;
     }
 
+    const biz = (await db.prepare(`SELECT currency FROM businesses WHERE id = ?`).get(businessId)) as
+      | { currency?: string }
+      | undefined;
+
     const verification = await verifyPaymentWithProvider(db, {
       businessId,
       provider,
       reference: gatewayRef,
       expectedAmount,
+      expectedCurrency: biz?.currency || 'NGN',
       confirmSandbox,
       simulatedSuccess: body.simulatedSuccess,
       requestedMode: body.requestedMode === 'live' ? 'live' : undefined,
     });
 
     if (!verification.verified) {
-      await recordAuditLog(db, {
-        businessId,
-        actorUserId: session.userId,
-        actorName: session.fullName,
-        action: 'payment_verification_failed',
-        entityType: orderId ? 'order' : 'reservation',
-        entityId: orderId || reservationId || gatewayRef,
-        newValue: { provider, gatewayRef, message: verification.message },
-      });
-      return NextResponse.json({ error: verification.message, verified: false }, { status: 402 });
+      await withTenantTransaction(businessId, (tx) =>
+        recordAuditLog(tx, {
+          businessId,
+          actorUserId: session.userId,
+          actorName: session.fullName,
+          action: `payment_verification_${verification.status}`,
+          entityType: orderId ? 'order' : 'reservation',
+          entityId: orderId || reservationId || gatewayRef,
+          newValue: {
+            provider,
+            gatewayRef,
+            status: verification.status,
+            message: verification.message,
+          },
+        })
+      );
+      return NextResponse.json(
+        {
+          error: verification.message,
+          verified: false,
+          status: verification.status,
+          providerRef: verification.providerRef,
+        },
+        { status: 402 }
+      );
     }
 
-    const paymentMethod = provider === 'flutterwave' ? 'flutterwave' : 'paystack';
+    const paymentMethod = 'paystack';
 
-    const settled = await withTransaction(async (tx) => {
+    const settled = await withTenantTransaction(businessId, async (tx) => {
       let targetChargeId = folioChargeId;
       if (!targetChargeId && orderId) {
         const ordCharge = (await tx
@@ -120,6 +161,11 @@ export async function POST(req: NextRequest) {
           .prepare(`UPDATE orders SET gateway_ref = ?, gateway_provider = ?, updated_at = datetime('now') WHERE id = ?`)
           .run(verification.providerRef, paymentMethod, orderId);
       }
+      if (reservationId) {
+        await tx
+          .prepare(`UPDATE reservations SET gateway_ref = ?, updated_at = datetime('now') WHERE id = ?`)
+          .run(verification.providerRef, reservationId);
+      }
 
       await createNotification(tx, {
         businessId,
@@ -136,6 +182,7 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       verified: true,
+      transactionStatus: verification.status,
       mode: verification.mode,
       providerRef: verification.providerRef,
       receiptNumber: settled.receiptNumber,

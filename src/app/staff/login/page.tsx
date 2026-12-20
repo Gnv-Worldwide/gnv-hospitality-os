@@ -4,17 +4,20 @@ import React, { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { ShieldCheck, Lock, Mail } from 'lucide-react';
+import { BrandLogo } from '@/components/ui/BrandLogo';
 
 export default function StaffLoginPage() {
   const router = useRouter();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [unverifiedEmail, setUnverifiedEmail] = useState('');
   const [loading, setLoading] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setUnverifiedEmail('');
     setLoading(true);
     try {
       const res = await fetch('/api/auth/login', {
@@ -24,6 +27,9 @@ export default function StaffLoginPage() {
       });
       const data = await res.json();
       if (!res.ok) {
+        if (data.code === 'EMAIL_NOT_VERIFIED' && data.email) {
+          setUnverifiedEmail(String(data.email));
+        }
         setError(data.error || 'Authentication failed');
         return;
       }
@@ -36,6 +42,9 @@ export default function StaffLoginPage() {
   return (
     <div className="min-h-screen bg-[var(--bg-app)] flex items-center justify-center p-4">
       <div className="w-full max-w-md rounded-3xl border border-sky-500/30 bg-[var(--bg-surface)] p-7 space-y-6 shadow-2xl">
+        <div className="flex justify-center">
+          <BrandLogo variant="full" size="sm" />
+        </div>
         <div className="space-y-2">
           <div className="inline-flex items-center gap-2 rounded-full bg-emerald-500/15 border border-emerald-500/30 px-3 py-1 text-[11px] text-emerald-400 font-semibold">
             <ShieldCheck className="w-3.5 h-3.5" /> Individual Employee Portal
@@ -47,8 +56,24 @@ export default function StaffLoginPage() {
         </div>
 
         {error && (
-          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-400">
-            {error}
+          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-400 space-y-2">
+            <div>{error}</div>
+            {unverifiedEmail && (
+              <button
+                type="button"
+                onClick={async () => {
+                  await fetch('/api/auth/verify-email', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'resend', email: unverifiedEmail }),
+                  });
+                  router.push(`/verify-email?email=${encodeURIComponent(unverifiedEmail)}`);
+                }}
+                className="inline-flex items-center rounded-lg bg-amber-500/20 border border-amber-400/40 text-amber-300 px-3 py-1.5 text-xs font-semibold"
+              >
+                Resend OTP & Verify Email →
+              </button>
+            )}
           </div>
         )}
 

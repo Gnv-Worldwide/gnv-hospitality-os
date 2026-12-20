@@ -2,8 +2,32 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, nowIso, withTransaction } from '@/lib/db/client';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { GatewayProviderId, getPaymentGatewayAdapter } from '@/lib/payments/providers';
-import { activateOrRenewSubscriptionFromVerifiedPayment } from '@/lib/saas/subscriptions';
+import {
+  activateOrRenewSubscriptionFromVerifiedPayment,
+  resolvePlatformGatewayCredentials,
+} from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
+
+function classifySubscriptionWebhookState(
+  eventName: string,
+  statusRaw: string
+): 'successful' | 'refunded' | 'abandoned' | 'pending' | 'failed' {
+  const ev = eventName.toLowerCase();
+  const st = statusRaw.toLowerCase();
+  if (ev === 'refund.processed' || ev === 'charge.refunded' || ev === 'refund.successful' || st === 'refunded' || st === 'reversed') {
+    return 'refunded';
+  }
+  if (ev === 'charge.success' || ev === 'charge.completed' || st === 'success' || st === 'successful') {
+    return 'successful';
+  }
+  if (ev === 'charge.abandoned' || st === 'abandoned' || st === 'cancelled') {
+    return 'abandoned';
+  }
+  if (ev === 'charge.pending' || st === 'pending' || st === 'ongoing' || st === 'queued') {
+    return 'pending';
+  }
+  return 'failed';
+}
 
 export async function POST(
   req: NextRequest,
@@ -11,11 +35,9 @@ export async function POST(
 ) {
   try {
     const { provider: rawProvider } = await context.params;
-    const provider = (
-      rawProvider === 'flutterwave' ? 'flutterwave' : rawProvider === 'paystack' ? 'paystack' : null
-    ) as GatewayProviderId | null;
+    const provider = (rawProvider === 'paystack' ? 'paystack' : null) as GatewayProviderId | null;
     if (!provider) {
-      return NextResponse.json({ error: 'Unsupported subscription webhook provider' }, { status: 400 });
+      return NextResponse.json({ error: 'Unsupported subscription webhook provider. Only Paystack is supported.' }, { status: 400 });
     }
 
     const rawBody = await req.text();
@@ -26,28 +48,28 @@ export async function POST(
       return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 });
     }
 
-    // Use ONLY GNV platform gateway secret (never individual hotel/restaurant keys!)
-    const secret =
-      provider === 'paystack'
-        ? process.env.GNV_PAYSTACK_WEBHOOK_SECRET ||
-          process.env.GNV_PAYSTACK_SECRET_KEY ||
-          process.env.PAYSTACK_SECRET_KEY ||
-          ''
-        : process.env.GNV_FLUTTERWAVE_WEBHOOK_SECRET ||
-          process.env.GNV_FLUTTERWAVE_SECRET_KEY ||
-          process.env.FLUTTERWAVE_SECRET_KEY ||
-          '';
+    const dataObj = (payload.data || payload) as Record<string, unknown>;
+    const meta = (dataObj.metadata || payload.meta || {}) as Record<string, unknown>;
 
-    const sigHeader =
-      provider === 'paystack' ? req.headers.get('x-paystack-signature') : req.headers.get('verif-hash');
+    // Enforce Payment Ownership Rule: business customer payments must NEVER settle in GNV subscription webhook!
+    if (String(meta.scope || '') === 'business_customer') {
+      return NextResponse.json(
+        { error: 'Payment ownership mismatch: Customer payment webhooks must target /api/webhooks/payments/[provider].' },
+        { status: 400 }
+      );
+    }
+
+    const db = await getDb();
+    const creds = await resolvePlatformGatewayCredentials(db, provider);
+    const secret = creds.webhookSecret;
+
+    const sigHeader = req.headers.get('x-paystack-signature');
 
     const adapter = getPaymentGatewayAdapter(provider);
     if (!adapter.verifyWebhookSignature(rawBody, sigHeader, secret)) {
       return NextResponse.json({ error: 'Invalid GNV platform webhook signature' }, { status: 401 });
     }
 
-    const dataObj = (payload.data || payload) as Record<string, unknown>;
-    const meta = (dataObj.metadata || payload.meta || {}) as Record<string, unknown>;
     const reference = String(dataObj.reference || dataObj.tx_ref || payload.txRef || '');
     const eventName = String(payload.event || dataObj.status || '').toLowerCase();
 
@@ -55,7 +77,6 @@ export async function POST(
       return NextResponse.json({ error: 'Missing subscription payment reference' }, { status: 400 });
     }
 
-    const db = await getDb();
     const payment = (await db
       .prepare(`SELECT * FROM subscription_payments WHERE payment_ref = ? LIMIT 1`)
       .get(reference)) as Record<string, unknown> | undefined;
@@ -65,31 +86,75 @@ export async function POST(
     }
 
     const businessId = String(payment.business_id);
-    const isSuccess =
-      eventName === 'charge.success' ||
-      eventName === 'charge.completed' ||
-      String(dataObj.status || '').toLowerCase() === 'success' ||
-      String(dataObj.status || '').toLowerCase() === 'successful';
+    const state = classifySubscriptionWebhookState(eventName, String(dataObj.status || ''));
 
-    if (!isSuccess) {
-      await db
-        .prepare(`UPDATE subscription_payments SET status = 'failed', rejection_reason = ? WHERE id = ?`)
-        .run(`Webhook status: ${eventName || 'failed'}`, String(payment.id));
+    if (state === 'pending') {
       await recordAuditLog(db, {
         businessId,
         actorName: `GNV ${provider.toUpperCase()} Webhook`,
-        action: 'subscription_webhook_not_successful',
+        action: 'subscription_webhook_pending',
         entityType: 'subscription_payment',
         entityId: String(payment.id),
-        newValue: { reference, eventName },
+        newValue: { reference, eventName, status: 'pending' },
       });
-      return NextResponse.json({ received: true, paid: false });
+      return NextResponse.json({ received: true, paid: false, status: 'pending' });
+    }
+
+    if (state === 'failed' || state === 'abandoned') {
+      await db
+        .prepare(`UPDATE subscription_payments SET status = 'failed', rejection_reason = ? WHERE id = ? AND status != 'paid'`)
+        .run(`Webhook ${state.toUpperCase()}: ${eventName || state}`, String(payment.id));
+      await db
+        .prepare(`UPDATE subscription_invoices SET status = 'failed' WHERE id = ? AND status = 'unpaid'`)
+        .run(String(payment.invoice_id));
+      await recordAuditLog(db, {
+        businessId,
+        actorName: `GNV ${provider.toUpperCase()} Webhook`,
+        action: `subscription_webhook_${state}`,
+        entityType: 'subscription_payment',
+        entityId: String(payment.id),
+        newValue: { reference, eventName, status: state },
+      });
+      return NextResponse.json({ received: true, paid: false, status: state });
+    }
+
+    if (state === 'refunded') {
+      const refundKey = `platform_subscription:${provider}:refund:${reference}`;
+      const seenRefund = await db.prepare(`SELECT id FROM payment_webhook_events WHERE event_key = ?`).get(refundKey);
+      if (seenRefund) {
+        return NextResponse.json({ received: true, deduplicated: true, status: 'refunded' });
+      }
+      await withTransaction(async (tx) => {
+        const again = await tx.prepare(`SELECT id FROM payment_webhook_events WHERE event_key = ?`).get(refundKey);
+        if (again) return;
+        await tx
+          .prepare(
+            `INSERT INTO payment_webhook_events (id, scope, provider, event_key, business_id, status, payload_json, processed_at)
+             VALUES (?, 'platform_subscription', ?, ?, ?, 'refunded', ?, ?)`
+          )
+          .run(newId('whe'), provider, refundKey, businessId, rawBody.slice(0, 4000), nowIso());
+        await tx
+          .prepare(`UPDATE subscription_payments SET status = 'refunded', rejection_reason = 'Gateway refund processed' WHERE id = ?`)
+          .run(String(payment.id));
+        await tx
+          .prepare(`UPDATE subscriptions SET status = 'pending_payment', updated_at = ? WHERE id = ?`)
+          .run(nowIso(), String(payment.subscription_id || ''));
+        await recordAuditLog(tx, {
+          businessId,
+          actorName: `GNV ${provider.toUpperCase()} Webhook`,
+          action: 'subscription_webhook_refunded',
+          entityType: 'subscription_payment',
+          entityId: String(payment.id),
+          newValue: { reference, amount: payment.amount },
+        });
+      });
+      return NextResponse.json({ received: true, paid: false, status: 'refunded' });
     }
 
     const eventKey = `platform_subscription:${provider}:${reference}`;
     const already = await db.prepare(`SELECT id FROM payment_webhook_events WHERE event_key = ?`).get(eventKey);
     if (already) {
-      return NextResponse.json({ received: true, deduplicated: true });
+      return NextResponse.json({ received: true, deduplicated: true, status: 'successful' });
     }
 
     const rawAmount = Number(dataObj.amount || 0);
@@ -121,7 +186,7 @@ export async function POST(
       });
     });
 
-    return NextResponse.json({ received: true, paid: true, ...activation });
+    return NextResponse.json({ received: true, paid: true, status: 'successful', ...activation });
   } catch (err) {
     return handleApiError(err);
   }

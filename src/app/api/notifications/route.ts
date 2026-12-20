@@ -8,21 +8,20 @@ export async function GET(req: NextRequest) {
     const session = await requireSession(req);
     const db = await getDb();
 
-    const notifications = await db
-      .prepare(
-        `SELECT * FROM notifications
-         WHERE recipient_user_id = ?
-         ORDER BY created_at DESC LIMIT 60`
-      )
-      .all(session.userId);
-
-    const unreadCount = (
-      (await db
+    const [notifications, unreadRow] = await Promise.all([
+      db
+        .prepare(
+          `SELECT id, category, title, message, link_url, is_read, created_at FROM notifications
+           WHERE recipient_user_id = ?
+           ORDER BY created_at DESC LIMIT 40`
+        )
+        .all(session.userId),
+      db
         .prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE recipient_user_id = ? AND is_read = 0`)
-        .get(session.userId)) as { cnt: number }
-    ).cnt;
+        .get(session.userId) as Promise<{ cnt: number }>,
+    ]);
 
-    return NextResponse.json({ notifications, unreadCount });
+    return NextResponse.json({ notifications, unreadCount: unreadRow.cnt });
   } catch (err) {
     return handleApiError(err);
   }

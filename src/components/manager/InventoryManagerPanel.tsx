@@ -28,6 +28,7 @@ export function InventoryManagerPanel({
     roomCategories: Array<{ id: string; name: string; base_price: number }>;
     rooms: Array<Record<string, unknown>>;
     tables: Array<Record<string, unknown>>;
+    qrDomain?: { centralQrDomain?: string; customDomain?: string | null };
   }>({ products: [], productCategories: [], recipes: [], roomCategories: [], rooms: [], tables: [] });
   const [suppliers, setSuppliers] = useState<Array<{ id: string; name: string; contact_person: string; phone: string }>>([]);
   const [posList, setPosList] = useState<Array<Record<string, unknown>>>([]);
@@ -579,8 +580,23 @@ export function InventoryManagerPanel({
         </div>
       )}
 
-      {subTab === 'qr' && (
+      {subTab === 'qr' && (() => {
+        const resolvedQrBaseUrl = data.qrDomain?.customDomain
+          ? (data.qrDomain.customDomain.startsWith('http') ? data.qrDomain.customDomain : `https://${data.qrDomain.customDomain}`)
+          : data.qrDomain?.centralQrDomain || undefined;
+        return (
         <div className="space-y-6">
+          <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-xs flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span className="font-semibold text-sky-300">Active QR Routing Domain: </span>
+              <span className="font-mono text-white">{resolvedQrBaseUrl || 'Current Workspace Origin'}</span>
+            </div>
+            <span className="text-[11px] text-[var(--text-secondary)]">
+              {data.qrDomain?.customDomain
+                ? 'Using your verified Custom Domain (white-label mode)'
+                : 'Using Central HOSPITALITY OS QR Domain -> routes directly to your branded storefront'}
+            </span>
+          </div>
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             <div className="lg:col-span-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4">
               <h3 className="text-sm font-semibold flex items-center gap-2">
@@ -593,6 +609,7 @@ export function InventoryManagerPanel({
                     title={`Table ${String(t.table_number)}`}
                     subtitle={`${String(t.branch_name)} • ${String(t.zone)} (${String(t.capacity)} seats)`}
                     qrToken={String(t.qr_token || '')}
+                    baseUrl={resolvedQrBaseUrl}
                   />
                 ))}
               </div>
@@ -668,12 +685,14 @@ export function InventoryManagerPanel({
                   title={`Room ${String(rm.room_number)}`}
                   subtitle={`${String(rm.branch_name)} • ${String(rm.category_name)}`}
                   qrToken={String(rm.qr_token || '')}
+                  baseUrl={resolvedQrBaseUrl}
                 />
               ))}
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {subTab === 'transfer' && (
         <form onSubmit={handleTransfer} className="max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 text-xs">

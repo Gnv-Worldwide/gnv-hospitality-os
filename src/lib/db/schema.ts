@@ -15,6 +15,22 @@ CREATE TABLE IF NOT EXISTS businesses (
   delivery_fee REAL NOT NULL DEFAULT 1500,
   status TEXT NOT NULL DEFAULT 'active',
   suspension_reason TEXT NOT NULL DEFAULT '',
+  inventory_deduction_stage TEXT NOT NULL DEFAULT 'received',
+  menu_publish_time TEXT NOT NULL DEFAULT '06:00',
+  allow_alcohol INTEGER NOT NULL DEFAULT 1,
+  menu_mode TEXT NOT NULL DEFAULT 'shared',
+  delivery_assignment_mode TEXT NOT NULL DEFAULT 'hybrid',
+  allow_grouped_deliveries INTEGER NOT NULL DEFAULT 0,
+  delivery_fee_bearer TEXT NOT NULL DEFAULT 'customer',
+  free_delivery_threshold REAL NOT NULL DEFAULT 0,
+  min_delivery_order_amount REAL NOT NULL DEFAULT 0,
+  max_delivery_distance_km REAL NOT NULL DEFAULT 25,
+  allow_cash_on_delivery INTEGER NOT NULL DEFAULT 1,
+  allow_rider_decline INTEGER NOT NULL DEFAULT 1,
+  customer_notification_template_json TEXT NOT NULL DEFAULT '{}',
+  registration_stage TEXT NOT NULL DEFAULT 'completed',
+  verification_status TEXT NOT NULL DEFAULT 'verified' CHECK(verification_status IN ('unverified','pending','verified','rejected')),
+  is_marketplace_published INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -33,6 +49,13 @@ CREATE TABLE IF NOT EXISTS business_profiles (
   tax_id TEXT DEFAULT '',
   receipt_footer TEXT DEFAULT 'Thank you for choosing us. We look forward to welcoming you again!',
   receipt_prefix TEXT DEFAULT 'RCP',
+  brand_primary_color TEXT NOT NULL DEFAULT '#0284c7',
+  brand_accent_color TEXT NOT NULL DEFAULT '#10b981',
+  custom_domain TEXT NOT NULL DEFAULT '',
+  social_links_json TEXT NOT NULL DEFAULT '{}',
+  show_powered_by_footer INTEGER NOT NULL DEFAULT 1,
+  ordering_preferences_json TEXT NOT NULL DEFAULT '{}',
+  guest_registration_config_json TEXT NOT NULL DEFAULT '{}',
   rating_avg REAL NOT NULL DEFAULT 0,
   review_count INTEGER NOT NULL DEFAULT 0
 );
@@ -67,6 +90,8 @@ CREATE TABLE IF NOT EXISTS users (
   full_name TEXT NOT NULL,
   portal_type TEXT NOT NULL CHECK(portal_type IN ('customer', 'staff', 'ceo', 'platform_admin')),
   platform_role TEXT NOT NULL DEFAULT '',
+  email_verified INTEGER NOT NULL DEFAULT 1,
+  email_verified_at TEXT,
   is_active INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -95,6 +120,22 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS email_otp_codes (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  purpose TEXT NOT NULL CHECK(purpose IN ('verify_email', 'reset_password')),
+  code_hash TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 5,
+  expires_at TEXT NOT NULL,
+  consumed_at TEXT,
+  last_sent_at TEXT NOT NULL DEFAULT (datetime('now')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_email_otp_lookup ON email_otp_codes(email, purpose, created_at);
+CREATE INDEX IF NOT EXISTS idx_email_otp_user ON email_otp_codes(user_id, purpose, created_at);
+
 CREATE TABLE IF NOT EXISTS customers (
   id TEXT PRIMARY KEY,
   customer_ref TEXT UNIQUE,
@@ -105,9 +146,15 @@ CREATE TABLE IF NOT EXISTS customers (
   phone TEXT DEFAULT '',
   phone_normalized TEXT DEFAULT '',
   address TEXT DEFAULT '',
+  city TEXT NOT NULL DEFAULT '',
+  state_region TEXT NOT NULL DEFAULT '',
+  country TEXT NOT NULL DEFAULT '',
+  nationality TEXT NOT NULL DEFAULT '',
   date_of_birth TEXT DEFAULT '',
+  gender TEXT NOT NULL DEFAULT '',
   preferences_json TEXT NOT NULL DEFAULT '{}',
   consent_marketing INTEGER NOT NULL DEFAULT 0,
+  privacy_consent_at TEXT,
   loyalty_points INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -125,6 +172,10 @@ CREATE TABLE IF NOT EXISTS departments (
   custodian_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   is_active INTEGER NOT NULL DEFAULT 1,
   config_json TEXT NOT NULL DEFAULT '{}',
+  default_prep_minutes INTEGER NOT NULL DEFAULT 20,
+  response_sla_minutes INTEGER NOT NULL DEFAULT 5,
+  notification_sound_enabled INTEGER NOT NULL DEFAULT 1,
+  notification_prefs_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_departments_business ON departments(business_id, branch_id);
@@ -138,6 +189,14 @@ CREATE TABLE IF NOT EXISTS employees (
   role TEXT NOT NULL,
   employee_code TEXT NOT NULL,
   permissions_json TEXT NOT NULL DEFAULT '[]',
+  job_title TEXT NOT NULL DEFAULT '',
+  emergency_contact TEXT NOT NULL DEFAULT '',
+  employment_type TEXT NOT NULL DEFAULT 'full_time',
+  base_salary REAL NOT NULL DEFAULT 0,
+  pay_frequency TEXT NOT NULL DEFAULT 'monthly',
+  tax_rate_pct REAL NOT NULL DEFAULT 0,
+  default_allowance REAL NOT NULL DEFAULT 0,
+  default_deduction REAL NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended', 'terminated')),
   hired_at TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE(business_id, employee_code)
@@ -180,6 +239,7 @@ CREATE TABLE IF NOT EXISTS rooms (
   images_json TEXT NOT NULL DEFAULT '[]',
   qr_token TEXT,
   status TEXT NOT NULL DEFAULT 'available' CHECK(status IN ('available', 'occupied', 'reserved', 'maintenance')),
+  housekeeping_status TEXT NOT NULL DEFAULT 'clean' CHECK(housekeeping_status IN ('clean','dirty','inspecting','out_of_order')),
   is_active INTEGER NOT NULL DEFAULT 1,
   UNIQUE(branch_id, room_number)
 );
@@ -236,7 +296,8 @@ CREATE TABLE IF NOT EXISTS product_categories (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
   department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
-  name TEXT NOT NULL
+  name TEXT NOT NULL,
+  default_prep_minutes INTEGER NOT NULL DEFAULT 20
 );
 
 CREATE TABLE IF NOT EXISTS products (
@@ -257,6 +318,8 @@ CREATE TABLE IF NOT EXISTS products (
   opening_qty REAL NOT NULL DEFAULT 0,
   current_qty REAL NOT NULL DEFAULT 0,
   min_stock_level REAL NOT NULL DEFAULT 5,
+  reorder_level REAL NOT NULL DEFAULT 10,
+  location_label TEXT DEFAULT '',
   supplier_id TEXT REFERENCES suppliers(id) ON DELETE SET NULL,
   batch_number TEXT DEFAULT '',
   expiry_date TEXT DEFAULT '',
@@ -272,6 +335,19 @@ CREATE TABLE IF NOT EXISTS products (
   is_available INTEGER NOT NULL DEFAULT 1,
   is_active INTEGER NOT NULL DEFAULT 1,
   custodian_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  global_catalogue_id TEXT DEFAULT '',
+  is_menu_scheduled INTEGER NOT NULL DEFAULT 0,
+  prep_time_minutes INTEGER NOT NULL DEFAULT 20,
+  daily_stock_limit REAL NOT NULL DEFAULT 0,
+  sold_out_manual INTEGER NOT NULL DEFAULT 0,
+  sold_out_reason TEXT DEFAULT '',
+  availability_updated_by TEXT DEFAULT '',
+  availability_updated_at TEXT,
+  is_alcoholic INTEGER NOT NULL DEFAULT 0,
+  country_of_origin TEXT DEFAULT '',
+  preparation_method TEXT DEFAULT '',
+  meat_fish_type TEXT DEFAULT '',
+  ingredients_tags_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE(business_id, sku)
@@ -360,7 +436,7 @@ CREATE TABLE IF NOT EXISTS orders (
   branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
   customer_id TEXT REFERENCES customers(id) ON DELETE SET NULL,
   customer_name TEXT DEFAULT 'Walk-in Guest',
-  order_type TEXT NOT NULL DEFAULT 'dine_in' CHECK(order_type IN ('dine_in', 'takeaway', 'delivery', 'room_service', 'service')),
+  order_type TEXT NOT NULL DEFAULT 'dine_in' CHECK(order_type IN ('dine_in', 'takeaway', 'pickup', 'delivery', 'room_service', 'service', 'event_group')),
   table_id TEXT REFERENCES tables(id) ON DELETE SET NULL,
   room_id TEXT REFERENCES rooms(id) ON DELETE SET NULL,
   table_or_room_label TEXT DEFAULT '',
@@ -372,14 +448,21 @@ CREATE TABLE IF NOT EXISTS orders (
   delivery_fee REAL NOT NULL DEFAULT 0,
   delivery_address TEXT DEFAULT '',
   delivery_instructions TEXT DEFAULT '',
+  delivery_zone_id TEXT,
+  customer_lat REAL,
+  customer_lng REAL,
   total_amount REAL NOT NULL DEFAULT 0,
   amount_paid REAL NOT NULL DEFAULT 0,
   payment_status TEXT NOT NULL DEFAULT 'unpaid' CHECK(payment_status IN ('unpaid', 'partial', 'paid', 'refunded')),
   payment_choice TEXT DEFAULT '',
   gateway_ref TEXT DEFAULT '',
   gateway_provider TEXT DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'received' CHECK(status IN ('received', 'accepted', 'preparing', 'ready', 'served', 'completed', 'cancelled')),
+  status TEXT NOT NULL DEFAULT 'received' CHECK(status IN ('received', 'accepted', 'preparing', 'ready', 'out_for_delivery', 'served', 'completed', 'cancelled', 'rejected')),
   fulfillment_stage TEXT DEFAULT '',
+  estimated_prep_minutes INTEGER,
+  estimated_ready_at TEXT,
+  estimated_delivery_at TEXT,
+  rejection_reason TEXT DEFAULT '',
   folio_id TEXT,
   client_tx_id TEXT,
   created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
@@ -395,9 +478,23 @@ CREATE TABLE IF NOT EXISTS department_orders (
   branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
   department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
   shift_id TEXT REFERENCES shifts(id) ON DELETE SET NULL,
-  status TEXT NOT NULL DEFAULT 'received' CHECK(status IN ('received', 'accepted', 'preparing', 'ready', 'served', 'completed', 'cancelled')),
+  status TEXT NOT NULL DEFAULT 'received' CHECK(status IN ('received', 'accepted', 'preparing', 'ready', 'out_for_delivery', 'served', 'completed', 'cancelled', 'rejected')),
   subtotal REAL NOT NULL DEFAULT 0,
   handled_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  estimated_prep_minutes INTEGER,
+  estimated_ready_at TEXT,
+  accepted_by_user_id TEXT,
+  accepted_by_name TEXT DEFAULT '',
+  accepted_at TEXT,
+  rejected_by_user_id TEXT,
+  rejected_by_name TEXT DEFAULT '',
+  rejected_at TEXT,
+  rejection_reason TEXT DEFAULT '',
+  prep_started_at TEXT,
+  prep_completed_at TEXT,
+  response_deadline_at TEXT,
+  escalated_at TEXT,
+  escalation_reason TEXT DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -416,7 +513,8 @@ CREATE TABLE IF NOT EXISTS order_items (
   line_total REAL NOT NULL,
   line_cost REAL NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'received',
-  is_complimentary INTEGER NOT NULL DEFAULT 0
+  is_complimentary INTEGER NOT NULL DEFAULT 0,
+  inventory_deducted INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS payments (
@@ -463,6 +561,12 @@ CREATE TABLE IF NOT EXISTS expenses (
   recorded_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   approved_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   cashier_session_id TEXT,
+  receipt_url TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'approved' CHECK(status IN ('pending_approval','approved','rejected')),
+  rejection_reason TEXT NOT NULL DEFAULT '',
+  is_recurring INTEGER NOT NULL DEFAULT 0,
+  recurrence_interval TEXT NOT NULL DEFAULT '',
+  next_due_date TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -986,4 +1090,766 @@ CREATE TABLE IF NOT EXISTS business_onboarding_steps (
   completed_at TEXT,
   UNIQUE(business_id, step_key)
 );
+
+CREATE TABLE IF NOT EXISTS global_food_catalogue (
+  id TEXT PRIMARY KEY,
+  code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  super_category TEXT NOT NULL,
+  sub_category TEXT NOT NULL,
+  country_of_origin TEXT NOT NULL DEFAULT 'Nigeria',
+  department_type TEXT NOT NULL DEFAULT 'kitchen' CHECK(department_type IN ('kitchen', 'bar')),
+  product_type TEXT NOT NULL DEFAULT 'prepared_food' CHECK(product_type IN ('prepared_food', 'beverage', 'ingredient')),
+  default_unit TEXT NOT NULL DEFAULT 'plate',
+  description TEXT NOT NULL DEFAULT '',
+  image_url TEXT NOT NULL DEFAULT '',
+  ingredients_json TEXT NOT NULL DEFAULT '[]',
+  meat_fish_type TEXT NOT NULL DEFAULT '',
+  preparation_options_json TEXT NOT NULL DEFAULT '[]',
+  is_alcoholic INTEGER NOT NULL DEFAULT 0,
+  suggested_price REAL NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_global_catalogue_cat ON global_food_catalogue(super_category, country_of_origin, is_active);
+
+CREATE TABLE IF NOT EXISTS meal_periods (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT REFERENCES branches(id) ON DELETE CASCADE,
+  period_key TEXT NOT NULL,
+  name TEXT NOT NULL,
+  start_time TEXT NOT NULL DEFAULT '07:00',
+  end_time TEXT NOT NULL DEFAULT '11:00',
+  is_24_hours INTEGER NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_meal_periods_biz ON meal_periods(business_id, branch_id);
+
+CREATE TABLE IF NOT EXISTS menu_schedules (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT REFERENCES branches(id) ON DELETE CASCADE,
+  product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  day_of_week INTEGER NOT NULL CHECK(day_of_week BETWEEN 0 AND 6),
+  meal_period_key TEXT NOT NULL DEFAULT 'all_day',
+  daily_qty_cap REAL NOT NULL DEFAULT 0,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_menu_schedules_biz ON menu_schedules(business_id, branch_id, day_of_week, is_active);
+
+CREATE TABLE IF NOT EXISTS special_menu_overrides (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT REFERENCES branches(id) ON DELETE CASCADE,
+  override_date TEXT NOT NULL,
+  title TEXT NOT NULL,
+  occasion_type TEXT NOT NULL DEFAULT 'special',
+  replace_regular_menu INTEGER NOT NULL DEFAULT 1,
+  notes TEXT NOT NULL DEFAULT '',
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_special_overrides_biz ON special_menu_overrides(business_id, override_date, is_active);
+
+CREATE TABLE IF NOT EXISTS special_menu_override_items (
+  id TEXT PRIMARY KEY,
+  override_id TEXT NOT NULL REFERENCES special_menu_overrides(id) ON DELETE CASCADE,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  special_price REAL,
+  meal_period_key TEXT NOT NULL DEFAULT 'all_day',
+  daily_qty_cap REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS menu_publish_logs (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL,
+  local_date TEXT NOT NULL,
+  timezone TEXT NOT NULL,
+  published_items_count INTEGER NOT NULL DEFAULT 0,
+  override_id TEXT,
+  status TEXT NOT NULL DEFAULT 'published',
+  published_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(business_id, branch_id, local_date)
+);
+
+CREATE TABLE IF NOT EXISTS business_email_contacts (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  recipient_name TEXT NOT NULL DEFAULT '',
+  is_primary INTEGER NOT NULL DEFAULT 1,
+  email_verified INTEGER NOT NULL DEFAULT 0,
+  allow_essential_notices INTEGER NOT NULL DEFAULT 1,
+  allow_security_notices INTEGER NOT NULL DEFAULT 1,
+  allow_product_updates INTEGER NOT NULL DEFAULT 1,
+  allow_marketing INTEGER NOT NULL DEFAULT 1,
+  suppressed INTEGER NOT NULL DEFAULT 0,
+  suppression_reason TEXT NOT NULL DEFAULT '',
+  unsubscribe_token TEXT NOT NULL UNIQUE,
+  last_delivered_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(business_id, email)
+);
+CREATE INDEX IF NOT EXISTS idx_biz_email_contacts_biz ON business_email_contacts(business_id, is_primary);
+CREATE INDEX IF NOT EXISTS idx_biz_email_contacts_email ON business_email_contacts(email);
+
+CREATE TABLE IF NOT EXISTS email_templates (
+  id TEXT PRIMARY KEY,
+  code TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  category TEXT NOT NULL CHECK(category IN ('platform_updates', 'maintenance', 'announcements', 'general', 'subscription')),
+  subject_template TEXT NOT NULL,
+  heading_template TEXT NOT NULL DEFAULT '',
+  body_html_template TEXT NOT NULL,
+  cta_label TEXT NOT NULL DEFAULT '',
+  cta_url TEXT NOT NULL DEFAULT '',
+  is_system INTEGER NOT NULL DEFAULT 1,
+  created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS email_campaigns (
+  id TEXT PRIMARY KEY,
+  campaign_ref TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  category TEXT NOT NULL CHECK(category IN ('platform_updates', 'maintenance', 'announcements', 'general', 'subscription')),
+  audience_type TEXT NOT NULL DEFAULT 'all' CHECK(audience_type IN ('all', 'active', 'expired', 'expiring_soon', 'plan', 'selected')),
+  audience_filter_json TEXT NOT NULL DEFAULT '{}',
+  subject TEXT NOT NULL,
+  heading TEXT NOT NULL DEFAULT '',
+  body_html TEXT NOT NULL,
+  body_text TEXT NOT NULL DEFAULT '',
+  image_url TEXT NOT NULL DEFAULT '',
+  cta_label TEXT NOT NULL DEFAULT '',
+  cta_url TEXT NOT NULL DEFAULT '',
+  attachments_json TEXT NOT NULL DEFAULT '[]',
+  maintenance_meta_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'scheduled', 'processing', 'sent', 'partially_delivered', 'failed', 'cancelled')),
+  scheduled_for TEXT,
+  started_at TEXT,
+  completed_at TEXT,
+  cancelled_at TEXT,
+  total_recipients INTEGER NOT NULL DEFAULT 0,
+  queued_count INTEGER NOT NULL DEFAULT 0,
+  accepted_count INTEGER NOT NULL DEFAULT 0,
+  delivered_count INTEGER NOT NULL DEFAULT 0,
+  failed_count INTEGER NOT NULL DEFAULT 0,
+  bounced_count INTEGER NOT NULL DEFAULT 0,
+  created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_by_name TEXT NOT NULL DEFAULT 'GNV Super Admin',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_email_campaigns_status ON email_campaigns(status, scheduled_for);
+
+CREATE TABLE IF NOT EXISTS email_delivery_logs (
+  id TEXT PRIMARY KEY,
+  campaign_id TEXT REFERENCES email_campaigns(id) ON DELETE SET NULL,
+  business_id TEXT REFERENCES businesses(id) ON DELETE CASCADE,
+  contact_id TEXT REFERENCES business_email_contacts(id) ON DELETE SET NULL,
+  subscription_id TEXT REFERENCES subscriptions(id) ON DELETE SET NULL,
+  reminder_interval_key TEXT NOT NULL DEFAULT '',
+  idempotency_key TEXT UNIQUE,
+  category TEXT NOT NULL CHECK(category IN ('platform_updates', 'maintenance', 'announcements', 'general', 'subscription')),
+  recipient_email TEXT NOT NULL,
+  recipient_name TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL,
+  body_html TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued', 'accepted', 'delivered', 'bounced', 'failed', 'suppressed', 'cancelled')),
+  provider TEXT NOT NULL DEFAULT '',
+  provider_message_id TEXT NOT NULL DEFAULT '',
+  failure_reason TEXT NOT NULL DEFAULT '',
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  max_retries INTEGER NOT NULL DEFAULT 3,
+  next_retry_at TEXT,
+  sent_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  sent_by_name TEXT NOT NULL DEFAULT 'GNV System',
+  accepted_at TEXT,
+  delivered_at TEXT,
+  bounced_at TEXT,
+  failed_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_email_logs_campaign ON email_delivery_logs(campaign_id, status);
+CREATE INDEX IF NOT EXISTS idx_email_logs_biz ON email_delivery_logs(business_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_email_logs_msgid ON email_delivery_logs(provider_message_id);
+CREATE INDEX IF NOT EXISTS idx_email_logs_retry ON email_delivery_logs(status, next_retry_at);
+
+CREATE TABLE IF NOT EXISTS email_webhook_events (
+  id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  provider_message_id TEXT NOT NULL DEFAULT '',
+  recipient_email TEXT NOT NULL DEFAULT '',
+  payload_json TEXT NOT NULL,
+  processed_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_email_webhooks_msgid ON email_webhook_events(provider_message_id, event_type);
+
+CREATE TABLE IF NOT EXISTS guest_registrations (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  reservation_id TEXT UNIQUE REFERENCES reservations(id) ON DELETE CASCADE,
+  customer_id TEXT REFERENCES customers(id) ON DELETE SET NULL,
+  full_name TEXT NOT NULL,
+  phone TEXT NOT NULL,
+  phone_normalized TEXT NOT NULL,
+  email TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL DEFAULT '',
+  city TEXT NOT NULL DEFAULT '',
+  state_region TEXT NOT NULL DEFAULT '',
+  country TEXT NOT NULL DEFAULT '',
+  nationality TEXT NOT NULL DEFAULT '',
+  date_of_birth TEXT NOT NULL DEFAULT '',
+  gender TEXT NOT NULL DEFAULT '',
+  id_type TEXT NOT NULL DEFAULT '' CHECK(id_type IN ('', 'nin', 'drivers_licence', 'international_passport', 'other_government_id')),
+  id_number_encrypted TEXT NOT NULL DEFAULT '',
+  id_number_masked TEXT NOT NULL DEFAULT '',
+  id_issuing_country TEXT NOT NULL DEFAULT '',
+  id_expiry_date TEXT NOT NULL DEFAULT '',
+  id_expiry_status TEXT NOT NULL DEFAULT 'not_provided',
+  id_document_storage_path TEXT NOT NULL DEFAULT '',
+  id_document_storage_provider TEXT NOT NULL DEFAULT 'local_encrypted',
+  id_document_mime TEXT NOT NULL DEFAULT '',
+  id_document_retention_until TEXT,
+  id_document_deleted_at TEXT,
+  id_purge_attempts INTEGER NOT NULL DEFAULT 0,
+  id_purge_last_error TEXT NOT NULL DEFAULT '',
+  id_verified_at TEXT,
+  id_verified_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  privacy_consent_given INTEGER NOT NULL DEFAULT 0,
+  privacy_consent_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_guest_registrations_business ON guest_registrations(business_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_guest_registrations_phone ON guest_registrations(business_id, phone_normalized);
+CREATE INDEX IF NOT EXISTS idx_guest_registrations_customer ON guest_registrations(business_id, customer_id);
+
+CREATE TABLE IF NOT EXISTS staff_notification_preferences (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+  business_id TEXT REFERENCES businesses(id) ON DELETE CASCADE,
+  in_app_enabled INTEGER NOT NULL DEFAULT 1,
+  sound_enabled INTEGER NOT NULL DEFAULT 1,
+  push_enabled INTEGER NOT NULL DEFAULT 0,
+  push_subscription_json TEXT NOT NULL DEFAULT '{}',
+  email_enabled INTEGER NOT NULL DEFAULT 1,
+  muted_categories_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_staff_notif_prefs_biz ON staff_notification_preferences(business_id);
+
+CREATE TABLE IF NOT EXISTS order_eta_history (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  department_order_id TEXT REFERENCES department_orders(id) ON DELETE CASCADE,
+  delivery_id TEXT,
+  previous_minutes INTEGER,
+  new_minutes INTEGER NOT NULL,
+  estimated_ready_at TEXT,
+  estimated_arrival_at TEXT,
+  reason TEXT NOT NULL DEFAULT '',
+  changed_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  changed_by_name TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_order_eta_history_order ON order_eta_history(order_id, created_at);
+
+CREATE TABLE IF NOT EXISTS delivery_zones (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  delivery_fee REAL NOT NULL DEFAULT 0,
+  per_km_fee REAL NOT NULL DEFAULT 0,
+  min_order_amount REAL NOT NULL DEFAULT 0,
+  free_delivery_threshold REAL NOT NULL DEFAULT 0,
+  busy_surcharge REAL NOT NULL DEFAULT 0,
+  max_distance_km REAL NOT NULL DEFAULT 25,
+  estimated_delivery_minutes INTEGER NOT NULL DEFAULT 40,
+  active_days_json TEXT NOT NULL DEFAULT '[0,1,2,3,4,5,6]',
+  active_start_time TEXT NOT NULL DEFAULT '00:00',
+  active_end_time TEXT NOT NULL DEFAULT '23:59',
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_zones_biz ON delivery_zones(business_id, branch_id, is_active);
+
+CREATE TABLE IF NOT EXISTS external_delivery_providers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  code TEXT NOT NULL UNIQUE,
+  service_areas_json TEXT NOT NULL DEFAULT '[]',
+  base_fee REAL NOT NULL DEFAULT 1000,
+  per_km_fee REAL NOT NULL DEFAULT 150,
+  platform_commission_pct REAL NOT NULL DEFAULT 10,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  approval_status TEXT NOT NULL DEFAULT 'approved' CHECK(approval_status IN ('pending', 'approved', 'suspended')),
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS riders (
+  id TEXT PRIMARY KEY,
+  rider_ref TEXT NOT NULL UNIQUE,
+  rider_type TEXT NOT NULL DEFAULT 'business_owned' CHECK(rider_type IN ('business_owned', 'external_pool')),
+  business_id TEXT REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT REFERENCES branches(id) ON DELETE SET NULL,
+  user_id TEXT UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+  external_provider_id TEXT REFERENCES external_delivery_providers(id) ON DELETE SET NULL,
+  full_name TEXT NOT NULL,
+  phone TEXT NOT NULL,
+  email TEXT NOT NULL DEFAULT '',
+  photo_url TEXT NOT NULL DEFAULT '',
+  id_reference TEXT NOT NULL DEFAULT '',
+  vehicle_type TEXT NOT NULL DEFAULT 'motorcycle' CHECK(vehicle_type IN ('motorcycle', 'bicycle', 'car', 'van', 'other')),
+  vehicle_plate TEXT NOT NULL DEFAULT '',
+  delivery_zones_json TEXT NOT NULL DEFAULT '[]',
+  service_cities_json TEXT NOT NULL DEFAULT '[]',
+  emergency_contact TEXT NOT NULL DEFAULT '',
+  account_status TEXT NOT NULL DEFAULT 'active' CHECK(account_status IN ('pending', 'active', 'suspended')),
+  availability_status TEXT NOT NULL DEFAULT 'offline' CHECK(availability_status IN ('offline', 'available', 'busy')),
+  max_active_deliveries INTEGER NOT NULL DEFAULT 1,
+  is_approved INTEGER NOT NULL DEFAULT 1,
+  last_latitude REAL,
+  last_longitude REAL,
+  last_location_at TEXT,
+  rating_avg REAL NOT NULL DEFAULT 5.0,
+  completed_deliveries INTEGER NOT NULL DEFAULT 0,
+  failed_deliveries INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_riders_biz ON riders(business_id, branch_id, availability_status, account_status);
+CREATE INDEX IF NOT EXISTS idx_riders_pool ON riders(rider_type, availability_status, account_status, is_approved);
+
+CREATE TABLE IF NOT EXISTS deliveries (
+  id TEXT PRIMARY KEY,
+  delivery_ref TEXT NOT NULL UNIQUE,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  order_id TEXT NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
+  customer_id TEXT REFERENCES customers(id) ON DELETE SET NULL,
+  rider_id TEXT REFERENCES riders(id) ON DELETE SET NULL,
+  external_provider_id TEXT REFERENCES external_delivery_providers(id) ON DELETE SET NULL,
+  assignment_mode TEXT NOT NULL DEFAULT 'manual' CHECK(assignment_mode IN ('manual', 'auto_inhouse', 'external_pool', 'hybrid')),
+  zone_id TEXT REFERENCES delivery_zones(id) ON DELETE SET NULL,
+  pickup_address TEXT NOT NULL DEFAULT '',
+  pickup_lat REAL,
+  pickup_lng REAL,
+  delivery_address TEXT NOT NULL DEFAULT '',
+  delivery_lat REAL,
+  delivery_lng REAL,
+  delivery_instructions TEXT NOT NULL DEFAULT '',
+  delivery_fee REAL NOT NULL DEFAULT 0,
+  delivery_fee_bearer TEXT NOT NULL DEFAULT 'customer',
+  rider_payout_amount REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'awaiting_prep' CHECK(status IN (
+    'awaiting_prep', 'awaiting_rider', 'rider_assigned', 'accepted_by_rider',
+    'arrived_at_pickup', 'picked_up', 'on_the_way', 'arrived_at_destination',
+    'delivered', 'completed', 'cancelled', 'failed'
+  )),
+  estimated_pickup_at TEXT,
+  estimated_arrival_at TEXT,
+  tracking_enabled INTEGER NOT NULL DEFAULT 0,
+  last_latitude REAL,
+  last_longitude REAL,
+  last_location_at TEXT,
+  cash_expected REAL NOT NULL DEFAULT 0,
+  cash_collected REAL NOT NULL DEFAULT 0,
+  cash_remitted REAL NOT NULL DEFAULT 0,
+  cash_reconciliation_status TEXT NOT NULL DEFAULT 'not_applicable' CHECK(cash_reconciliation_status IN ('not_applicable', 'pending', 'collected', 'partial', 'reconciled')),
+  assigned_at TEXT,
+  accepted_at TEXT,
+  arrived_pickup_at TEXT,
+  picked_up_at TEXT,
+  on_the_way_at TEXT,
+  arrived_dest_at TEXT,
+  delivered_at TEXT,
+  completed_at TEXT,
+  cancelled_at TEXT,
+  cancellation_reason TEXT NOT NULL DEFAULT '',
+  idempotency_key TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_deliveries_biz_status ON deliveries(business_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_deliveries_rider_status ON deliveries(rider_id, status);
+CREATE INDEX IF NOT EXISTS idx_deliveries_customer ON deliveries(customer_id, created_at);
+
+CREATE TABLE IF NOT EXISTS rider_assignments (
+  id TEXT PRIMARY KEY,
+  delivery_id TEXT NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  rider_id TEXT NOT NULL REFERENCES riders(id) ON DELETE CASCADE,
+  assignment_type TEXT NOT NULL DEFAULT 'manual',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'accepted', 'declined', 'reassigned', 'completed', 'cancelled')),
+  decline_reason TEXT NOT NULL DEFAULT '',
+  assigned_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  responded_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_rider_assignments_del ON rider_assignments(delivery_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_rider_assignments_rider ON rider_assignments(rider_id, status);
+
+CREATE TABLE IF NOT EXISTS delivery_location_updates (
+  id TEXT PRIMARY KEY,
+  delivery_id TEXT NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  rider_id TEXT NOT NULL REFERENCES riders(id) ON DELETE CASCADE,
+  latitude REAL NOT NULL,
+  longitude REAL NOT NULL,
+  accuracy_m REAL DEFAULT 0,
+  heading REAL DEFAULT 0,
+  speed_mps REAL DEFAULT 0,
+  recorded_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_locs_del ON delivery_location_updates(delivery_id, recorded_at);
+
+CREATE TABLE IF NOT EXISTS delivery_issues (
+  id TEXT PRIMARY KEY,
+  delivery_id TEXT NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
+  order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  reported_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  reported_by_role TEXT NOT NULL DEFAULT 'rider',
+  issue_type TEXT NOT NULL CHECK(issue_type IN (
+    'customer_unavailable', 'incorrect_address', 'customer_unreachable',
+    'vehicle_breakdown', 'accident_emergency', 'package_damaged',
+    'order_missing', 'payment_problem', 'delivery_delayed', 'other'
+  )),
+  severity TEXT NOT NULL DEFAULT 'medium' CHECK(severity IN ('low', 'medium', 'high', 'critical')),
+  description TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'under_review', 'resolved', 'escalated')),
+  resolution_notes TEXT NOT NULL DEFAULT '',
+  resolved_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  resolved_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_delivery_issues_biz ON delivery_issues(business_id, status, created_at);
+
+CREATE TABLE IF NOT EXISTS rider_cash_ledger (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  delivery_id TEXT NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
+  rider_id TEXT NOT NULL REFERENCES riders(id) ON DELETE CASCADE,
+  entry_type TEXT NOT NULL CHECK(entry_type IN ('cash_collected', 'cash_remitted', 'rider_payout', 'delivery_fee')),
+  amount REAL NOT NULL,
+  payment_method TEXT NOT NULL DEFAULT 'cash',
+  notes TEXT NOT NULL DEFAULT '',
+  recorded_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  recorded_by_name TEXT NOT NULL DEFAULT '',
+  shift_id TEXT REFERENCES shifts(id) ON DELETE SET NULL,
+  dedupe_key TEXT UNIQUE,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_rider_cash_ledger_biz ON rider_cash_ledger(business_id, rider_id, created_at);
+
+CREATE TABLE IF NOT EXISTS customer_notification_logs (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  order_id TEXT REFERENCES orders(id) ON DELETE CASCADE,
+  delivery_id TEXT REFERENCES deliveries(id) ON DELETE CASCADE,
+  recipient_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  channel TEXT NOT NULL DEFAULT 'in_app' CHECK(channel IN ('in_app', 'email', 'whatsapp', 'push')),
+  event_key TEXT NOT NULL,
+  title TEXT NOT NULL,
+  message TEXT NOT NULL,
+  delivery_status TEXT NOT NULL DEFAULT 'sent',
+  dedupe_key TEXT UNIQUE,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  sent_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_cust_notif_logs_order ON customer_notification_logs(order_id, created_at);
+
+CREATE TABLE IF NOT EXISTS purchase_requests (
+  id TEXT PRIMARY KEY,
+  request_ref TEXT NOT NULL UNIQUE,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  department_id TEXT REFERENCES departments(id) ON DELETE SET NULL,
+  requested_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  title TEXT NOT NULL,
+  items_json TEXT NOT NULL DEFAULT '[]',
+  estimated_total REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','ordered')),
+  approved_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  rejection_reason TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_purchase_requests_biz ON purchase_requests(business_id, status, created_at);
+
+CREATE TABLE IF NOT EXISTS supplier_invoices (
+  id TEXT PRIMARY KEY,
+  invoice_ref TEXT NOT NULL UNIQUE,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  supplier_id TEXT NOT NULL REFERENCES suppliers(id) ON DELETE RESTRICT,
+  purchase_order_id TEXT REFERENCES purchase_orders(id) ON DELETE SET NULL,
+  grn_number TEXT NOT NULL DEFAULT '',
+  subtotal REAL NOT NULL DEFAULT 0,
+  tax_amount REAL NOT NULL DEFAULT 0,
+  total_amount REAL NOT NULL DEFAULT 0,
+  amount_paid REAL NOT NULL DEFAULT 0,
+  balance_due REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'unpaid' CHECK(status IN ('unpaid','partial','paid','disputed')),
+  due_date TEXT NOT NULL DEFAULT '',
+  receipt_url TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_supplier_invoices_biz ON supplier_invoices(business_id, supplier_id, status);
+
+CREATE TABLE IF NOT EXISTS supplier_payments (
+  id TEXT PRIMARY KEY,
+  payment_ref TEXT NOT NULL UNIQUE,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  supplier_id TEXT NOT NULL REFERENCES suppliers(id) ON DELETE RESTRICT,
+  supplier_invoice_id TEXT NOT NULL REFERENCES supplier_invoices(id) ON DELETE CASCADE,
+  amount REAL NOT NULL,
+  payment_method TEXT NOT NULL DEFAULT 'bank_transfer',
+  reference_note TEXT NOT NULL DEFAULT '',
+  paid_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  dedupe_key TEXT UNIQUE,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_supplier_payments_biz ON supplier_payments(business_id, supplier_invoice_id);
+
+CREATE TABLE IF NOT EXISTS employee_attendance (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  attendance_date TEXT NOT NULL,
+  clock_in_at TEXT NOT NULL DEFAULT (datetime('now')),
+  clock_out_at TEXT,
+  status TEXT NOT NULL DEFAULT 'present' CHECK(status IN ('present','late','half_day','absent')),
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(employee_id, attendance_date)
+);
+CREATE INDEX IF NOT EXISTS idx_hr_attendance_biz ON employee_attendance(business_id, attendance_date);
+
+CREATE TABLE IF NOT EXISTS employee_shift_schedules (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  department_id TEXT REFERENCES departments(id) ON DELETE SET NULL,
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  shift_date TEXT NOT NULL,
+  start_time TEXT NOT NULL,
+  end_time TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_hr_schedules_biz ON employee_shift_schedules(business_id, shift_date, employee_id);
+
+CREATE TABLE IF NOT EXISTS employee_leave_requests (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  leave_type TEXT NOT NULL DEFAULT 'annual' CHECK(leave_type IN ('annual','sick','casual','maternity','paternity','unpaid','other')),
+  start_date TEXT NOT NULL,
+  end_date TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+  reviewed_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  review_notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_hr_leave_biz ON employee_leave_requests(business_id, status, created_at);
+
+CREATE TABLE IF NOT EXISTS employee_disciplinary_records (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  severity TEXT NOT NULL DEFAULT 'verbal' CHECK(severity IN ('verbal','written','final_warning','suspension')),
+  summary TEXT NOT NULL,
+  action_taken TEXT NOT NULL DEFAULT '',
+  recorded_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  is_confidential INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_hr_disc_biz ON employee_disciplinary_records(business_id, employee_id);
+
+CREATE TABLE IF NOT EXISTS payroll_runs (
+  id TEXT PRIMARY KEY,
+  payroll_ref TEXT NOT NULL UNIQUE,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT REFERENCES branches(id) ON DELETE SET NULL,
+  period_label TEXT NOT NULL,
+  period_start TEXT NOT NULL,
+  period_end TEXT NOT NULL,
+  jurisdiction_label TEXT NOT NULL DEFAULT 'Nigeria PAYE / Standard',
+  currency TEXT NOT NULL DEFAULT 'NGN',
+  status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','approved','paid')),
+  total_gross REAL NOT NULL DEFAULT 0,
+  total_tax REAL NOT NULL DEFAULT 0,
+  total_deductions REAL NOT NULL DEFAULT 0,
+  total_net REAL NOT NULL DEFAULT 0,
+  created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  approved_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_hr_payroll_runs_biz ON payroll_runs(business_id, created_at);
+
+CREATE TABLE IF NOT EXISTS payroll_items (
+  id TEXT PRIMARY KEY,
+  payroll_run_id TEXT NOT NULL REFERENCES payroll_runs(id) ON DELETE CASCADE,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  base_pay REAL NOT NULL DEFAULT 0,
+  allowances REAL NOT NULL DEFAULT 0,
+  deductions REAL NOT NULL DEFAULT 0,
+  tax_withheld REAL NOT NULL DEFAULT 0,
+  net_pay REAL NOT NULL DEFAULT 0,
+  notes TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_hr_payroll_items_run ON payroll_items(payroll_run_id);
+
+CREATE TABLE IF NOT EXISTS housekeeping_tasks (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+  assigned_to_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  task_type TEXT NOT NULL DEFAULT 'turnover' CHECK(task_type IN ('turnover','deep_clean','inspection','turndown')),
+  priority TEXT NOT NULL DEFAULT 'normal' CHECK(priority IN ('low','normal','high','urgent')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','in_progress','completed','verified')),
+  notes TEXT NOT NULL DEFAULT '',
+  verified_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  completed_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_housekeeping_biz ON housekeeping_tasks(business_id, status, room_id);
+
+CREATE TABLE IF NOT EXISTS maintenance_requests (
+  id TEXT PRIMARY KEY,
+  ticket_ref TEXT NOT NULL UNIQUE,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  room_id TEXT REFERENCES rooms(id) ON DELETE SET NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL,
+  priority TEXT NOT NULL DEFAULT 'medium' CHECK(priority IN ('low','medium','high','critical')),
+  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','in_progress','resolved','closed')),
+  reported_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  assigned_to TEXT NOT NULL DEFAULT '',
+  resolution_notes TEXT NOT NULL DEFAULT '',
+  cost_estimate REAL NOT NULL DEFAULT 0,
+  resolved_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_maintenance_biz ON maintenance_requests(business_id, status, created_at);
+
+CREATE TABLE IF NOT EXISTS room_seasonal_rates (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  category_id TEXT REFERENCES room_categories(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  start_date TEXT NOT NULL,
+  end_date TEXT NOT NULL,
+  multiplier REAL NOT NULL DEFAULT 1.0,
+  fixed_override_price REAL,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_room_seasonal_biz ON room_seasonal_rates(business_id, is_active, start_date, end_date);
+
+CREATE TABLE IF NOT EXISTS platform_announcements (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  message TEXT NOT NULL,
+  severity TEXT NOT NULL DEFAULT 'info' CHECK(severity IN ('info','warning','maintenance')),
+  audience TEXT NOT NULL DEFAULT 'all' CHECK(audience IN ('all','businesses','customers','riders')),
+  is_active INTEGER NOT NULL DEFAULT 1,
+  starts_at TEXT NOT NULL DEFAULT (datetime('now')),
+  ends_at TEXT,
+  created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS support_tickets (
+  id TEXT PRIMARY KEY,
+  ticket_ref TEXT NOT NULL UNIQUE,
+  business_id TEXT REFERENCES businesses(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  portal_origin TEXT NOT NULL DEFAULT 'business' CHECK(portal_origin IN ('customer','business','staff','rider')),
+  category TEXT NOT NULL DEFAULT 'general',
+  priority TEXT NOT NULL DEFAULT 'normal' CHECK(priority IN ('low','normal','high','urgent')),
+  subject TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','in_progress','waiting_user','resolved','closed')),
+  assigned_to_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  resolution_notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_biz ON support_tickets(business_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_user ON support_tickets(user_id, created_at);
+
+CREATE TABLE IF NOT EXISTS support_ticket_messages (
+  id TEXT PRIMARY KEY,
+  ticket_id TEXT NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
+  sender_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  sender_name TEXT NOT NULL,
+  sender_role TEXT NOT NULL,
+  message TEXT NOT NULL,
+  attachment_url TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_support_msgs_ticket ON support_ticket_messages(ticket_id, created_at);
+
+CREATE TABLE IF NOT EXISTS knowledge_base_articles (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  category TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  body_markdown TEXT NOT NULL,
+  audience TEXT NOT NULL DEFAULT 'all' CHECK(audience IN ('all','business','customer','rider')),
+  is_published INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+INSERT OR IGNORE INTO knowledge_base_articles (id, slug, title, category, summary, body_markdown, audience, is_published)
+VALUES
+  ('kb_onboarding_guide', 'getting-started-business-setup', 'Getting Started: Branches, Departments, Menu & Payments', 'Onboarding', 'Step-by-step setup guide for hotels, restaurants, bars and lounges on HOSPITALITY OS.', '1. Complete your business profile and branch operating hours.\n2. Configure Kitchen, Bar, Reception, and Delivery departments along with response SLAs.\n3. Add meals and drinks from the Smart Menu Catalogue and set 7-day weekly schedules.\n4. Connect your own Paystack keys and verified bank account in Payment Settings.\n5. Create individual staff accounts and assign strict role permissions.', 'business', 1),
+  ('kb_order_eta_faq', 'managing-department-orders-and-eta', 'Managing Incoming Orders, Preparation ETAs & Escalations', 'Operations', 'How Kitchen and Bar staff accept, reject or request more time cleanly without losing sales.', 'Every incoming customer or QR order starts in RECEIVED state.\n- Click ACCEPT ORDER and confirm your preparation minutes.\n- Need extra time? Click + More Time with a brief reason to automatically update the customer timeline and notification log.\n- Only reject orders with a clear reason so inventory and folios stay reconciled.', 'business', 1),
+  ('kb_rider_gps_privacy', 'rider-dispatch-and-live-gps-privacy', 'Hybrid Rider Dispatch & Live GPS Tracking Privacy Rules', 'Delivery', 'Understanding in-house vs external pool riders, browser GPS limits, and customer contact masking.', 'Live GPS runs strictly while you have an active delivery accepted and the browser/PWA tab remains active. Tracking halts automatically once marked Delivered or Cancelled, and customer phone numbers and full street addresses are masked in completed history.', 'rider', 1),
+  ('kb_customer_tracking_faq', 'tracking-orders-and-room-bookings', 'Tracking Your Food Orders, Deliveries & Hotel Bookings', 'Customers', 'How to check live kitchen status, delivery ETA, and hotel check-in details.', 'Open My Orders in the Customer Portal for real-time stage progress, prep estimates, and live map links when a rider is on the way. For Room Service, select an active confirmed or checked-in room reservation.', 'customer', 1);
 `;

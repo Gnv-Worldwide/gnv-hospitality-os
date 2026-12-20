@@ -71,6 +71,7 @@ interface SubSummary {
     bankName: string;
     accountName: string;
     accountNumber: string;
+    swiftCode: string;
     instructions: string;
     supportEmail: string;
     supportPhone: string;
@@ -78,7 +79,6 @@ interface SubSummary {
   };
   platformGateways: {
     paystack: { configuredLive: boolean; mode: string; publicKey: string };
-    flutterwave: { configuredLive: boolean; mode: string; publicKey: string };
   };
   plans: Array<{
     id: string;
@@ -115,8 +115,10 @@ export function SubscriptionManagementPanel({
   const [transferForm, setTransferForm] = useState({ senderName: '', senderBank: '', transferProofUrl: '' });
   const [pendingGatewayRef, setPendingGatewayRef] = useState<{
     paymentRef: string;
-    provider: 'paystack' | 'flutterwave';
+    provider: 'paystack';
     amount: number;
+    authorizationUrl?: string;
+    requiresExternalRedirect?: boolean;
     instructions: string;
   } | null>(null);
   const [certData, setCertData] = useState<Record<string, unknown> | null>(null);
@@ -173,7 +175,7 @@ export function SubscriptionManagementPanel({
     await load();
   };
 
-  const handleGatewayPay = async (provider: 'paystack' | 'flutterwave') => {
+  const handleGatewayPay = async (provider: 'paystack') => {
     if (!activeInvoiceId) return;
     setErr('');
     setMsg('');
@@ -191,6 +193,8 @@ export function SubscriptionManagementPanel({
       paymentRef: json.payment.paymentRef,
       provider,
       amount: json.payment.amount,
+      authorizationUrl: json.payment.authorizationUrl,
+      requiresExternalRedirect: Boolean(json.payment.requiresExternalRedirect),
       instructions: json.payment.instructions,
     });
   };
@@ -204,7 +208,7 @@ export function SubscriptionManagementPanel({
       body: JSON.stringify({
         action: 'verify_gateway',
         paymentRef: pendingGatewayRef.paymentRef,
-        confirmSandbox: simulatedSuccess,
+        confirmSandbox: simulatedSuccess && !pendingGatewayRef.requiresExternalRedirect,
         simulatedSuccess,
       }),
     });
@@ -579,6 +583,16 @@ export function SubscriptionManagementPanel({
               </div>
               <p>{pendingGatewayRef.instructions}</p>
               <div className="flex flex-wrap gap-2">
+                {pendingGatewayRef.authorizationUrl && (
+                  <a
+                    href={pendingGatewayRef.authorizationUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="rounded-xl bg-sky-600 hover:bg-sky-500 text-white px-4 py-2 font-semibold inline-flex items-center gap-1.5"
+                  >
+                    Proceed to {pendingGatewayRef.provider.toUpperCase()} Hosted Checkout
+                  </a>
+                )}
                 <button
                   type="button"
                   onClick={() => handleConfirmGatewayVerification(true)}
@@ -601,10 +615,12 @@ export function SubscriptionManagementPanel({
               <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 space-y-3">
                 <div className="text-xs font-bold flex items-center gap-2">
                   <CreditCard className="w-4 h-4 text-sky-400" />
-                  Option 1: Instant Online Card / Transfer (Paystack & Flutterwave)
+                  Option 1: Instant Online Card / Transfer (Paystack)
                 </div>
                 <p className="text-xs text-[var(--text-secondary)]">
-                  Verified automatically on the GNV server before activating your licence.
+                  Verified automatically on the GNV server before activating your licence. Proceeds settle to{' '}
+                  <strong>{platformBank.accountName}</strong> ({platformBank.bankName} • {platformBank.accountNumber} • SWIFT:{' '}
+                  <span className="font-mono">{platformBank.swiftCode}</span>).
                 </p>
                 <div className="flex flex-wrap gap-2 pt-1">
                   <button
@@ -613,13 +629,6 @@ export function SubscriptionManagementPanel({
                     className="rounded-xl bg-sky-600 hover:bg-sky-500 text-white px-4 py-2.5 text-xs font-semibold"
                   >
                     Pay with GNV Paystack
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleGatewayPay('flutterwave')}
-                    className="rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-2.5 text-xs font-semibold"
-                  >
-                    Pay with GNV Flutterwave
                   </button>
                 </div>
               </div>
@@ -642,6 +651,9 @@ export function SubscriptionManagementPanel({
                   </div>
                   <div>
                     Account Number: <strong className="font-mono text-sky-400">{platformBank.accountNumber}</strong>
+                  </div>
+                  <div>
+                    SWIFT / BIC Code: <strong className="font-mono text-emerald-400">{platformBank.swiftCode}</strong>
                   </div>
                   <div className="text-[11px] text-[var(--text-secondary)] pt-1">{platformBank.instructions}</div>
                 </div>
@@ -898,6 +910,12 @@ export function SubscriptionManagementPanel({
               <div className="flex justify-between text-sm font-bold pt-2 border-t border-[var(--border-subtle)]">
                 <span>Total Amount</span>
                 <span>{formatMoney(Number(receiptInvoice.total_amount), String(receiptInvoice.currency || 'NGN'))}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[var(--text-secondary)]">Beneficiary Bank</span>
+                <span className="font-medium">
+                  {platformBank.bankName} • {platformBank.accountNumber} (SWIFT: {platformBank.swiftCode})
+                </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-[var(--text-secondary)]">Status</span>

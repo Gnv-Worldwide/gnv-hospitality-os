@@ -1,29 +1,27 @@
-'use client';
-
 import React from 'react';
 import Link from 'next/link';
 import { ShieldCheck, Layers, WifiOff, ArrowRight, Building2, UserCheck, Users } from 'lucide-react';
 import { BusinessDirectory } from '@/components/public/BusinessDirectory';
-import { useTheme } from '@/components/ui/ThemeProvider';
+import { BrandLogo } from '@/components/ui/BrandLogo';
+import { ThemeToggleButton } from '@/components/ui/ThemeToggleButton';
+import { queryPublicBusinesses, type PublicBusinessListing } from '@/lib/domain/public-directory';
 
-export default function HomePage() {
-  const { theme, toggleTheme } = useTheme();
+export const revalidate = 30;
 
+export default async function HomePage() {
+  let initialBusinesses: PublicBusinessListing[] | undefined;
+  try {
+    initialBusinesses = await queryPublicBusinesses();
+  } catch {
+    initialBusinesses = undefined;
+  }
   return (
     <div className="min-h-screen bg-[var(--bg-app)] text-[var(--text-primary)]">
       {/* Top Navigation */}
       <header className="sticky top-0 z-30 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/85 backdrop-blur-md">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <Link href="/" className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-sky-500/20 border border-sky-400/40 flex items-center justify-center font-bold text-sky-400">
-              G
-            </div>
-            <div>
-              <span className="font-bold tracking-tight text-base">GNV HOSPITALITY</span>
-              <span className="hidden sm:inline-block ml-2 text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
-                GNV Worldwide SaaS
-              </span>
-            </div>
+          <Link href="/" className="flex items-center gap-2.5 min-w-0">
+            <BrandLogo variant="compact" size="md" priority subtitle="by GNV Worldwide" />
           </Link>
 
           <nav className="flex items-center gap-2 sm:gap-3 text-xs sm:text-sm">
@@ -42,21 +40,16 @@ export default function HomePage() {
             >
               Register Business
             </Link>
-            <button
-              type="button"
-              onClick={toggleTheme}
-              className="hidden sm:inline-flex px-2.5 py-1.5 rounded-lg border border-[var(--border-subtle)] text-xs"
-            >
-              {theme === 'dark' ? 'Light' : 'Dark'}
-            </button>
+            <ThemeToggleButton />
           </nav>
         </div>
       </header>
 
       {/* Hero + Portal Access */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 pt-10 pb-8 space-y-8">
-        <div className="rounded-3xl border border-[var(--border-subtle)] bg-gradient-to-br from-slate-900 via-[#0f172a] to-slate-950 text-white p-6 sm:p-10 shadow-2xl">
-          <div className="max-w-3xl space-y-4">
+        <div className="rounded-3xl border border-amber-400/25 bg-gradient-to-br from-[#031335] via-[#071c47] to-slate-950 text-white p-6 sm:p-10 shadow-2xl">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-8">
+          <div className="max-w-2xl space-y-4">
             <div className="inline-flex items-center gap-2 rounded-full bg-sky-500/15 border border-sky-400/30 px-3 py-1 text-xs text-sky-300 font-medium">
               <ShieldCheck className="w-3.5 h-3.5" />
               Anti-Theft Audit Trail • Recipe & Fractional Bar Inventory • Automated Shift Closing
@@ -91,6 +84,10 @@ export default function HomePage() {
                 Staff & CEO Sign In
               </Link>
             </div>
+          </div>
+          <div className="flex justify-center lg:justify-end shrink-0">
+            <BrandLogo variant="full" size="xl" priority />
+          </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mt-8 pt-6 border-t border-white/10 text-xs">
@@ -137,7 +134,7 @@ export default function HomePage() {
               <Users className="w-3.5 h-3.5" /> Create Customer Account
             </Link>
           </div>
-          <BusinessDirectory compact />
+          <BusinessDirectory compact initialBusinesses={initialBusinesses} />
         </div>
       </section>
     </div>

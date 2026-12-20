@@ -1,21 +1,72 @@
 {
   "name": "HOSPITALITY OS",
   "short_name": "HospitalityOS",
-  "description": "Multi-Tenant Hotel, Restaurant, Bar, Lounge & Club Operations Platform",
+  "description": "Multi-Tenant Hotel, Restaurant, Bar, Lounge & Club Management Platform",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
-  "background_color": "#0b1120",
-  "theme_color": "#0f172a",
-  "icons": [
+  "orientation": "any",
+  "background_color": "#031335",
+  "theme_color": "#031335",
+  "categories": ["business", "food", "finance", "productivity"],
+  "shortcuts": [
     {
-      "src": "/icons/icon-192.svg",
-      "sizes": "192x192",
-      "type": "image/svg+xml"
+      "name": "Staff Operations POS",
+      "short_name": "Staff POS",
+      "url": "/staff",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
     },
     {
-      "src": "/icons/icon-512.svg",
+      "name": "CEO / Manager Command",
+      "short_name": "CEO Portal",
+      "url": "/manager",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Central Accountant",
+      "short_name": "Accountant",
+      "url": "/accountant",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Explore Hotels & Menus",
+      "short_name": "Explore",
+      "url": "/customer",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ],
+  "icons": [
+    {
+      "src": "/icons/icon-16.png",
+      "sizes": "16x16",
+      "type": "image/png"
+    },
+    {
+      "src": "/icons/icon-32.png",
+      "sizes": "32x32",
+      "type": "image/png"
+    },
+    {
+      "src": "/icons/icon-48.png",
+      "sizes": "48x48",
+      "type": "image/png"
+    },
+    {
+      "src": "/icons/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    },
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
       "sizes": "512x512",
-      "type": "image/svg+xml"
+      "type": "image/png",
+      "purpose": "any maskable"
     }
   ]
 }

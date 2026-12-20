@@ -1,10 +1,12 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import {
   Award,
   BarChart3,
+  Bike,
   Building2,
   CheckCircle2,
   CreditCard,
@@ -12,18 +14,28 @@ import {
   FileText,
   Landmark,
   Layers,
+  LifeBuoy,
+  Mail,
   Play,
+  QrCode,
   RefreshCw,
   Search,
   Settings,
   ShieldAlert,
   ShieldCheck,
   Tag,
+  UtensilsCrossed,
   XCircle,
 } from 'lucide-react';
 import { PortalShell, NavItem } from '@/components/ui/PortalShell';
-import { HorizontalBarChart } from '@/components/ui/Charts';
+import { BrandLoadingScreen } from '@/components/ui/BrandLoadingScreen';
+import { PanelSkeleton } from '@/components/ui/PanelSkeleton';
 import { formatMoney } from '@/lib/utils/format';
+
+const HorizontalBarChart = dynamic(() => import('@/components/ui/Charts').then((m) => m.HorizontalBarChart), { loading: () => <PanelSkeleton /> });
+const EmailCommunicationCentre = dynamic(() => import('@/components/super-admin/EmailCommunicationCentre').then((m) => m.EmailCommunicationCentre), { loading: () => <PanelSkeleton /> });
+const ExternalRiderPoolPanel = dynamic(() => import('@/components/super-admin/ExternalRiderPoolPanel').then((m) => m.ExternalRiderPoolPanel), { loading: () => <PanelSkeleton /> });
+const EnterpriseGovernancePanel = dynamic(() => import('@/components/super-admin/EnterpriseGovernancePanel').then((m) => m.EnterpriseGovernancePanel), { loading: () => <PanelSkeleton /> });
 
 export default function GnvSuperAdminPage() {
   const router = useRouter();
@@ -33,6 +45,7 @@ export default function GnvSuperAdminPage() {
   const [filters, setFilters] = useState({ search: '', plan: '', status: '', paymentMethod: '', dateFrom: '', dateTo: '' });
   const [selectedBizId, setSelectedBizId] = useState<string | null>(null);
   const [bizDetail, setBizDetail] = useState<Record<string, unknown> | null>(null);
+  const [bizEmailHistory, setBizEmailHistory] = useState<Array<Record<string, unknown>>>([]);
   const [actionForm, setActionForm] = useState({
     action: 'extend',
     planCode: 'professional',
@@ -64,13 +77,52 @@ export default function GnvSuperAdminPage() {
     bankName: '',
     accountName: '',
     accountNumber: '',
+    swiftCode: '',
     instructions: '',
     supportEmail: '',
     supportPhone: '',
     defaultGraceDays: '7',
   });
+  const [gwForm, setGwForm] = useState({
+    provider: 'paystack' as const,
+    mode: 'test' as 'test' | 'live',
+    publicKey: '',
+    secretKey: '',
+    webhookSecret: '',
+  });
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
+  const [catData, setCatData] = useState<{
+    catalogue: Array<Record<string, unknown>>;
+    superCategories: Record<string, string>;
+    domainConfig: { centralQrDomain: string; updatedAt: string | null };
+    qrStats: Array<Record<string, unknown>>;
+  } | null>(null);
+  const [catSearch, setCatSearch] = useState('');
+  const [centralDomainInput, setCentralDomainInput] = useState('');
+  const [newCatItem, setNewCatItem] = useState({
+    name: '',
+    superCategory: 'nigerian_foods',
+    subCategory: 'Rice Dishes',
+    countryOfOrigin: 'Nigeria',
+    departmentType: 'kitchen',
+    meatFishType: '',
+    preparationOptions: 'Fried, Grilled, Peppered',
+    ingredients: '',
+    isAlcoholic: false,
+  });
+
+  const loadCatalogueAdmin = useCallback(async (search = '') => {
+    const qs = search ? `?q=${encodeURIComponent(search)}` : '';
+    const res = await fetch(`/api/super-admin/catalogue${qs}`);
+    if (res.ok) {
+      const json = await res.json();
+      setCatData(json);
+      if (json.domainConfig?.centralQrDomain) {
+        setCentralDomainInput(json.domainConfig.centralQrDomain);
+      }
+    }
+  }, []);
 
   const loadAll = useCallback(async () => {
     const meRes = await fetch('/api/auth/me');
@@ -103,24 +155,39 @@ export default function GnvSuperAdminPage() {
           bankName: json.platformBank.bankName || '',
           accountName: json.platformBank.accountName || '',
           accountNumber: json.platformBank.accountNumber || '',
+          swiftCode: json.platformBank.swiftCode || '',
           instructions: json.platformBank.instructions || '',
           supportEmail: json.platformBank.supportEmail || '',
           supportPhone: json.platformBank.supportPhone || '',
           defaultGraceDays: String(json.platformBank.defaultGraceDays ?? 7),
         });
       }
+      if (json.platformGateways?.paystack && !gwForm.publicKey) {
+        setGwForm((g) => ({
+          ...g,
+          mode: (json.platformGateways.paystack.mode === 'live' ? 'live' : 'test'),
+          publicKey: json.platformGateways.paystack.publicKey || '',
+        }));
+      }
     }
   }, [filters, router]);
 
   useEffect(() => {
     loadAll();
-  }, [loadAll]);
+    loadCatalogueAdmin(catSearch);
+  }, [loadAll, loadCatalogueAdmin, catSearch]);
 
   const loadBizDetail = async (id: string) => {
     setSelectedBizId(id);
-    const res = await fetch(`/api/super-admin/businesses/${id}`);
+    const [res, emailRes] = await Promise.all([
+      fetch(`/api/super-admin/businesses/${id}`),
+      fetch(`/api/super-admin/emails?businessId=${encodeURIComponent(id)}`),
+    ]);
     if (res.ok) {
       setBizDetail(await res.json());
+    }
+    if (emailRes.ok) {
+      setBizEmailHistory((await emailRes.json()).logs || []);
     }
   };
 
@@ -266,6 +333,28 @@ export default function GnvSuperAdminPage() {
     await loadAll();
   };
 
+  const handleSavePlatformGateway = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErr('');
+    setMsg('');
+    const res = await fetch('/api/super-admin/payments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'update_platform_gateway',
+        ...gwForm,
+      }),
+    });
+    const json = await res.json();
+    if (!res.ok) {
+      setErr(json.error || 'Could not verify/save GNV subscription gateway keys');
+      return;
+    }
+    setGwForm((g) => ({ ...g, secretKey: '', webhookSecret: '' }));
+    setMsg(json.validation?.message || `GNV ${gwForm.provider.toUpperCase()} subscription gateway saved & encrypted.`);
+    await loadAll();
+  };
+
   const handleRunMaintenanceSweep = async () => {
     setErr('');
     setMsg('');
@@ -283,13 +372,15 @@ export default function GnvSuperAdminPage() {
 
   if (!data) {
     return (
-      <div className="min-h-screen bg-[var(--bg-app)] flex items-center justify-center text-sm text-[var(--text-secondary)]">
-        Loading GNV Worldwide Super Admin Portal...
-      </div>
+      <BrandLoadingScreen
+        label="Loading HOSPITALITY OS Super Admin Portal..."
+        sublabel="GNV Worldwide Platform Governance & Licensing"
+      />
     );
   }
 
   const kpis = data.kpis as Record<string, number>;
+  const businessOwnedVolume = (data.businessOwnedVolume || {}) as Record<string, number | string>;
   const businesses = (data.businesses || []) as Array<Record<string, unknown>>;
   const payments = (data.payments || []) as Array<Record<string, unknown>>;
   const pendingTransfers = (data.pendingTransfers || []) as Array<Record<string, unknown>>;
@@ -303,9 +394,13 @@ export default function GnvSuperAdminPage() {
   const navItems: NavItem[] = [
     { id: 'overview', label: 'Overview & Revenue', icon: <BarChart3 className="w-4 h-4" /> },
     { id: 'businesses', label: 'Hospitality Businesses', icon: <Building2 className="w-4 h-4" />, badge: kpis.totalBusinesses },
+    { id: 'emails', label: 'Email Communication Centre', icon: <Mail className="w-4 h-4" /> },
     { id: 'transfers', label: 'Payments & Transfers', icon: <CreditCard className="w-4 h-4" />, badge: kpis.pendingTransfersCount },
     { id: 'plans', label: 'Plans & Promo Offers', icon: <Layers className="w-4 h-4" /> },
     { id: 'licences', label: 'GNV Licences', icon: <Award className="w-4 h-4" /> },
+    { id: 'rider-pool', label: 'External Rider Pool', icon: <Bike className="w-4 h-4" /> },
+    { id: 'enterprise-gov', label: 'Support, KB & Marketplace', icon: <LifeBuoy className="w-4 h-4" /> },
+    { id: 'catalogue', label: 'Catalogue & QR Domain', icon: <UtensilsCrossed className="w-4 h-4" /> },
     { id: 'settings', label: 'GNV Settings & Audit', icon: <Settings className="w-4 h-4" /> },
   ];
 
@@ -372,6 +467,56 @@ export default function GnvSuperAdminPage() {
                   <div className="text-[11px] text-[var(--text-secondary)] mt-0.5">{sub}</div>
                 </div>
               ))}
+            </div>
+
+            <div className="rounded-2xl border border-amber-500/30 bg-amber-500/5 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-amber-300">
+                    Aggregate Business-Owned Customer Transaction Volume (Not GNV Revenue)
+                  </h3>
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    Direct settlements belonging exclusively to registered hotels, restaurants &amp; bars. GNV earns ₦0 commission on business customer sales.
+                  </p>
+                </div>
+                <span className="rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                  GNV Share: {formatMoney(Number(businessOwnedVolume.gnvRevenueShare || 0), 'NGN')} (Subscriptions Only)
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                <div className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3">
+                  <div className="text-[11px] text-[var(--text-secondary)]">Total Business Customer Volume</div>
+                  <div className="text-base font-bold tabular-nums mt-0.5">
+                    {formatMoney(Number(businessOwnedVolume.totalBusinessCustomerSales || 0), 'NGN')}
+                  </div>
+                  <div className="text-[10px] text-[var(--text-secondary)]">
+                    {Number(businessOwnedVolume.completedTransactionsCount || 0)} settled tx across {Number(businessOwnedVolume.transactingBusinessesCount || 0)} biz
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3">
+                  <div className="text-[11px] text-[var(--text-secondary)]">Accommodation Settlements</div>
+                  <div className="text-base font-bold tabular-nums mt-0.5">
+                    {formatMoney(Number(businessOwnedVolume.accommodationVolume || 0), 'NGN')}
+                  </div>
+                  <div className="text-[10px] text-[var(--text-secondary)]">Paid directly to hotels</div>
+                </div>
+                <div className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3">
+                  <div className="text-[11px] text-[var(--text-secondary)]">Food, Bar &amp; Service Volume</div>
+                  <div className="text-base font-bold tabular-nums mt-0.5">
+                    {formatMoney(Number(businessOwnedVolume.ordersAndServicesVolume || 0), 'NGN')}
+                  </div>
+                  <div className="text-[10px] text-[var(--text-secondary)]">Paid directly to outlets</div>
+                </div>
+                <div className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3">
+                  <div className="text-[11px] text-[var(--text-secondary)]">By Business Rail (Paystack / Direct)</div>
+                  <div className="text-[11px] font-semibold tabular-nums mt-1">
+                    Paystack: {formatMoney(Number(businessOwnedVolume.paystackBusinessVolume || 0), 'NGN')}
+                  </div>
+                  <div className="text-[10px] text-[var(--text-secondary)]">
+                    Bank/POS/Cash: {formatMoney(Number(businessOwnedVolume.directBankPosCashVolume || 0), 'NGN')}
+                  </div>
+                </div>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -613,10 +758,38 @@ export default function GnvSuperAdminPage() {
                     Apply & Audit
                   </button>
                 </form>
+
+                <div className="pt-3 border-t border-[var(--border-subtle)] space-y-2">
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <Mail className="w-3.5 h-3.5 text-sky-400" /> Business Email Communication History ({bizEmailHistory.length})
+                  </div>
+                  {bizEmailHistory.length === 0 ? (
+                    <div className="text-[var(--text-secondary)]">No emails logged for this business yet.</div>
+                  ) : (
+                    <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                      {bizEmailHistory.map((el) => (
+                        <div key={String(el.id)} className="rounded-lg bg-[var(--bg-elevated)]/60 px-3 py-2 flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-medium truncate">{String(el.subject)}</div>
+                            <div className="text-[10px] text-[var(--text-secondary)]">
+                              {String(el.category)} • {String(el.recipient_email)} • {new Date(String(el.created_at)).toLocaleString()}
+                            </div>
+                          </div>
+                          <span className="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-400 uppercase text-[10px] font-bold shrink-0">
+                            {String(el.status)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>
         )}
+
+        {/* EMAIL COMMUNICATION CENTRE */}
+        {activeTab === 'emails' && <EmailCommunicationCentre />}
 
         {/* BANK TRANSFERS & SUBSCRIPTION PAYMENTS */}
         {activeTab === 'transfers' && (
@@ -865,6 +1038,218 @@ export default function GnvSuperAdminPage() {
           </div>
         )}
 
+        {/* GLOBAL FOOD CATALOGUE & CENTRAL QR DOMAIN */}
+        {activeTab === 'catalogue' && catData && (
+          <div className="space-y-6 text-xs">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setErr('');
+                  setMsg('');
+                  const res = await fetch('/api/super-admin/catalogue', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: 'update_central_domain', centralQrDomain: centralDomainInput }),
+                  });
+                  const json = await res.json();
+                  if (!res.ok) {
+                    setErr(json.error || 'Could not update Central QR Domain');
+                    return;
+                  }
+                  setMsg(`Updated Central HOSPITALITY OS QR Domain to ${json.domainConfig?.centralQrDomain || 'request origin fallback'}`);
+                  loadCatalogueAdmin(catSearch);
+                }}
+                className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3"
+              >
+                <h3 className="text-sm font-bold flex items-center gap-2">
+                  <QrCode className="w-4 h-4 text-sky-400" />
+                  Central HOSPITALITY OS QR Routing Domain
+                </h3>
+                <p className="text-[var(--text-secondary)]">
+                  All newly generated table and room QR codes encode this central platform base URL (unless a business sets an approved custom domain). Leave empty to dynamically use the deployed request origin.
+                </p>
+                <input
+                  placeholder="https://hospitalityos.ng"
+                  value={centralDomainInput}
+                  onChange={(e) => setCentralDomainInput(e.target.value)}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 font-mono"
+                />
+                <button type="submit" className="rounded-xl bg-sky-600 text-white px-4 py-2 font-semibold">
+                  Save Central QR Domain
+                </button>
+              </form>
+
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto space-y-2">
+                <h3 className="text-sm font-bold">Multi-Business QR & Domain Telemetry</h3>
+                <table className="w-full text-left">
+                  <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
+                    <tr>
+                      <th className="py-1.5 pr-2">Business</th>
+                      <th className="py-1.5 pr-2">Table / Room QRs</th>
+                      <th className="py-1.5 pr-2">QR Orders</th>
+                      <th className="py-1.5">White-Label Domain</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-subtle)]">
+                    {catData.qrStats.map((qs) => (
+                      <tr key={String(qs.id)}>
+                        <td className="py-1.5 pr-2 font-semibold">{String(qs.name)}</td>
+                        <td className="py-1.5 pr-2 tabular-nums">
+                          {String(qs.table_qrs || 0)} tables • {String(qs.room_qrs || 0)} rooms
+                        </td>
+                        <td className="py-1.5 pr-2 tabular-nums text-emerald-400 font-semibold">{String(qs.qr_orders || 0)}</td>
+                        <td className="py-1.5 font-mono text-[11px]">{String(qs.custom_domain || `/b/${qs.slug}`)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <div className="lg:col-span-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold">GNV Global Food & Drinks Catalogue ({catData.catalogue.length})</h3>
+                  <input
+                    placeholder="Filter global catalogue..."
+                    value={catSearch}
+                    onChange={(e) => setCatSearch(e.target.value)}
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-1.5"
+                  />
+                </div>
+                <div className="max-h-[420px] overflow-y-auto divide-y divide-[var(--border-subtle)] pr-1">
+                  {catData.catalogue.map((c) => (
+                    <div key={String(c.id)} className="py-2 flex items-center justify-between gap-2">
+                      <div>
+                        <div className="font-semibold">
+                          {String(c.name)}{' '}
+                          <span className="text-[10px] text-sky-400 font-normal">
+                            ({String(c.subCategory || '')} • {String(c.countryOfOrigin || '')})
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-[var(--text-secondary)]">
+                          {String(c.superCategory || '')} • {String(c.departmentType || '')}
+                          {c.meatFishType ? ` • ${String(c.meatFishType)}` : ''}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await fetch('/api/super-admin/catalogue', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                              id: c.id,
+                              name: c.name,
+                              superCategory: c.superCategory,
+                              subCategory: c.subCategory,
+                              countryOfOrigin: c.countryOfOrigin,
+                              departmentType: c.departmentType,
+                              isActive: !Boolean(c.isActive),
+                            }),
+                          });
+                          loadCatalogueAdmin(catSearch);
+                        }}
+                        className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${
+                          Boolean(c.isActive) ? 'bg-emerald-500/15 text-emerald-400' : 'bg-rose-500/15 text-rose-400'
+                        }`}
+                      >
+                        {Boolean(c.isActive) ? 'Active' : 'Disabled'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setErr('');
+                  setMsg('');
+                  const res = await fetch('/api/super-admin/catalogue', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(newCatItem),
+                  });
+                  const json = await res.json();
+                  if (!res.ok) {
+                    setErr(json.error || 'Could not add catalogue item');
+                    return;
+                  }
+                  setMsg(`Added "${newCatItem.name}" to GNV Global Catalogue.`);
+                  setNewCatItem((n) => ({ ...n, name: '', meatFishType: '', ingredients: '' }));
+                  loadCatalogueAdmin(catSearch);
+                }}
+                className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 h-fit"
+              >
+                <h3 className="text-sm font-bold">Add Global Catalogue Meal / Drink</h3>
+                <input
+                  required
+                  placeholder="Item Name (e.g. Ofe Aku / Banga)"
+                  value={newCatItem.name}
+                  onChange={(e) => setNewCatItem((n) => ({ ...n, name: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                />
+                <select
+                  value={newCatItem.superCategory}
+                  onChange={(e) => setNewCatItem((n) => ({ ...n, superCategory: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                >
+                  {Object.entries(catData.superCategories).map(([k, v]) => (
+                    <option key={k} value={k}>{v}</option>
+                  ))}
+                </select>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    placeholder="Sub-category"
+                    value={newCatItem.subCategory}
+                    onChange={(e) => setNewCatItem((n) => ({ ...n, subCategory: e.target.value }))}
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                  />
+                  <input
+                    placeholder="Country"
+                    value={newCatItem.countryOfOrigin}
+                    onChange={(e) => setNewCatItem((n) => ({ ...n, countryOfOrigin: e.target.value }))}
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <select
+                    value={newCatItem.departmentType}
+                    onChange={(e) => setNewCatItem((n) => ({ ...n, departmentType: e.target.value }))}
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                  >
+                    <option value="kitchen">Kitchen</option>
+                    <option value="bar">Bar</option>
+                  </select>
+                  <input
+                    placeholder="Meat / Fish Type"
+                    value={newCatItem.meatFishType}
+                    onChange={(e) => setNewCatItem((n) => ({ ...n, meatFishType: e.target.value }))}
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                  />
+                </div>
+                <input
+                  placeholder="Ingredients (comma-separated)"
+                  value={newCatItem.ingredients}
+                  onChange={(e) => setNewCatItem((n) => ({ ...n, ingredients: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                />
+                <input
+                  placeholder="Preparations (Fried, Grilled...)"
+                  value={newCatItem.preparationOptions}
+                  onChange={(e) => setNewCatItem((n) => ({ ...n, preparationOptions: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                />
+                <button type="submit" className="w-full rounded-xl bg-sky-600 text-white py-2 font-semibold">
+                  Publish to Global Catalogue
+                </button>
+              </form>
+            </div>
+          </div>
+        )}
+
         {/* PLATFORM SETTINGS & AUDIT LOGS */}
         {activeTab === 'settings' && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 text-xs">
@@ -877,10 +1262,24 @@ export default function GnvSuperAdminPage() {
                 Shown to hospitality businesses paying annual GNV subscription invoices via Bank Transfer. Separate from business customer payments.
               </p>
               <input placeholder="Company Name" value={bankForm.companyName} onChange={(e) => setBankForm((f) => ({ ...f, companyName: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
-              <input required placeholder="Bank Name" value={bankForm.bankName} onChange={(e) => setBankForm((f) => ({ ...f, bankName: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              <div className="grid grid-cols-2 gap-2">
+                <input required placeholder="Bank Name" value={bankForm.bankName} onChange={(e) => setBankForm((f) => ({ ...f, bankName: e.target.value }))} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+                <input placeholder="SWIFT / BIC Code" value={bankForm.swiftCode} onChange={(e) => setBankForm((f) => ({ ...f, swiftCode: e.target.value.toUpperCase() }))} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 uppercase font-mono" />
+              </div>
               <div className="grid grid-cols-2 gap-2">
                 <input required placeholder="Account Name" value={bankForm.accountName} onChange={(e) => setBankForm((f) => ({ ...f, accountName: e.target.value }))} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
-                <input required placeholder="Account Number" value={bankForm.accountNumber} onChange={(e) => setBankForm((f) => ({ ...f, accountNumber: e.target.value }))} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+                <input required placeholder="Account Number" value={bankForm.accountNumber} onChange={(e) => setBankForm((f) => ({ ...f, accountNumber: e.target.value }))} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 font-mono" />
+              </div>
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3 space-y-1 text-[11px]">
+                <div className="font-semibold text-sky-400">GNV Paystack Subscription Settlement</div>
+                <div>
+                  Paystack Mode: <strong className="uppercase">{String((data.platformGateways as Record<string, Record<string, unknown>>)?.paystack?.mode || 'test')}</strong>{' '}
+                  • Public: <span className="font-mono">{String((data.platformGateways as Record<string, Record<string, unknown>>)?.paystack?.publicKey || 'Not set')}</span>{' '}
+                  • Secret: <strong>{String((data.platformGateways as Record<string, Record<string, unknown>>)?.paystack?.secretMask || 'Not configured')}</strong>
+                </div>
+                <div className="text-[var(--text-secondary)]">
+                  Ensure your Paystack merchant dashboard has UBA <strong>{bankForm.accountNumber || '1032106454'}</strong> ({bankForm.accountName || 'GNV WORLDWIDE LIMITED'}) set as your payout settlement account.
+                </div>
               </div>
               <textarea rows={2} placeholder="Transfer instructions" value={bankForm.instructions} onChange={(e) => setBankForm((f) => ({ ...f, instructions: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
               <div className="grid grid-cols-3 gap-2">
@@ -893,7 +1292,77 @@ export default function GnvSuperAdminPage() {
               </button>
             </form>
 
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">
+            <form onSubmit={handleSavePlatformGateway} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 h-fit">
+              <h3 className="text-sm font-bold flex items-center gap-2">
+                <CreditCard className="w-4 h-4 text-emerald-400" />
+                GNV Subscription Gateway Keys (Paystack Only)
+              </h3>
+              <p className="text-[var(--text-secondary)]">
+                Configure GNV Worldwide&apos;s Paystack merchant keys exclusively for hotel/restaurant annual plan subscriptions. Encrypted at rest (AES-256-GCM) and never shared with tenant hotels or returned to frontend browsers.
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  value={gwForm.provider}
+                  disabled
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 opacity-90"
+                >
+                  <option value="paystack">Paystack (Subscriptions Only)</option>
+                </select>
+                <select
+                  value={gwForm.mode}
+                  onChange={(e) => setGwForm((g) => ({ ...g, mode: e.target.value === 'live' ? 'live' : 'test' }))}
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                >
+                  <option value="test">Test Mode (Sandbox)</option>
+                  <option value="live">Live Mode (Production)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] text-[var(--text-secondary)] mb-1">
+                  Paystack Public Key (pk_test_... / pk_live_...)
+                </label>
+                <input
+                  required
+                  placeholder="pk_test_..."
+                  value={gwForm.publicKey}
+                  onChange={(e) => setGwForm((g) => ({ ...g, publicKey: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[var(--text-secondary)] mb-1">
+                  Paystack Secret Key (sk_test_... / sk_live_...)
+                </label>
+                <input
+                  type="password"
+                  placeholder={
+                    (data.platformGateways as Record<string, Record<string, unknown>>)?.paystack?.hasSecretKey
+                      ? `Saved (${String((data.platformGateways as Record<string, Record<string, unknown>>)?.paystack?.secretMask)}) — enter new secret to rotate`
+                      : 'sk_test_...'
+                  }
+                  value={gwForm.secretKey}
+                  onChange={(e) => setGwForm((g) => ({ ...g, secretKey: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[var(--text-secondary)] mb-1">
+                  Webhook Secret (Optional — defaults to Secret Key)
+                </label>
+                <input
+                  type="password"
+                  placeholder="Optional dedicated webhook secret"
+                  value={gwForm.webhookSecret}
+                  onChange={(e) => setGwForm((g) => ({ ...g, webhookSecret: e.target.value }))}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 font-mono"
+                />
+              </div>
+              <button type="submit" className="w-full rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white py-2.5 font-semibold">
+                Verify &amp; Save Subscription Gateway Keys
+              </button>
+            </form>
+
+            <div className="lg:col-span-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">
               <h3 className="text-sm font-bold flex items-center gap-2">
                 <ShieldAlert className="w-4 h-4 text-emerald-400" />
                 GNV Administrative Audit Logs
@@ -914,6 +1383,12 @@ export default function GnvSuperAdminPage() {
             </div>
           </div>
         )}
+
+        {/* EXTERNAL SHARED RIDER POOL */}
+        {activeTab === 'rider-pool' && <ExternalRiderPoolPanel />}
+
+        {/* SUPPORT, KNOWLEDGE BASE & MARKETPLACE GOVERNANCE */}
+        {activeTab === 'enterprise-gov' && <EnterpriseGovernancePanel />}
       </div>
     </PortalShell>
   );

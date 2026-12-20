@@ -7,7 +7,6 @@ import { GatewayConfigRow, GatewayProviderId, getPaymentGatewayAdapter } from '.
 
 export type PaymentMethodKey =
   | 'paystack'
-  | 'flutterwave'
   | 'bank_transfer'
   | 'virtual_account'
   | 'cash'
@@ -20,7 +19,6 @@ export const ALL_PAYMENT_METHODS: Array<{
   defaultEnabled: boolean;
 }> = [
   { key: 'paystack', defaultDisplayName: 'Paystack Online (Card / Transfer)', defaultEnabled: true },
-  { key: 'flutterwave', defaultDisplayName: 'Flutterwave Online', defaultEnabled: true },
   { key: 'bank_transfer', defaultDisplayName: 'Direct Bank Transfer', defaultEnabled: true },
   { key: 'virtual_account', defaultDisplayName: 'Dedicated Virtual Bank Account', defaultEnabled: false },
   { key: 'pos_card', defaultDisplayName: 'POS / Card Terminal', defaultEnabled: true },
@@ -117,27 +115,18 @@ export async function getPublicCheckoutPaymentConfig(db: DbClient, businessId: s
     .all(businessId)) as Array<Record<string, unknown>>;
 
   const paystackCfg = providerConfigs.find((p) => p.provider === 'paystack');
-  const flwCfg = providerConfigs.find((p) => p.provider === 'flutterwave');
 
-  const methods = methodRows.map((m) => ({
-    key: m.method_key as PaymentMethodKey,
-    enabled:
-      Number(m.is_enabled) === 1 &&
-      (m.method_key !== 'bank_transfer' || bankAccounts.length > 0),
-    displayName: m.display_name,
-    mode:
-      m.method_key === 'paystack'
-        ? paystackCfg?.mode || 'test'
-        : m.method_key === 'flutterwave'
-          ? flwCfg?.mode || 'test'
-          : undefined,
-    publicKey:
-      m.method_key === 'paystack'
-        ? paystackCfg?.public_key || ''
-        : m.method_key === 'flutterwave'
-          ? flwCfg?.public_key || ''
-          : undefined,
-  }));
+  const methods = methodRows
+    .filter((m) => m.method_key !== 'flutterwave')
+    .map((m) => ({
+      key: m.method_key as PaymentMethodKey,
+      enabled:
+        Number(m.is_enabled) === 1 &&
+        (m.method_key !== 'bank_transfer' || bankAccounts.length > 0),
+      displayName: m.display_name,
+      mode: m.method_key === 'paystack' ? paystackCfg?.mode || 'test' : undefined,
+      publicKey: m.method_key === 'paystack' ? paystackCfg?.public_key || '' : undefined,
+    }));
 
   return {
     business: biz,
@@ -146,7 +135,7 @@ export async function getPublicCheckoutPaymentConfig(db: DbClient, businessId: s
     defaultBankAccount: bankAccounts.find((b) => Number(b.is_default) === 1) || bankAccounts[0] || null,
     supportsVirtualAccount:
       methods.some((m) => m.key === 'virtual_account' && m.enabled) ||
-      Boolean(paystackCfg?.supports_virtual_accounts || flwCfg?.supports_virtual_accounts),
+      Boolean(paystackCfg?.supports_virtual_accounts),
   };
 }
 
@@ -161,7 +150,7 @@ export async function getManagerPaymentSettings(db: DbClient, businessId: string
     .prepare(`SELECT * FROM payment_provider_configs WHERE business_id = ?`)
     .all(businessId)) as unknown as GatewayConfigRow[];
 
-  const gateways = (['paystack', 'flutterwave'] as GatewayProviderId[]).map((provider) => {
+  const gateways = (['paystack'] as GatewayProviderId[]).map((provider) => {
     const row = gwRaw.find((r) => r.provider === provider);
     const decSecret = decryptSecret(row?.secret_key_encrypted);
     const decEnc = decryptSecret(row?.encryption_key_encrypted);
@@ -195,9 +184,11 @@ export async function getManagerPaymentSettings(db: DbClient, businessId: string
     )
     .all(businessId);
 
-  const methods = await db
-    .prepare(`SELECT * FROM business_payment_methods WHERE business_id = ? ORDER BY method_key ASC`)
-    .all(businessId);
+  const methods = (
+    await db
+      .prepare(`SELECT * FROM business_payment_methods WHERE business_id = ? AND method_key != 'flutterwave' ORDER BY method_key ASC`)
+      .all(businessId)
+  );
 
   const pendingTransfers = await db
     .prepare(
@@ -241,7 +232,6 @@ export async function getManagerPaymentSettings(db: DbClient, businessId: string
     .prepare(
       `SELECT
          COALESCE(SUM(CASE WHEN payment_method = 'paystack' AND payment_type IN ('payment','deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS paystack_total,
-         COALESCE(SUM(CASE WHEN payment_method = 'flutterwave' AND payment_type IN ('payment','deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS flutterwave_total,
          COALESCE(SUM(CASE WHEN payment_method = 'bank_transfer' AND payment_type IN ('payment','deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS bank_transfer_total,
          COALESCE(SUM(CASE WHEN payment_method = 'virtual_account' AND payment_type IN ('payment','deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS virtual_account_total,
          COALESCE(SUM(CASE WHEN payment_method = 'pos_card' AND payment_type IN ('payment','deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS pos_total,

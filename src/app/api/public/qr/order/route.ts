@@ -3,10 +3,15 @@ import { getDb, withTransaction } from '@/lib/db/client';
 import { getCurrentSession } from '@/lib/auth/session';
 import { createAndRouteOrder } from '@/lib/domain/orders';
 import { initializePaymentWithProvider } from '@/lib/payments/providers';
+import { checkRateLimit } from '@/lib/utils/rate-limit';
 import { generateRef, handleApiError } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
   try {
+    const ip = req.headers.get('x-forwarded-for') || 'local';
+    if (!checkRateLimit(`qrorder:${ip}`, 60, 60_000).allowed) {
+      return NextResponse.json({ error: 'Too many order attempts. Please wait a moment.' }, { status: 429 });
+    }
     const body = await req.json();
     const qrToken = String(body.qrToken || '').trim();
     if (!qrToken) {
@@ -40,14 +45,24 @@ export async function POST(req: NextRequest) {
 
     const session = await getCurrentSession(req);
     const guestName = String(body.guestName || session?.fullName || `${targetType === 'table' ? 'Table' : 'Room'} ${targetRow.label} Guest`).trim();
-    const paymentMethod = (body.paymentMethod || 'cash') as
+    const rawPaymentMethod = String(body.paymentMethod || 'cash');
+    if (rawPaymentMethod === 'flutterwave') {
+      return NextResponse.json(
+        { error: 'Flutterwave is no longer supported. Please select Paystack or pay at the business.' },
+        { status: 400 }
+      );
+    }
+    const paymentMethod = rawPaymentMethod as
       | 'cash'
       | 'pos_card'
       | 'bank_transfer'
       | 'paystack'
-      | 'flutterwave'
       | 'online';
-    const payNow = body.payNow === true && paymentMethod !== 'cash';
+    const isOnlineGateway = paymentMethod === 'paystack' || paymentMethod === 'online';
+    const gatewayProvider = 'paystack';
+    const gatewayRef = isOnlineGateway ? generateRef('GW') : '';
+    // Online gateways (Paystack) must NEVER mark an order PAID before verified gateway settlement
+    const payNow = body.payNow === true && paymentMethod !== 'cash' && !isOnlineGateway;
 
     const biz = (await db.prepare(`SELECT currency FROM businesses WHERE id = ?`).get(targetRow.business_id)) as {
       currency: string;
@@ -66,6 +81,9 @@ export async function POST(req: NextRequest) {
         tableOrRoomLabel:
           targetType === 'table' ? `Table ${targetRow!.label} (QR)` : `Room ${targetRow!.label} (QR)`,
         specialInstructions: String(body.specialInstructions || ''),
+        paymentChoice: isOnlineGateway ? `online_${gatewayProvider}` : 'pay_at_business',
+        gatewayRef,
+        gatewayProvider: isOnlineGateway ? gatewayProvider : '',
         items: body.items || [],
         createdByUserId: session?.userId ?? null,
         createdByName: guestName,
@@ -105,16 +123,34 @@ export async function POST(req: NextRequest) {
       return created;
     });
 
+    const appBase = (process.env.NEXT_PUBLIC_APP_URL || '').trim().replace(/\/$/, '') || req.nextUrl.origin;
+    const effectiveRef = gatewayRef || generateRef('GW');
     const paymentGateway = await initializePaymentWithProvider(db, {
       businessId: targetRow.business_id,
-      provider: paymentMethod === 'online' ? 'paystack' : (paymentMethod as 'paystack' | 'flutterwave' | 'cash' | 'pos_card' | 'bank_transfer'),
+      provider: isOnlineGateway ? gatewayProvider : (paymentMethod as 'cash' | 'pos_card' | 'bank_transfer'),
       amount: result.totalAmount,
       currency: biz?.currency || 'NGN',
       customerEmail: session?.email || 'qr-guest@hospitality.local',
-      reference: generateRef('GW'),
+      reference: effectiveRef,
+      scope: 'business_customer',
+      metadata: {
+        scope: 'business_customer',
+        businessId: targetRow.business_id,
+        orderId: result.orderId,
+        folioId: result.folioId,
+      },
+      callbackUrl: `${appBase}/qr/${encodeURIComponent(qrToken)}?gatewayRef=${encodeURIComponent(effectiveRef)}`,
+      requestedMode: body.requestedMode === 'live' ? 'live' : undefined,
     });
 
-    return NextResponse.json({ ...result, paymentGateway }, { status: 201 });
+    return NextResponse.json(
+      {
+        ...result,
+        requiresPaymentVerification: isOnlineGateway && result.totalAmount > 0,
+        paymentGateway,
+      },
+      { status: 201 }
+    );
   } catch (err) {
     return handleApiError(err);
   }

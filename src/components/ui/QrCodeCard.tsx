@@ -8,20 +8,23 @@ export function QrCodeCard({
   title,
   subtitle,
   qrToken,
+  baseUrl,
 }: {
   title: string;
   subtitle: string;
   qrToken: string;
+  baseUrl?: string | null;
 }) {
   const [dataUrl, setDataUrl] = useState<string>('');
   const [scanUrl, setScanUrl] = useState<string>('');
 
   useEffect(() => {
-    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    const cleanBase = baseUrl ? baseUrl.replace(/\/+$/, '') : '';
+    const origin = cleanBase || (typeof window !== 'undefined' ? window.location.origin : '');
     const url = `${origin}/q/${qrToken}`;
     setScanUrl(url);
     QRCode.toDataURL(url, { width: 220, margin: 2 }).then(setDataUrl).catch(() => undefined);
-  }, [qrToken]);
+  }, [qrToken, baseUrl]);
 
   const printQr = () => {
     const w = window.open('', '_blank', 'width=420,height=520');

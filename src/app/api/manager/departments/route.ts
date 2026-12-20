@@ -113,7 +113,10 @@ export async function PATCH(req: NextRequest) {
            description = COALESCE(?, description),
            custodian_user_id = COALESCE(?, custodian_user_id),
            is_active = COALESCE(?, is_active),
-           config_json = COALESCE(?, config_json)
+           config_json = COALESCE(?, config_json),
+           default_prep_minutes = COALESCE(?, default_prep_minutes),
+           response_sla_minutes = COALESCE(?, response_sla_minutes),
+           notification_sound_enabled = COALESCE(?, notification_sound_enabled)
          WHERE id = ? AND business_id = ?`
       )
       .run(
@@ -123,6 +126,9 @@ export async function PATCH(req: NextRequest) {
         body.custodianUserId !== undefined ? body.custodianUserId : null,
         body.isActive !== undefined ? (body.isActive ? 1 : 0) : null,
         body.config ? JSON.stringify(body.config) : null,
+        body.defaultPrepMinutes !== undefined ? Math.max(1, Math.round(Number(body.defaultPrepMinutes))) : null,
+        body.responseSlaMinutes !== undefined ? Math.max(1, Math.round(Number(body.responseSlaMinutes))) : null,
+        body.notificationSoundEnabled !== undefined ? (body.notificationSoundEnabled ? 1 : 0) : null,
         id,
         session.businessId
       );

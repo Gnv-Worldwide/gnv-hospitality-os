@@ -5,6 +5,16 @@ import { createNotification, notifyDepartmentStaff, notifyManagement, recordAudi
 import { getOrCreateOpenShift } from './shifts';
 import { findOpenCashierSessionId } from './cashier';
 import { addChargeToFolio, getOrCreateCustomerFolio, recalculateFolioTotals } from './folios';
+import {
+  getBusinessGuestRegistrationConfig,
+  maskIdNumber,
+  saveGuestIdDocumentToPrivateStorage,
+} from './guest-registration';
+import {
+  evaluateDocumentExpiry,
+  validateNinFormat,
+} from './guest-registration-types';
+import { encryptSecret } from '@/lib/auth/crypto';
 import { emitBusinessEvent } from '@/lib/events/bus';
 
 export function computeNights(checkInDate: string, checkOutDate: string): number {
@@ -60,7 +70,7 @@ export async function createReservation(
     checkInDate: string;
     checkOutDate: string;
     depositAmount?: number;
-    paymentMethod?: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'flutterwave' | 'online';
+    paymentMethod?: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'online';
     source?: 'online' | 'walk_in' | 'offline_sync';
     immediateCheckIn?: boolean;
     createdByUserId?: string | null;
@@ -88,8 +98,9 @@ export async function createReservation(
     }
   }
 
+  const lockClause = db.dialect === 'postgres' ? ' FOR UPDATE' : '';
   const room = (await db
-    .prepare(`SELECT * FROM rooms WHERE id = ? AND business_id = ? AND is_active = 1`)
+    .prepare(`SELECT * FROM rooms WHERE id = ? AND business_id = ? AND is_active = 1${lockClause}`)
     .get(params.roomId, params.businessId)) as
     | { id: string; branch_id: string; room_number: string; price_per_night: number; status: string }
     | undefined;
@@ -252,7 +263,9 @@ export async function createReservation(
         type: 'payment',
         businessId: params.businessId,
         branchId: room.branch_id,
+        departmentId: receptionDept.id,
         departmentName: receptionDept.name,
+        customerId: params.customerId ?? undefined,
         reference: receiptNum,
         amount: amountPaid,
         summary: `Room ${room.room_number} payment (${amountPaid}) recorded by ${params.createdByName || params.guestName}`,
@@ -260,6 +273,19 @@ export async function createReservation(
       });
     }
   }
+
+  emitBusinessEvent({
+    type: 'reservation',
+    businessId: params.businessId,
+    branchId: room.branch_id,
+    departmentId: receptionDept?.id,
+    departmentName: receptionDept?.name || 'Front Desk & Reception',
+    customerId: params.customerId ?? undefined,
+    reference: bookingRef,
+    amount: totalAmount,
+    summary: `Reservation ${bookingRef} for Room ${room.room_number} (${initialStatus})`,
+    timestamp: new Date().toISOString(),
+  });
 
   if (receptionDept) {
     await notifyDepartmentStaff(db, params.businessId, receptionDept.id, {
@@ -334,7 +360,15 @@ export async function performReservationAction(
     actorName: string;
     newCheckOutDate?: string;
     paymentAmount?: number;
-    paymentMethod?: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'flutterwave' | 'online';
+    paymentMethod?: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'online';
+    idDetails?: {
+      idType?: string;
+      idNumber?: string;
+      idIssuingCountry?: string;
+      idExpiryDate?: string;
+      idDocumentDataUrl?: string;
+      privacyConsent?: boolean;
+    };
   }
 ): Promise<{ status: string; balanceDue: number; totalAmount: number }> {
   const res = (await db
@@ -360,6 +394,147 @@ export async function performReservationAction(
     if (status !== 'confirmed' && status !== 'pending') {
       throw new DomainError(`Cannot check in reservation in "${status}" status`, 409);
     }
+
+    const regConfig = await getBusinessGuestRegistrationConfig(db, params.businessId);
+    const existingReg = (await db
+      .prepare(
+        `SELECT id, id_type, id_number_masked, id_expiry_date, id_expiry_status, id_document_storage_path
+         FROM guest_registrations
+         WHERE reservation_id = ? AND business_id = ?`
+      )
+      .get(params.reservationId, params.businessId)) as
+      | {
+          id: string;
+          id_type: string;
+          id_number_masked: string;
+          id_expiry_date: string;
+          id_expiry_status: string;
+          id_document_storage_path: string;
+        }
+      | undefined;
+
+    if (params.idDetails?.idType && params.idDetails?.idNumber) {
+      const idType = String(params.idDetails.idType).trim();
+      let idNumber = String(params.idDetails.idNumber).trim();
+      if (idType === 'nin') {
+        const ninCheck = validateNinFormat(idNumber);
+        if (!ninCheck.valid) {
+          throw new DomainError(ninCheck.error || 'Invalid Nigerian NIN format.', 400, 'INVALID_NIN');
+        }
+        idNumber = ninCheck.normalized;
+      }
+
+      const idExpiryDateRaw = String(params.idDetails.idExpiryDate || '').trim();
+      const expiryEval =
+        idType === 'nin'
+          ? { status: 'not_provided' as const, label: 'Not applicable', warning: undefined }
+          : evaluateDocumentExpiry(
+              idExpiryDateRaw,
+              String(res.check_in_date || '').slice(0, 10)
+            );
+      if (expiryEval.status === 'invalid_date') {
+        throw new DomainError(expiryEval.warning || 'Invalid document expiry date', 400, 'INVALID_ID_EXPIRY');
+      }
+      if (
+        (expiryEval.status === 'expired' || expiryEval.status === 'expiring_before_checkin') &&
+        (regConfig.expiredDocumentPolicy === 'block_checkin' ||
+          regConfig.expiredDocumentPolicy === 'block_booking')
+      ) {
+        throw new DomainError(
+          expiryEval.warning || 'Guest identification document is expired.',
+          400,
+          'EXPIRED_GUEST_ID'
+        );
+      }
+
+      const enc = encryptSecret(idNumber);
+      const msk = maskIdNumber(idNumber);
+      let docPath = '';
+      let docMime = '';
+      let docProvider = '';
+      if (params.idDetails.idDocumentDataUrl) {
+        if (!params.idDetails.privacyConsent) {
+          throw new DomainError('Guest privacy consent is required to store an ID document image.', 400);
+        }
+        const saved = await saveGuestIdDocumentToPrivateStorage(
+          params.businessId,
+          params.idDetails.idDocumentDataUrl
+        );
+        docPath = saved.storagePath;
+        docMime = saved.mimeType;
+        docProvider = saved.provider;
+      }
+      const nowStr = nowIso();
+      if (existingReg) {
+        await db
+          .prepare(
+            `UPDATE guest_registrations
+             SET id_type = ?, id_number_encrypted = ?, id_number_masked = ?,
+                 id_issuing_country = COALESCE(NULLIF(?, ''), id_issuing_country),
+                 id_expiry_date = COALESCE(NULLIF(?, ''), id_expiry_date),
+                 id_expiry_status = ?,
+                 id_document_storage_path = CASE WHEN ? != '' THEN ? ELSE id_document_storage_path END,
+                 id_document_storage_provider = CASE WHEN ? != '' THEN ? ELSE id_document_storage_provider END,
+                 id_document_mime = CASE WHEN ? != '' THEN ? ELSE id_document_mime END,
+                 id_verified_at = ?, id_verified_by_user_id = ?,
+                 privacy_consent_given = 1, privacy_consent_at = COALESCE(privacy_consent_at, ?),
+                 updated_at = datetime('now')
+             WHERE id = ?`
+          )
+          .run(
+            idType,
+            enc,
+            msk,
+            String(params.idDetails.idIssuingCountry || ''),
+            idExpiryDateRaw,
+            expiryEval.status,
+            docPath,
+            docPath,
+            docProvider,
+            docProvider,
+            docMime,
+            docMime,
+            nowStr,
+            params.actorUserId,
+            nowStr,
+            existingReg.id
+          );
+      }
+    } else {
+      if (
+        regConfig.idRequirementMode === 'required_at_checkin' &&
+        !existingReg?.id_number_masked
+      ) {
+        throw new DomainError(
+          'This hotel requires guest identification details before check-in. Enter or upload the guest ID first.',
+          400,
+          'GUEST_ID_REQUIRED_AT_CHECKIN'
+        );
+      }
+      if (
+        existingReg &&
+        existingReg.id_type &&
+        existingReg.id_type !== 'nin' &&
+        (regConfig.expiredDocumentPolicy === 'block_checkin' ||
+          regConfig.expiredDocumentPolicy === 'block_booking')
+      ) {
+        const existingExpiry = evaluateDocumentExpiry(
+          existingReg.id_expiry_date || '',
+          String(res.check_in_date || '').slice(0, 10)
+        );
+        if (
+          existingExpiry.status === 'expired' ||
+          existingExpiry.status === 'expiring_before_checkin'
+        ) {
+          throw new DomainError(
+            `Check-in blocked by hotel policy: ${existingExpiry.warning || existingExpiry.label} Please update the guest's identification details.`,
+            400,
+            'EXPIRED_GUEST_ID'
+          );
+        }
+      }
+    }
+
     status = 'checked_in';
     await db
       .prepare(
@@ -567,6 +742,19 @@ export async function performReservationAction(
     entityId: params.reservationId,
     previousValue: { status: res.status, totalAmount: res.total_amount, amountPaid: res.amount_paid },
     newValue: { status, totalAmount, amountPaid, balanceDue },
+  });
+
+  emitBusinessEvent({
+    type: 'reservation',
+    businessId: params.businessId,
+    branchId: String(res.branch_id),
+    departmentId: receptionDept?.id,
+    departmentName: 'Front Desk & Reception',
+    customerId: res.customer_id ? String(res.customer_id) : undefined,
+    reference: String(res.booking_ref || params.reservationId),
+    amount: balanceDue,
+    summary: `Reservation ${String(res.booking_ref || params.reservationId)} action: ${params.action} (${status})`,
+    timestamp: new Date().toISOString(),
   });
 
   return { status, balanceDue, totalAmount };

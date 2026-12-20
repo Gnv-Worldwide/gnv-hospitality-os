@@ -1,6 +1,7 @@
 'use client';
 
 import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
@@ -28,18 +29,27 @@ import {
   Wine,
 } from 'lucide-react';
 import { PortalShell, NavItem } from '@/components/ui/PortalShell';
-import { BusinessDirectory } from '@/components/public/BusinessDirectory';
+import { PanelSkeleton } from '@/components/ui/PanelSkeleton';
+import { subscribeRealtimeChannels } from '@/lib/events/realtime-client';
 import {
   CartBusinessMeta,
   resolveMenuImage,
   resolveRoomImage,
   useCustomerCart,
 } from '@/components/customer/CartContext';
-import { CustomerCheckoutPanel } from '@/components/customer/CustomerCheckoutPanel';
+import type { PendingGatewaySession } from '@/components/customer/PaymentVerificationModal';
+
+const BusinessDirectory = dynamic(() => import('@/components/public/BusinessDirectory').then((m) => m.BusinessDirectory), { loading: () => <PanelSkeleton /> });
+const CustomerCheckoutPanel = dynamic(() => import('@/components/customer/CustomerCheckoutPanel').then((m) => m.CustomerCheckoutPanel), { loading: () => <PanelSkeleton /> });
+const PaymentVerificationModal = dynamic(() => import('@/components/customer/PaymentVerificationModal').then((m) => m.PaymentVerificationModal));
+const DeviceSessionsPanel = dynamic(() => import('@/components/ui/DeviceSessionsPanel').then((m) => m.DeviceSessionsPanel), { loading: () => <PanelSkeleton /> });
+import { OrderTrackingTimeline, DeliveryTrackingInfo, OrderEtaHistoryItem } from '@/components/customer/OrderTrackingTimeline';
+const GuestRegistrationFormSection = dynamic(() => import('@/components/booking/GuestRegistrationFormSection').then((m) => m.GuestRegistrationFormSection), { loading: () => <PanelSkeleton /> });
 import {
-  PaymentVerificationModal,
-  PendingGatewaySession,
-} from '@/components/customer/PaymentVerificationModal';
+  createEmptyGuestRegistrationValue,
+  GuestRegistrationConfig,
+  GuestRegistrationFormValue,
+} from '@/lib/domain/guest-registration-types';
 import { formatMoney } from '@/lib/utils/format';
 
 interface MarketplaceBusiness {
@@ -68,6 +78,7 @@ interface MarketplaceBusiness {
   minRoomPrice: number | null;
   minMenuPrice: number | null;
   availableRoomsCount: number;
+  guestRegistrationConfig?: GuestRegistrationConfig;
 }
 
 interface MarketplaceProduct {
@@ -174,7 +185,14 @@ interface OrderRow {
   payment_choice?: string;
   status: string;
   effectiveStatus?: string;
+  estimated_prep_minutes?: number | null;
+  estimated_ready_at?: string | null;
+  estimated_delivery_at?: string | null;
+  rejection_reason?: string;
   created_at: string;
+  etaHistory?: OrderEtaHistoryItem[];
+  delivery?: DeliveryTrackingInfo | null;
+  customerNotifications?: Array<{ id: string; title: string; message: string; created_at: string }>;
   departmentQueues: Array<{
     id: string;
     department_id: string;
@@ -309,8 +327,9 @@ function CustomerPortalContent() {
   const [checkIn, setCheckIn] = useState(today);
   const [checkOut, setCheckOut] = useState(tomorrow);
   const [bookingRoom, setBookingRoom] = useState<MarketplaceRoom | null>(null);
-  const [bookGuestName, setBookGuestName] = useState('');
-  const [bookGuestPhone, setBookGuestPhone] = useState('');
+  const [guestForm, setGuestForm] = useState<GuestRegistrationFormValue>(() => createEmptyGuestRegistrationValue());
+  const [guestFieldErrors, setGuestFieldErrors] = useState<Record<string, string>>({});
+  const [returningGuestBanner, setReturningGuestBanner] = useState<string | null>(null);
   const [bookPaymentMethod, setBookPaymentMethod] = useState('paystack');
   const [bookingFeedback, setBookingFeedback] = useState<{ ok?: boolean; message: string } | null>(null);
   const [submittingBooking, setSubmittingBooking] = useState(false);
@@ -359,8 +378,23 @@ function CustomerPortalContent() {
         address: pJson.customer?.address || '',
         loyaltyPoints: Number(pJson.customer?.loyalty_points || 0),
       });
-      setBookGuestName(pJson.user?.full_name || meJson.user.fullName);
-      setBookGuestPhone(pJson.user?.phone || pJson.customer?.phone || '');
+      const c = pJson.customer || {};
+      setGuestForm((prev) => ({
+        ...prev,
+        fullName: prev.fullName || String(c.full_name || pJson.user?.full_name || meJson.user.fullName || ''),
+        phone: prev.phone || String(c.phone || pJson.user?.phone || ''),
+        email: prev.email || String(c.email || pJson.user?.email || meJson.user.email || ''),
+        address: prev.address || String(c.address || ''),
+        city: prev.city || String(c.city || ''),
+        stateRegion: prev.stateRegion || String(c.state_region || ''),
+        country: prev.country || String(c.country || ''),
+        nationality: prev.nationality || String(c.nationality || ''),
+        dateOfBirth: prev.dateOfBirth || String(c.date_of_birth || ''),
+        gender: prev.gender || String(c.gender || ''),
+      }));
+      setReturningGuestBanner(
+        `Returning customer profile loaded for ${c.full_name || meJson.user.fullName}. Confirm or edit your guest details.`
+      );
       setSavedAddresses(
         (pJson.addresses || []).map((a: { delivery_address: string }) => a.delivery_address).filter(Boolean)
       );
@@ -368,11 +402,56 @@ function CustomerPortalContent() {
     }
   }, [router]);
 
+  const refreshLiveStatus = useCallback(async () => {
+    try {
+      const [bRes, oRes, nRes] = await Promise.all([
+        fetch('/api/customer/bookings'),
+        fetch('/api/customer/orders'),
+        fetch('/api/notifications'),
+      ]);
+      if (bRes.ok) setBookings((await bRes.json()).bookings || []);
+      if (oRes.ok) setOrders((await oRes.json()).orders || []);
+      if (nRes.ok) setNotifications((await nRes.json()).notifications || []);
+    } catch {
+      // ignore offline background refresh failure
+    }
+  }, []);
+
   useEffect(() => {
     loadAll();
-    const id = setInterval(loadAll, 15_000);
-    return () => clearInterval(id);
-  }, [loadAll]);
+    let rtOpen = false;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const unsubRealtime = subscribeRealtimeChannels({
+      onConnectionChange: (ok) => {
+        rtOpen = ok;
+      },
+      onEvent: () => {
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+            refreshLiveStatus();
+          }
+        }, 300);
+      },
+    });
+    const id = setInterval(() => {
+      if (!rtOpen && typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        refreshLiveStatus();
+      }
+    }, 30_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        refreshLiveStatus();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      unsubRealtime();
+      clearInterval(id);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [loadAll, refreshLiveStatus]);
 
   const navItems: NavItem[] = [
     { id: 'home', label: 'Home', icon: <Home className="w-4 h-4" /> },
@@ -443,6 +522,7 @@ function CustomerPortalContent() {
     if (!bookingRoom) return;
     setSubmittingBooking(true);
     setBookingFeedback(null);
+    setGuestFieldErrors({});
     try {
       const res = await fetch('/api/customer/bookings', {
         method: 'POST',
@@ -453,13 +533,28 @@ function CustomerPortalContent() {
           roomId: bookingRoom.id,
           checkInDate: checkIn,
           checkOutDate: checkOut,
-          guestName: bookGuestName || undefined,
-          guestPhone: bookGuestPhone,
+          guestName: guestForm.fullName,
+          guestPhone: guestForm.phone,
+          guestEmail: guestForm.email,
+          guestAddress: guestForm.address,
+          guestCity: guestForm.city,
+          guestStateRegion: guestForm.stateRegion,
+          guestCountry: guestForm.country,
+          guestNationality: guestForm.nationality,
+          guestDateOfBirth: guestForm.dateOfBirth,
+          guestGender: guestForm.gender,
+          idType: guestForm.idType,
+          idNumber: guestForm.idNumber,
+          idIssuingCountry: guestForm.idIssuingCountry,
+          idExpiryDate: guestForm.idExpiryDate,
+          idDocumentDataUrl: guestForm.idDocumentDataUrl,
+          privacyConsent: guestForm.privacyConsent,
           paymentMethod: bookPaymentMethod,
         }),
       });
       const json = await res.json();
       if (!res.ok) {
+        setGuestFieldErrors(json.fieldErrors || {});
         setBookingFeedback({ ok: false, message: json.error || 'Could not confirm booking' });
         return;
       }
@@ -471,9 +566,11 @@ function CustomerPortalContent() {
           businessName: bookingRoom.businessName,
           amount: json.totalAmount,
           currency: bookingRoom.currency,
-          provider: json.paymentGateway.provider === 'flutterwave' ? 'flutterwave' : 'paystack',
+          provider: 'paystack',
           gatewayRef: json.paymentGateway.reference,
           mode: json.paymentGateway.mode,
+          authorizationUrl: json.paymentGateway.authorizationUrl,
+          requiresExternalRedirect: json.paymentGateway.requiresExternalRedirect,
           instructions: json.paymentGateway.instructions,
         });
       } else {
@@ -1256,27 +1353,19 @@ function CustomerPortalContent() {
                       </div>
                     </div>
 
-                    {/* 8-Stage Progress Stepper */}
-                    {ord.status === 'cancelled' ? (
-                      <div className="px-3 py-1.5 rounded-lg bg-rose-500/15 text-rose-400 text-xs font-semibold w-fit">
-                        CANCELLED
-                      </div>
-                    ) : (
-                      <div className="grid grid-cols-4 sm:grid-cols-8 gap-1 text-[10px] text-center">
-                        {ORDER_TRACK_STEPS.map((st, idx) => (
-                          <div key={st.key} className="space-y-1">
-                            <div
-                              className={`h-1.5 rounded-full ${
-                                idx <= stepIdx ? 'bg-emerald-500' : 'bg-[var(--bg-elevated)]'
-                              }`}
-                            />
-                            <div className={idx <= stepIdx ? 'text-emerald-400 font-semibold' : 'text-[var(--text-secondary)]'}>
-                              {st.label}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
+                    {/* Type-Aware Order Progress Timeline, Live ETA & Delivery Map */}
+                    <OrderTrackingTimeline
+                      orderType={ord.order_type}
+                      status={ord.status}
+                      effectiveStatus={ord.effectiveStatus || ord.status}
+                      estimatedPrepMinutes={ord.estimated_prep_minutes}
+                      estimatedReadyAt={ord.estimated_ready_at}
+                      estimatedDeliveryAt={ord.estimated_delivery_at}
+                      rejectionReason={ord.rejection_reason}
+                      etaHistory={ord.etaHistory}
+                      delivery={ord.delivery}
+                      customerNotifications={ord.customerNotifications}
+                    />
 
                     {/* Department Split Breakdown */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1355,7 +1444,7 @@ function CustomerPortalContent() {
                               businessName: ord.business_name,
                               amount: Math.max(0, ord.total_amount - ord.amount_paid),
                               currency: ord.currency,
-                              provider: ord.payment_choice === 'online_flutterwave' ? 'flutterwave' : 'paystack',
+                              provider: 'paystack',
                               gatewayRef: `GW-${ord.order_ref}`,
                               mode: 'test',
                               instructions: 'Complete online payment verification for this order.',
@@ -1483,89 +1572,72 @@ function CustomerPortalContent() {
               </div>
             )}
           </div>
+
+          <div className="lg:col-span-2">
+            <DeviceSessionsPanel />
+          </div>
         </div>
       )}
 
-      {/* Mobile Sticky Bottom Navigation for Fast Ordering */}
-      <nav className="fixed bottom-0 inset-x-0 z-30 lg:hidden border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur-md grid grid-cols-5 text-[10px] py-1.5">
-        {[
-          ['home', 'Home', <Home key="mh" className="w-4 h-4 mx-auto" />],
-          ['food', 'Food', <UtensilsCrossed key="mf" className="w-4 h-4 mx-auto" />],
-          ['drinks', 'Drinks', <Wine key="md" className="w-4 h-4 mx-auto" />],
-          ['cart', `Cart (${cartCount})`, <ShoppingCart key="mc" className="w-4 h-4 mx-auto" />],
-          ['orders', 'Orders', <ShoppingBag key="mo" className="w-4 h-4 mx-auto" />],
-        ].map(([id, label, icon]) => (
-          <button
-            key={String(id)}
-            type="button"
-            onClick={() => setActiveTab(String(id))}
-            className={`py-1 space-y-0.5 ${activeTab === id ? 'text-sky-400 font-bold' : 'text-[var(--text-secondary)]'}`}
-          >
-            {icon}
-            <div>{label}</div>
-          </button>
-        ))}
-      </nav>
-
       {/* Book Room Modal (from Book a Room tab) */}
       {bookingRoom && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setBookingRoom(null)}>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3 sm:p-4" onClick={() => setBookingRoom(null)}>
           <form
             onSubmit={handleBookSelectedRoom}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 space-y-4 shadow-2xl"
+            className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-6 space-y-4 shadow-2xl"
           >
-            <h3 className="text-lg font-bold">
-              Book Room {bookingRoom.roomNumber} — {bookingRoom.businessName}
-            </h3>
-            <p className="text-xs text-[var(--text-secondary)]">
-              {checkIn} → {checkOut} ({stayNights} night{stayNights > 1 ? 's' : ''})
-            </p>
-            <div className="space-y-3 text-sm">
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)] mb-1">Guest Full Name</label>
-                <input
-                  required
-                  value={bookGuestName}
-                  onChange={(e) => setBookGuestName(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-                />
+            <div>
+              <h3 className="text-lg font-bold">
+                Book Room {bookingRoom.roomNumber} — {bookingRoom.businessName}
+              </h3>
+              <p className="text-xs text-[var(--text-secondary)]">
+                {checkIn} → {checkOut} ({stayNights} night{stayNights > 1 ? 's' : ''})
+              </p>
+            </div>
+
+            {bookingFeedback && !bookingFeedback.ok && (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                {bookingFeedback.message}
               </div>
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)] mb-1">Phone Number</label>
-                <input
-                  required
-                  value={bookGuestPhone}
-                  onChange={(e) => setBookGuestPhone(e.target.value)}
-                  placeholder="+234 ..."
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)] mb-1">Payment Option</label>
-                <select
-                  value={bookPaymentMethod}
-                  onChange={(e) => setBookPaymentMethod(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-                >
-                  <option value="paystack">Paystack Online</option>
-                  <option value="flutterwave">Flutterwave Online</option>
-                  <option value="cash">Pay at Hotel Reception</option>
-                </select>
-              </div>
+            )}
+
+            <GuestRegistrationFormSection
+              value={guestForm}
+              onChange={setGuestForm}
+              config={
+                marketplace?.businesses.find((b) => b.id === bookingRoom.businessId)?.guestRegistrationConfig || null
+              }
+              stage="booking"
+              checkInDate={checkIn}
+              fieldErrors={guestFieldErrors}
+              returningBanner={returningGuestBanner}
+            />
+
+            <div>
+              <label className="block text-xs text-[var(--text-secondary)] mb-1">Payment Option</label>
+              <select
+                value={bookPaymentMethod}
+                onChange={(e) => setBookPaymentMethod(e.target.value)}
+                className="w-full min-h-[44px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 text-sm sm:text-xs"
+              >
+                <option value="paystack">Paystack Online</option>
+                <option value="bank_transfer">Bank Transfer</option>
+                <option value="cash">Pay at Hotel Reception</option>
+              </select>
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => setBookingRoom(null)}
-                className="px-4 py-2 rounded-xl border border-[var(--border-subtle)] text-xs font-medium"
+                className="px-4 py-2.5 min-h-[44px] rounded-xl border border-[var(--border-subtle)] text-xs font-medium"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={submittingBooking}
-                className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
+                className="px-4 py-2.5 min-h-[44px] rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
               >
                 {submittingBooking ? 'Booking...' : 'Confirm Reservation'}
               </button>

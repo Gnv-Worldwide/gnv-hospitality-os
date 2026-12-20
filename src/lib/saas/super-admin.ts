@@ -1,6 +1,7 @@
 import type { DbClient } from '@/lib/db/client';
 import { newId, nowIso, withTransaction } from '@/lib/db/client';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { evaluateProductionReadiness } from '@/lib/config/production-readiness';
 import { DomainError, generateRef, safeJsonParse } from '@/lib/utils/format';
 import { issueOrUpdateLicenceForSubscription, LicenceStatus } from './licensing';
 import { dispatchSubscriptionNotification } from './notifications';
@@ -196,6 +197,37 @@ export async function getSuperAdminOverview(
     getPlatformBankConfig(db),
   ]);
 
+  // Aggregate business customer transaction statistics for platform visibility ONLY.
+  // CRITICAL OWNERSHIP RULE: Business sales belong 100% to the respective hotels/restaurants,
+  // settle directly into their own accounts, and are NEVER combined into GNV subscription revenue.
+  const aggBizVol = (await db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN payment_type IN ('payment','deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS total_business_customer_sales,
+         COALESCE(SUM(CASE WHEN payment_type IN ('refund','reversal') AND status = 'completed' THEN amount ELSE 0 END), 0) AS total_business_refunds,
+         COALESCE(SUM(CASE WHEN payment_type IN ('payment','deposit') AND status = 'completed' AND reservation_id IS NOT NULL THEN amount ELSE 0 END), 0) AS accommodation_volume,
+         COALESCE(SUM(CASE WHEN payment_type IN ('payment','deposit') AND status = 'completed' AND reservation_id IS NULL THEN amount ELSE 0 END), 0) AS orders_and_services_volume,
+         COALESCE(SUM(CASE WHEN payment_type IN ('payment','deposit') AND status = 'completed' AND payment_method = 'paystack' THEN amount ELSE 0 END), 0) AS paystack_business_volume,
+         COALESCE(SUM(CASE WHEN payment_type IN ('payment','deposit') AND status = 'completed' AND payment_method IN ('bank_transfer','virtual_account','pos_card','cash') THEN amount ELSE 0 END), 0) AS direct_bank_pos_cash_volume,
+         COUNT(DISTINCT CASE WHEN payment_type IN ('payment','deposit') AND status = 'completed' THEN business_id END) AS transacting_businesses_count,
+         COUNT(CASE WHEN payment_type IN ('payment','deposit') AND status = 'completed' THEN 1 END) AS completed_transactions_count
+       FROM payments`
+    )
+    .get()) as Record<string, number>;
+
+  const businessOwnedVolume = {
+    ownership: 'BUSINESS_OWNED_DIRECT_SETTLEMENT' as const,
+    gnvRevenueShare: 0,
+    totalBusinessCustomerSales: Number(aggBizVol.total_business_customer_sales || 0),
+    totalBusinessRefunds: Number(aggBizVol.total_business_refunds || 0),
+    accommodationVolume: Number(aggBizVol.accommodation_volume || 0),
+    ordersAndServicesVolume: Number(aggBizVol.orders_and_services_volume || 0),
+    paystackBusinessVolume: Number(aggBizVol.paystack_business_volume || 0),
+    directBankPosCashVolume: Number(aggBizVol.direct_bank_pos_cash_volume || 0),
+    transactingBusinessesCount: Number(aggBizVol.transacting_businesses_count || 0),
+    completedTransactionsCount: Number(aggBizVol.completed_transactions_count || 0),
+  };
+
   return {
     kpis: {
       totalBusinesses,
@@ -213,6 +245,7 @@ export async function getSuperAdminOverview(
       failedPaymentsCount,
       outstandingInvoicesCount: outstandingInvoices.length,
     },
+    businessOwnedVolume,
     revenueByPlan: Array.from(revenueByPlanMap.entries()).map(([planName, total]) => ({ planName, total })),
     monthlyRevenue: Array.from(monthlyRevenueMap.entries()).map(([month, total]) => ({ month, total })),
     annualRevenue: Array.from(annualRevenueMap.entries()).map(([year, total]) => ({ year, total })),
@@ -224,7 +257,8 @@ export async function getSuperAdminOverview(
     promos,
     auditLogs,
     platformBank,
-    platformGateways: getPlatformGatewayPublicStatus(),
+    platformGateways: await getPlatformGatewayPublicStatus(db),
+    productionReadiness: evaluateProductionReadiness(),
   };
 }
 
@@ -339,7 +373,7 @@ export async function adminPerformBusinessAction(
           `UPDATE subscriptions
            SET status = 'active', is_trial = 0, starts_at = COALESCE(starts_at, ?), expires_at = ?,
                grace_ends_at = ?, suspended_at = NULL, suspension_reason = '', cancelled_at = NULL,
-               cancellation_reason = '', updated_at = ?
+               cancellation_reason = '', last_reminder_stage = '', updated_at = ?
            WHERE id = ?`
         )
         .run(nowStr, newExpiresAt, graceEndsAt, nowStr, subId);

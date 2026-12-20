@@ -4,20 +4,25 @@ import React, { Suspense, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Lock, Mail } from 'lucide-react';
+import { BrandLogo } from '@/components/ui/BrandLogo';
 
 function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const nextUrl = searchParams.get('next');
+  const resetSuccess = searchParams.get('reset') === '1';
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
+  const [unverifiedEmail, setUnverifiedEmail] = useState('');
+  const [resendingOtp, setResendingOtp] = useState(false);
   const [loading, setLoading] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setUnverifiedEmail('');
     setLoading(true);
     try {
       const res = await fetch('/api/auth/login', {
@@ -27,6 +32,9 @@ function LoginForm() {
       });
       const data = await res.json();
       if (!res.ok) {
+        if (data.code === 'EMAIL_NOT_VERIFIED' && data.email) {
+          setUnverifiedEmail(String(data.email));
+        }
         setError(data.error || 'Sign in failed');
         return;
       }
@@ -36,9 +44,28 @@ function LoginForm() {
     }
   };
 
+  const handleResendAndVerify = async () => {
+    const targetEmail = unverifiedEmail || email;
+    if (!targetEmail) return;
+    setResendingOtp(true);
+    try {
+      await fetch('/api/auth/verify-email', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'resend', email: targetEmail }),
+      });
+      router.push(`/verify-email?email=${encodeURIComponent(targetEmail)}`);
+    } finally {
+      setResendingOtp(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-[var(--bg-app)] flex items-center justify-center p-4">
       <div className="w-full max-w-md rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-7 space-y-6 shadow-2xl">
+        <div className="flex justify-center">
+          <BrandLogo variant="full" size="sm" />
+        </div>
         <div className="space-y-1">
           <Link href="/" className="text-xs font-semibold text-sky-400 hover:underline">
             ← Back to HOSPITALITY OS
@@ -49,9 +76,25 @@ function LoginForm() {
           </p>
         </div>
 
+        {resetSuccess && (
+          <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-400">
+            Password updated successfully. Please sign in with your new password.
+          </div>
+        )}
+
         {error && (
-          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-400">
-            {error}
+          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-400 space-y-2">
+            <div>{error}</div>
+            {unverifiedEmail && (
+              <button
+                type="button"
+                disabled={resendingOtp}
+                onClick={handleResendAndVerify}
+                className="inline-flex items-center rounded-lg bg-amber-500/20 border border-amber-400/40 text-amber-300 px-3 py-1.5 text-xs font-semibold hover:bg-amber-500/30"
+              >
+                {resendingOtp ? 'Sending 6-Digit Code...' : 'Resend OTP & Verify Email →'}
+              </button>
+            )}
           </div>
         )}
 

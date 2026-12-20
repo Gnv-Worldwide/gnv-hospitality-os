@@ -3,11 +3,13 @@ import { newId } from '@/lib/db/client';
 import { DomainError, generateRef, roundMoney } from '@/lib/utils/format';
 import { createNotification, notifyDepartmentStaff, notifyManagement, recordAuditLog } from './audit';
 import { deductInventoryForSaleItem, ProductRow } from './inventory';
+import { evaluateMenuForBusiness } from '@/lib/menu/scheduler';
 import { createLossPreventionAlert, evaluateRefundFrequencyAlert } from './loss-prevention';
 import { getOrCreateOpenShift } from './shifts';
 import { findOpenCashierSessionId } from './cashier';
 import { addChargeToFolio, getOrCreateCustomerFolio, LocationType, recalculateFolioTotals } from './folios';
 import { emitBusinessEvent } from '@/lib/events/bus';
+import { calculateDeliveryQuote, createDeliveryRecordForOrder } from './delivery';
 
 export interface OrderLineInput {
   productId: string;
@@ -18,7 +20,7 @@ export interface OrderLineInput {
 }
 
 export interface PaymentSplitInput {
-  method: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'flutterwave' | 'online';
+  method: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'online';
   amount: number;
   providerRef?: string;
 }
@@ -33,7 +35,7 @@ export async function createAndRouteOrder(
     customerUserId?: string | null;
     customerName?: string;
     customerPhone?: string;
-    orderType: 'dine_in' | 'takeaway' | 'delivery' | 'room_service' | 'service';
+    orderType: 'dine_in' | 'takeaway' | 'pickup' | 'delivery' | 'room_service' | 'service' | 'event_group';
     locationType?: LocationType;
     tableId?: string | null;
     roomId?: string | null;
@@ -41,6 +43,9 @@ export async function createAndRouteOrder(
     deliveryAddress?: string;
     deliveryInstructions?: string;
     deliveryFee?: number;
+    deliveryZoneId?: string | null;
+    customerLat?: number | null;
+    customerLng?: number | null;
     paymentChoice?: string;
     gatewayRef?: string;
     gatewayProvider?: string;
@@ -85,14 +90,27 @@ export async function createAndRouteOrder(
   }
 
   const business = (await db
-    .prepare(`SELECT tax_rate, service_charge_rate, supports_delivery, delivery_fee FROM businesses WHERE id = ? AND status = 'active'`)
+    .prepare(`SELECT tax_rate, service_charge_rate, supports_delivery, delivery_fee, inventory_deduction_stage FROM businesses WHERE id = ? AND status = 'active'`)
     .get(params.businessId)) as
-    | { tax_rate: number; service_charge_rate: number; supports_delivery: number; delivery_fee: number }
+    | { tax_rate: number; service_charge_rate: number; supports_delivery: number; delivery_fee: number; inventory_deduction_stage?: string }
     | undefined;
 
   if (!business) {
     throw new DomainError('Business not found or inactive', 404);
   }
+  const deductionStage = (business.inventory_deduction_stage || 'received') as
+    | 'received'
+    | 'accepted'
+    | 'preparing'
+    | 'completed';
+
+  // Server-side Smart Menu schedule + sold-out enforcement
+  const evaluatedMenu = await evaluateMenuForBusiness(db, {
+    businessId: params.businessId,
+    branchId: params.branchId,
+    includeUnavailable: true,
+  });
+  const evalMap = new Map(evaluatedMenu.allEvaluatedItems.map((e) => [String((e as Record<string, unknown>).id), e]));
 
   if (params.orderType === 'delivery') {
     if (business.supports_delivery === 0) {
@@ -123,6 +141,15 @@ export async function createAndRouteOrder(
     }>
   >();
 
+  const uniqueProductIds = Array.from(new Set(params.items.map((i) => i.productId)));
+  const productPlaceholders = uniqueProductIds.map(() => '?').join(',');
+  const fetchedProducts = uniqueProductIds.length
+    ? ((await db
+        .prepare(`SELECT * FROM products WHERE business_id = ? AND is_active = 1 AND id IN (${productPlaceholders})`)
+        .all(params.businessId, ...uniqueProductIds)) as ProductRow[])
+    : [];
+  const productById = new Map<string, ProductRow>(fetchedProducts.map((p) => [p.id, p]));
+
   let subtotal = 0;
 
   for (const item of params.items) {
@@ -130,15 +157,22 @@ export async function createAndRouteOrder(
       throw new DomainError('Item quantity must be positive', 400);
     }
 
-    const product = (await db
-      .prepare(`SELECT * FROM products WHERE id = ? AND business_id = ? AND is_active = 1`)
-      .get(item.productId, params.businessId)) as ProductRow | undefined;
+    const product = productById.get(item.productId);
 
     if (!product) {
       throw new DomainError(`Product ${item.productId} not found`, 404);
     }
     if (!product.is_available) {
-      throw new DomainError(`Product "${product.name}" is currently unavailable`, 409, 'PRODUCT_UNAVAILABLE');
+      throw new DomainError(`Product "${product.name}" is currently SOLD OUT`, 409, 'PRODUCT_UNAVAILABLE');
+    }
+
+    const evalEntry = evalMap.get(product.id) as { availabilityStatus?: string; availabilityLabel?: string; canOrder?: boolean; selling_price?: number } | undefined;
+    if (evalEntry && !evalEntry.canOrder) {
+      throw new DomainError(
+        `Menu item "${product.name}" is currently ${evalEntry.availabilityLabel || 'NOT AVAILABLE TODAY'}`,
+        409,
+        evalEntry.availabilityStatus === 'SOLD_OUT' ? 'PRODUCT_SOLD_OUT' : 'PRODUCT_NOT_SCHEDULED_TODAY'
+      );
     }
 
     if (
@@ -155,7 +189,7 @@ export async function createAndRouteOrder(
     }
 
     const servingUnit = item.servingUnit || product.unit;
-    let unitPrice = product.selling_price;
+    let unitPrice = evalEntry?.selling_price ?? product.selling_price;
     if (
       product.is_fractional === 1 &&
       servingUnit === 'bottle' &&
@@ -204,10 +238,26 @@ export async function createAndRouteOrder(
   const taxableBase = Math.max(0, subtotal - discountAmount);
   const taxAmount = roundMoney(taxableBase * (business.tax_rate / 100));
   const serviceCharge = roundMoney(taxableBase * (business.service_charge_rate / 100));
-  const deliveryFee =
-    params.orderType === 'delivery'
-      ? roundMoney(Math.max(0, params.deliveryFee ?? business.delivery_fee ?? 0))
-      : 0;
+  let deliveryQuote: Awaited<ReturnType<typeof calculateDeliveryQuote>> | null = null;
+  let deliveryFee = 0;
+  if (params.orderType === 'delivery') {
+    if (params.deliveryFee !== undefined) {
+      deliveryFee = roundMoney(Math.max(0, params.deliveryFee));
+    } else {
+      deliveryQuote = await calculateDeliveryQuote(db, {
+        businessId: params.businessId,
+        branchId: params.branchId,
+        zoneId: params.deliveryZoneId || null,
+        orderSubtotal: subtotal,
+        customerLat: params.customerLat ?? null,
+        customerLng: params.customerLng ?? null,
+      });
+      if (!deliveryQuote.deliverable) {
+        throw new DomainError(deliveryQuote.reason || 'Order does not meet delivery requirements.', 400, 'DELIVERY_NOT_ELIGIBLE');
+      }
+      deliveryFee = deliveryQuote.customerFee;
+    }
+  }
   const totalAmount = roundMoney(taxableBase + taxAmount + serviceCharge + deliveryFee);
 
   const paymentsList = params.payments ?? [];
@@ -288,8 +338,9 @@ export async function createAndRouteOrder(
       `INSERT INTO orders
        (id, order_ref, business_id, branch_id, customer_id, customer_name, order_type, table_id, room_id, table_or_room_label,
         special_instructions, subtotal, discount_amount, tax_amount, service_charge, delivery_fee, delivery_address, delivery_instructions,
+        delivery_zone_id, customer_lat, customer_lng,
         total_amount, amount_paid, payment_status, payment_choice, gateway_ref, gateway_provider, status, folio_id, client_tx_id, created_by_user_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', ?, ?, ?)`
     )
     .run(
       orderId,
@@ -310,6 +361,9 @@ export async function createAndRouteOrder(
       deliveryFee,
       params.deliveryAddress ?? '',
       params.deliveryInstructions ?? '',
+      deliveryQuote?.zoneId ?? params.deliveryZoneId ?? null,
+      params.customerLat ?? null,
+      params.customerLng ?? null,
       totalAmount,
       amountPaid,
       paymentStatus,
@@ -321,6 +375,25 @@ export async function createAndRouteOrder(
       params.createdByUserId ?? null
     );
 
+  if (params.orderType === 'delivery') {
+    const isCodOrUnpaid = params.paymentChoice === 'pay_on_delivery' || (paymentStatus !== 'paid' && !params.gatewayRef);
+    await createDeliveryRecordForOrder(db, {
+      businessId: params.businessId,
+      branchId: params.branchId,
+      orderId,
+      customerId: params.customerId ?? null,
+      zoneId: deliveryQuote?.zoneId ?? params.deliveryZoneId ?? null,
+      deliveryAddress: params.deliveryAddress || '',
+      deliveryLat: params.customerLat ?? null,
+      deliveryLng: params.customerLng ?? null,
+      deliveryInstructions: params.deliveryInstructions || '',
+      deliveryFee,
+      deliveryFeeBearer: deliveryQuote?.feeBearer,
+      cashExpected: isCodOrUnpaid ? Math.max(0, roundMoney(totalAmount - amountPaid)) : 0,
+      estimatedDeliveryMinutes: deliveryQuote?.estimatedDeliveryMinutes ?? 40,
+    });
+  }
+
   const deptOrderSummaries: Array<{
     id: string;
     departmentId: string;
@@ -329,10 +402,17 @@ export async function createAndRouteOrder(
     subtotal: number;
   }> = [];
 
+  const deptIds = Array.from(grouped.keys());
+  const deptPlaceholders = deptIds.map(() => '?').join(',');
+  const fetchedDepts = deptIds.length
+    ? ((await db
+        .prepare(`SELECT id, name, type, response_sla_minutes, default_prep_minutes FROM departments WHERE business_id = ? AND id IN (${deptPlaceholders})`)
+        .all(params.businessId, ...deptIds)) as Array<{ id: string; name: string; type: string; response_sla_minutes?: number; default_prep_minutes?: number }>)
+    : [];
+  const deptById = new Map(fetchedDepts.map((d) => [d.id, d]));
+
   for (const [departmentId, lines] of grouped.entries()) {
-    const dept = (await db
-      .prepare(`SELECT id, name, type FROM departments WHERE id = ? AND business_id = ?`)
-      .get(departmentId, params.businessId)) as { id: string; name: string; type: string } | undefined;
+    const dept = deptById.get(departmentId);
 
     if (!dept) {
       throw new DomainError(`Department ${departmentId} not found`, 404);
@@ -347,35 +427,46 @@ export async function createAndRouteOrder(
 
     const deptOrderId = newId('dord');
     const deptSubtotal = roundMoney(lines.reduce((acc, l) => acc + l.lineTotal, 0));
+    const slaMins = Math.max(1, Number(dept.response_sla_minutes ?? 5));
+    const responseDeadlineIso = new Date(Date.now() + slaMins * 60_000).toISOString();
 
     await db
       .prepare(
-        `INSERT INTO department_orders (id, order_id, business_id, branch_id, department_id, shift_id, status, subtotal)
-         VALUES (?, ?, ?, ?, ?, ?, 'received', ?)`
+        `INSERT INTO department_orders (id, order_id, business_id, branch_id, department_id, shift_id, status, subtotal, response_deadline_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'received', ?, ?)`
       )
-      .run(deptOrderId, orderId, params.businessId, params.branchId, departmentId, shift.id, deptSubtotal);
+      .run(deptOrderId, orderId, params.businessId, params.branchId, departmentId, shift.id, deptSubtotal, responseDeadlineIso);
 
     for (const line of lines) {
-      const { unitCost, lineCost } = await deductInventoryForSaleItem(db, {
-        businessId: params.businessId,
-        branchId: params.branchId,
-        departmentId,
-        product: line.product,
-        quantity: line.quantity,
-        servingUnit: line.servingUnit,
-        servingVolumeMl: line.servingVolumeMl,
-        shiftId: shift.id,
-        orderId,
-        performedByUserId: params.createdByUserId,
-        performedByName: params.createdByName,
-        clientTxId: params.clientTxId,
-      });
+      let unitCost = Number(line.product.purchase_price || 0);
+      let lineCost = roundMoney(unitCost * line.quantity);
+      let deductedFlag = 0;
+
+      if (deductionStage === 'received') {
+        const deducted = await deductInventoryForSaleItem(db, {
+          businessId: params.businessId,
+          branchId: params.branchId,
+          departmentId,
+          product: line.product,
+          quantity: line.quantity,
+          servingUnit: line.servingUnit,
+          servingVolumeMl: line.servingVolumeMl,
+          shiftId: shift.id,
+          orderId,
+          performedByUserId: params.createdByUserId,
+          performedByName: params.createdByName,
+          clientTxId: params.clientTxId,
+        });
+        unitCost = deducted.unitCost;
+        lineCost = deducted.lineCost;
+        deductedFlag = 1;
+      }
 
       await db
         .prepare(
           `INSERT INTO order_items
-           (id, order_id, department_order_id, product_id, product_name, quantity, serving_unit, unit_price, unit_cost, line_total, line_cost, status, is_complimentary)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', ?)`
+           (id, order_id, department_order_id, product_id, product_name, quantity, serving_unit, unit_price, unit_cost, line_total, line_cost, status, is_complimentary, inventory_deducted)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'received', ?, ?)`
         )
         .run(
           newId('oi'),
@@ -389,7 +480,8 @@ export async function createAndRouteOrder(
           unitCost,
           line.lineTotal,
           lineCost,
-          line.isComplimentary ? 1 : 0
+          line.isComplimentary ? 1 : 0,
+          deductedFlag
         );
     }
 
@@ -437,6 +529,19 @@ export async function createAndRouteOrder(
       title: `New ${dept.name} Order: ${orderRef}`,
       message: `${lines.length} item(s) (${params.orderType.replace('_', ' ')}${params.tableOrRoomLabel ? ` • ${params.tableOrRoomLabel}` : ''}).`,
       linkUrl: '/staff',
+    });
+
+    emitBusinessEvent({
+      type: 'order_status',
+      businessId: params.businessId,
+      branchId: params.branchId,
+      departmentId,
+      departmentName: dept.name,
+      customerId: params.customerId ?? undefined,
+      reference: orderRef,
+      amount: deptGrossTotal,
+      summary: `New ${dept.name} order ${orderRef} (${lines.length} item(s))`,
+      timestamp: new Date().toISOString(),
     });
   }
 
@@ -549,7 +654,7 @@ export async function updateDepartmentOrderStatus(
     actorName: string;
     reason?: string;
   }
-): Promise<{ masterStatus: string }> {
+): Promise<{ masterStatus: string; orderId: string }> {
   const deptOrder = (await db
     .prepare(
       `SELECT dq.*, o.order_ref, o.payment_status, o.amount_paid, o.customer_id, c.user_id AS customer_user_id, d.name AS dept_name
@@ -571,14 +676,71 @@ export async function updateDepartmentOrderStatus(
   }
 
   const dbStatus = params.newStatus === 'out_for_delivery' ? 'ready' : params.newStatus;
+  const stageNowIso = new Date().toISOString();
 
   await db
-    .prepare(`UPDATE department_orders SET status = ?, handled_by_user_id = ?, updated_at = datetime('now') WHERE id = ?`)
-    .run(dbStatus, params.actorUserId, params.departmentOrderId);
+    .prepare(
+      `UPDATE department_orders
+       SET status = ?,
+           handled_by_user_id = ?,
+           prep_started_at = CASE WHEN ? = 'preparing' AND prep_started_at IS NULL THEN ? ELSE prep_started_at END,
+           prep_completed_at = CASE WHEN ? IN ('ready','served','completed') AND prep_completed_at IS NULL THEN ? ELSE prep_completed_at END,
+           updated_at = datetime('now')
+       WHERE id = ?`
+    )
+    .run(dbStatus, params.actorUserId, dbStatus, stageNowIso, dbStatus, stageNowIso, params.departmentOrderId);
 
   await db
     .prepare(`UPDATE order_items SET status = ? WHERE department_order_id = ?`)
     .run(dbStatus, params.departmentOrderId);
+
+  // Configured inventory deduction stage enforcement (strictly single-use via inventory_deducted = 0)
+  if (params.newStatus !== 'cancelled') {
+    const bizPolicy = (await db
+      .prepare(`SELECT inventory_deduction_stage FROM businesses WHERE id = ?`)
+      .get(params.businessId)) as { inventory_deduction_stage?: string } | undefined;
+    const configuredStage = bizPolicy?.inventory_deduction_stage || 'received';
+    const stageRanks: Record<string, number> = {
+      received: 0,
+      accepted: 1,
+      preparing: 2,
+      ready: 3,
+      served: 4,
+      completed: 5,
+    };
+    const currentRank = stageRanks[dbStatus] ?? 0;
+    const targetRank = stageRanks[configuredStage] ?? 0;
+
+    if (currentRank >= targetRank) {
+      const pendingItems = (await db
+        .prepare(`SELECT * FROM order_items WHERE department_order_id = ? AND inventory_deducted = 0`)
+        .all(params.departmentOrderId)) as Array<Record<string, unknown>>;
+
+      for (const oi of pendingItems) {
+        const product = (await db
+          .prepare(`SELECT * FROM products WHERE id = ? AND business_id = ?`)
+          .get(String(oi.product_id), params.businessId)) as ProductRow | undefined;
+        if (!product) continue;
+
+        const deducted = await deductInventoryForSaleItem(db, {
+          businessId: params.businessId,
+          branchId: String(deptOrder.branch_id),
+          departmentId: String(deptOrder.department_id),
+          product,
+          quantity: Number(oi.quantity),
+          servingUnit: String(oi.serving_unit || product.unit),
+          shiftId: deptOrder.shift_id ? String(deptOrder.shift_id) : undefined,
+          orderId: String(deptOrder.order_id),
+          performedByUserId: params.actorUserId,
+          performedByName: params.actorName,
+        });
+
+        await db
+          .prepare(`UPDATE order_items SET unit_cost = ?, line_cost = ?, inventory_deducted = 1 WHERE id = ? AND inventory_deducted = 0`)
+          .run(deducted.unitCost, deducted.lineCost, String(oi.id));
+      }
+    }
+  }
 
   if (params.newStatus === 'cancelled') {
     if (!params.reason?.trim()) {
@@ -659,6 +821,17 @@ export async function updateDepartmentOrderStatus(
       .run(masterStatus, String(deptOrder.order_id));
   }
 
+  if (masterStatus === 'ready') {
+    await db
+      .prepare(
+        `UPDATE deliveries
+         SET status = CASE WHEN status = 'awaiting_prep' THEN 'awaiting_rider' ELSE status END,
+             updated_at = ?
+         WHERE order_id = ? AND business_id = ?`
+      )
+      .run(new Date().toISOString(), String(deptOrder.order_id), params.businessId);
+  }
+
   if (deptOrder.customer_user_id) {
     await createNotification(db, {
       businessId: params.businessId,
@@ -670,6 +843,18 @@ export async function updateDepartmentOrderStatus(
       linkUrl: '/customer?tab=orders',
     });
   }
+
+  emitBusinessEvent({
+    type: 'order_status',
+    businessId: params.businessId,
+    branchId: String(deptOrder.branch_id),
+    departmentId: String(deptOrder.department_id),
+    departmentName: String(deptOrder.dept_name),
+    customerId: deptOrder.customer_id ? String(deptOrder.customer_id) : undefined,
+    reference: String(deptOrder.order_ref),
+    summary: `Order ${deptOrder.order_ref} (${deptOrder.dept_name}) updated to ${params.newStatus}`,
+    timestamp: new Date().toISOString(),
+  });
 
   await recordAuditLog(db, {
     businessId: params.businessId,
@@ -684,7 +869,7 @@ export async function updateDepartmentOrderStatus(
     newValue: { status: params.newStatus, reason: params.reason || '' },
   });
 
-  return { masterStatus };
+  return { masterStatus, orderId: String(deptOrder.order_id) };
 }
 
 export async function processOrderPaymentOrRefund(
@@ -693,7 +878,7 @@ export async function processOrderPaymentOrRefund(
     businessId: string;
     orderId: string;
     departmentId: string;
-    paymentMethod: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'flutterwave' | 'online';
+    paymentMethod: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'online';
     paymentType: 'payment' | 'refund';
     amount: number;
     actorUserId: string;

@@ -263,7 +263,7 @@ export async function applyPaymentToFolio(
     businessId: string;
     folioId: string;
     payments: Array<{
-      method: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'flutterwave' | 'virtual_account' | 'online';
+      method: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'virtual_account' | 'online';
       amount: number;
       providerRef?: string;
     }>;
@@ -386,7 +386,7 @@ export async function applyPaymentToFolio(
     const payRef = generateRef('PAY');
     paymentRefs.push(payRef);
     const gatewayUsed =
-      pay.method === 'paystack' || pay.method === 'flutterwave' || pay.method === 'virtual_account'
+      pay.method === 'paystack' || pay.method === 'virtual_account'
         ? pay.method
         : pay.method === 'bank_transfer'
           ? 'manual_bank'
@@ -543,13 +543,14 @@ export async function refundFolioPayment(
     businessId: string;
     folioId: string;
     folioChargeId?: string | null;
-    paymentMethod: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'flutterwave' | 'online';
+    paymentMethod: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'online';
     amount: number;
     reason: string;
-    actorUserId: string;
+    providerRef?: string;
+    actorUserId?: string | null;
     actorName: string;
   }
-): Promise<{ refundRef: string; balanceDue: number }> {
+): Promise<{ refundRef: string; balanceDue: number; providerRef: string }> {
   const folio = (await db
     .prepare(`SELECT * FROM customer_folios WHERE id = ? AND business_id = ?`)
     .get(params.folioId, params.businessId)) as Record<string, unknown> | undefined;
@@ -564,7 +565,9 @@ export async function refundFolioPayment(
   }
 
   const refundRef = generateRef('RFD');
-  const cashierSessionId = await findOpenCashierSessionId(db, params.businessId, params.actorUserId);
+  const cashierSessionId = params.actorUserId
+    ? await findOpenCashierSessionId(db, params.businessId, params.actorUserId)
+    : null;
 
   let deptId: string | null = null;
   if (params.folioChargeId) {
@@ -594,8 +597,8 @@ export async function refundFolioPayment(
     .prepare(
       `INSERT INTO payments
        (id, payment_ref, business_id, branch_id, department_id, shift_id, folio_id, folio_charge_id, receipt_number,
-        payment_method, payment_type, amount, status, notes, recorded_by_user_id, recorded_by_name, cashier_session_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'refund', ?, 'completed', ?, ?, ?, ?)`
+        payment_method, payment_type, amount, status, provider_ref, notes, recorded_by_user_id, recorded_by_name, cashier_session_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'refund', ?, 'completed', ?, ?, ?, ?, ?)`
     )
     .run(
       newId('pay'),
@@ -609,23 +612,26 @@ export async function refundFolioPayment(
       refundRef,
       params.paymentMethod,
       amount,
+      params.providerRef ?? '',
       params.reason.trim(),
-      params.actorUserId,
+      params.actorUserId ?? null,
       params.actorName,
       cashierSessionId
     );
 
   const updated = await recalculateFolioTotals(db, params.folioId);
 
-  await evaluateRefundFrequencyAlert(db, {
-    businessId: params.businessId,
-    branchId: String(folio.branch_id),
-    departmentId: deptId,
-    employeeUserId: params.actorUserId,
-    employeeName: params.actorName,
-    transactionRef: refundRef,
-    refundAmount: amount,
-  });
+  if (params.actorUserId) {
+    await evaluateRefundFrequencyAlert(db, {
+      businessId: params.businessId,
+      branchId: String(folio.branch_id),
+      departmentId: deptId,
+      employeeUserId: params.actorUserId,
+      employeeName: params.actorName,
+      transactionRef: refundRef,
+      refundAmount: amount,
+    });
+  }
 
   await notifyManagement(db, params.businessId, {
     category: 'refund',
@@ -643,7 +649,12 @@ export async function refundFolioPayment(
     action: 'folio_refund_issued',
     entityType: 'customer_folio',
     entityId: params.folioId,
-    newValue: { refundRef, amount, reason: params.reason },
+    newValue: {
+      refundRef,
+      amount,
+      providerRef: params.providerRef || undefined,
+      reason: params.reason,
+    },
   });
 
   emitBusinessEvent({
@@ -656,7 +667,7 @@ export async function refundFolioPayment(
     timestamp: new Date().toISOString(),
   });
 
-  return { refundRef, balanceDue: updated.balanceDue };
+  return { refundRef, balanceDue: updated.balanceDue, providerRef: params.providerRef || '' };
 }
 
 export async function getFolioFullDetails(db: DbClient, businessId: string, folioId: string) {

@@ -54,17 +54,74 @@ export async function GET(req: NextRequest) {
       const metrics = await computeExecutiveMetrics(db, session.businessId, branchId);
       headers = ['Metric', 'Value'];
       rows = [
-        ['Total Revenue', metrics.totalRevenue],
+        ['Total Net Collected Revenue', metrics.totalRevenue],
+        ['Daily Revenue', metrics.dailySales],
+        ['Weekly Revenue', metrics.weeklySales],
+        ['Monthly Revenue', metrics.monthlySales],
+        ['Quarterly Revenue', metrics.quarterlySales],
+        ['Annual Revenue', metrics.annualSales],
         ['Accommodation Revenue', metrics.accommodationRevenue],
         ['Food & Beverage Revenue', metrics.foodAndBeverageRevenue],
+        ['Delivery Fees Revenue', metrics.deliveryRevenue],
+        ['Cash Sales', metrics.cashSales],
+        ['POS Card Sales', metrics.cardSales],
+        ['Bank Transfer Sales', metrics.transferSales],
+        ['Online Gateway Sales', metrics.onlineSales],
+        ['Taxes Collected (Orders)', metrics.taxesCollected],
+        ['Discounts Granted', metrics.discountsTotal],
+        ['Refunds & Reversals', metrics.refundsTotal],
         ['Cost of Goods Sold (COGS)', metrics.cogs],
         ['Gross Profit', metrics.grossProfit],
-        ['Operating Expenses', metrics.operatingExpenses],
+        ['Approved Operating Expenses', metrics.operatingExpenses],
         ['Net Profit', metrics.netProfit],
         ['Total Inventory Valuation', metrics.totalInventoryValue],
+        ['Damaged Stock Loss', metrics.damagedGoodsValue],
+        ['Expired Stock Loss', metrics.expiredGoodsValue],
+        ['Wastage Stock Loss', metrics.wastageGoodsValue],
         ['Outstanding Receivables', metrics.outstandingPayments],
         ...metrics.paymentReconciliation.map((p) => [`Channel: ${p.method.toUpperCase()}`, p.total]),
       ];
+    } else if (reportType === 'expenses') {
+      title = 'Operating Expenses & Approvals Report';
+      headers = ['Date', 'Branch', 'Category', 'Description', 'Method', 'Amount', 'Status', 'Recurring'];
+      const data = (await db
+        .prepare(
+          `SELECT e.expense_date, b.name AS branch_name, e.category, e.description, e.payment_method, e.amount, e.status, e.is_recurring
+           FROM expenses e JOIN branches b ON b.id = e.branch_id
+           WHERE e.business_id = ? ${branchId ? 'AND e.branch_id = ?' : ''}
+           ORDER BY e.expense_date DESC LIMIT 250`
+        )
+        .all(...(branchId ? [session.businessId, branchId] : [session.businessId]))) as Array<Record<string, unknown>>;
+      rows = data.map((r) => [
+        String(r.expense_date),
+        String(r.branch_name),
+        String(r.category),
+        String(r.description),
+        String(r.payment_method),
+        Number(r.amount),
+        String(r.status || 'approved'),
+        Number(r.is_recurring) === 1 ? 'YES' : 'NO',
+      ]);
+    } else if (reportType === 'wastage') {
+      title = 'Stock Loss, Wastage, Damage & Expiry Report';
+      headers = ['Timestamp', 'Product', 'Movement Type', 'Qty Delta', 'Unit Cost', 'Loss Value', 'Reason'];
+      const data = (await db
+        .prepare(
+          `SELECT sm.created_at, p.name AS product_name, sm.movement_type, sm.quantity_delta, sm.unit_cost, sm.reason
+           FROM stock_movements sm JOIN products p ON p.id = sm.product_id
+           WHERE sm.business_id = ? AND sm.movement_type IN ('damaged','expired','wastage','adjusted') ${branchId ? 'AND sm.branch_id = ?' : ''}
+           ORDER BY sm.created_at DESC LIMIT 250`
+        )
+        .all(...(branchId ? [session.businessId, branchId] : [session.businessId]))) as Array<Record<string, unknown>>;
+      rows = data.map((r) => [
+        String(r.created_at),
+        String(r.product_name),
+        String(r.movement_type),
+        Number(r.quantity_delta),
+        Number(r.unit_cost),
+        Number((Math.abs(Number(r.quantity_delta)) * Number(r.unit_cost)).toFixed(2)),
+        String(r.reason),
+      ]);
     } else if (reportType === 'bookings') {
       title = 'Room Reservations & Accommodation Report';
       headers = ['Ref', 'Guest', 'Room', 'Check-In', 'Check-Out', 'Nights', 'Total', 'Paid', 'Balance', 'Status'];
@@ -117,6 +174,17 @@ export async function GET(req: NextRequest) {
         Number(r.transfer_total),
         Number(r.digital_total),
       ]);
+    }
+
+    if (format === 'csv') {
+      const esc = (v: string | number) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+      const csvLines = [headers.map(esc).join(','), ...rows.map((r) => r.map(esc).join(','))];
+      return new NextResponse(csvLines.join('\n'), {
+        headers: {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="hospitality-os-${reportType}.csv"`,
+        },
+      });
     }
 
     if (format === 'pdf') {

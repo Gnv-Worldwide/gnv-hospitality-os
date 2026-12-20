@@ -31,6 +31,13 @@ import {
   PaymentVerificationModal,
   PendingGatewaySession,
 } from '@/components/customer/PaymentVerificationModal';
+import { GuestRegistrationFormSection } from '@/components/booking/GuestRegistrationFormSection';
+import { BrandLogo } from '@/components/ui/BrandLogo';
+import {
+  createEmptyGuestRegistrationValue,
+  GuestRegistrationConfig,
+  GuestRegistrationFormValue,
+} from '@/lib/domain/guest-registration-types';
 import { formatMoney } from '@/lib/utils/format';
 
 interface RoomItem {
@@ -67,6 +74,13 @@ interface MenuItem {
   is_fractional: number;
   bottle_volume_ml: number;
   serving_size_ml: number;
+  availabilityStatus?: 'AVAILABLE_TODAY' | 'NOT_AVAILABLE_TODAY' | 'SOLD_OUT' | 'COMING_SOON';
+  availabilityLabel?: string;
+  canOrder?: boolean;
+  mealPeriods?: string[];
+  country_of_origin?: string;
+  preparation_method?: string;
+  meat_fish_type?: string;
 }
 
 function PublicBusinessContent() {
@@ -101,10 +115,16 @@ function PublicBusinessContent() {
     menuItems: MenuItem[];
     tables: Array<{ id: string; table_number: string; zone: string }>;
     reviews: Array<{ id: string; rating: number; comment: string; customer_name: string; created_at: string }>;
+    menuScheduleContext?: {
+      localClock: { localDate: string; weekdayName: string; currentHHmm: string; timezone: string };
+      mealPeriods: Array<{ period_key: string; name: string; start_time: string; end_time: string; is_24_hours: number }>;
+      activeOverride?: { title: string; override_date: string; notes?: string } | null;
+    };
   } | null>(null);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<'menu' | 'rooms' | 'reviews'>('menu');
   const [deptFilter, setDeptFilter] = useState<'all' | 'food' | 'drinks' | 'service'>('all');
+  const [mealPeriodFilter, setMealPeriodFilter] = useState('all');
   const [categoryFilter, setCategoryFilter] = useState('All');
   const [menuSearch, setMenuSearch] = useState('');
 
@@ -116,8 +136,10 @@ function PublicBusinessContent() {
 
   // Room booking modal state
   const [bookingRoom, setBookingRoom] = useState<RoomItem | null>(null);
-  const [guestName, setGuestName] = useState('');
-  const [guestPhone, setGuestPhone] = useState('');
+  const [guestForm, setGuestForm] = useState<GuestRegistrationFormValue>(() => createEmptyGuestRegistrationValue());
+  const [guestFieldErrors, setGuestFieldErrors] = useState<Record<string, string>>({});
+  const [bookingModalError, setBookingModalError] = useState<string | null>(null);
+  const [returningBanner, setReturningBanner] = useState<string | null>(null);
   const [paymentMethod, setPaymentMethod] = useState('paystack');
   const [bookingStatus, setBookingStatus] = useState<{ ok?: boolean; message: string } | null>(null);
   const [gatewaySession, setGatewaySession] = useState<PendingGatewaySession | null>(null);
@@ -162,6 +184,32 @@ function PublicBusinessContent() {
     loadBusiness();
   }, [loadBusiness]);
 
+  useEffect(() => {
+    fetch('/api/customer/profile')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((pJson) => {
+        if (!pJson?.user) return;
+        const c = pJson.customer || {};
+        setGuestForm((prev) => ({
+          ...prev,
+          fullName: prev.fullName || String(c.full_name || pJson.user.full_name || ''),
+          phone: prev.phone || String(c.phone || pJson.user.phone || ''),
+          email: prev.email || String(c.email || pJson.user.email || ''),
+          address: prev.address || String(c.address || ''),
+          city: prev.city || String(c.city || ''),
+          stateRegion: prev.stateRegion || String(c.state_region || ''),
+          country: prev.country || String(c.country || ''),
+          nationality: prev.nationality || String(c.nationality || ''),
+          dateOfBirth: prev.dateOfBirth || String(c.date_of_birth || ''),
+          gender: prev.gender || String(c.gender || ''),
+        }));
+        setReturningBanner(
+          `Signed in as returning guest ${c.full_name || pJson.user.full_name}. Verify or edit your details below.`
+        );
+      })
+      .catch(() => {});
+  }, []);
+
   const currency = String(data?.business?.currency || 'NGN');
   const taxRate = Number(data?.business?.taxRate || 0);
   const serviceRate = Number(data?.business?.serviceChargeRate || 0);
@@ -200,13 +248,14 @@ function PublicBusinessContent() {
       if (deptFilter === 'drinks' && item.product_type !== 'beverage') return false;
       if (deptFilter === 'service' && item.product_type !== 'service') return false;
       if (categoryFilter !== 'All' && item.category_name !== categoryFilter) return false;
+      if (mealPeriodFilter !== 'all' && !(item.mealPeriods || []).includes(mealPeriodFilter) && !(item.mealPeriods || []).includes('all_day')) return false;
       if (menuSearch.trim()) {
-        const hay = `${item.name} ${item.description} ${item.category_name}`.toLowerCase();
+        const hay = `${item.name} ${item.description} ${item.category_name} ${item.country_of_origin || ''} ${item.meat_fish_type || ''}`.toLowerCase();
         if (!hay.includes(menuSearch.trim().toLowerCase())) return false;
       }
       return true;
     });
-  }, [data?.menuItems, deptFilter, categoryFilter, menuSearch]);
+  }, [data?.menuItems, deptFilter, categoryFilter, mealPeriodFilter, menuSearch]);
 
   const menuCategories = useMemo(() => {
     const items = data?.menuItems || [];
@@ -224,6 +273,8 @@ function PublicBusinessContent() {
     if (!bookingRoom || !data) return;
     setSubmitting(true);
     setBookingStatus(null);
+    setBookingModalError(null);
+    setGuestFieldErrors({});
     try {
       const res = await fetch('/api/customer/bookings', {
         method: 'POST',
@@ -234,8 +285,22 @@ function PublicBusinessContent() {
           roomId: bookingRoom.id,
           checkInDate: checkIn,
           checkOutDate: checkOut,
-          guestName: guestName || undefined,
-          guestPhone,
+          guestName: guestForm.fullName,
+          guestPhone: guestForm.phone,
+          guestEmail: guestForm.email,
+          guestAddress: guestForm.address,
+          guestCity: guestForm.city,
+          guestStateRegion: guestForm.stateRegion,
+          guestCountry: guestForm.country,
+          guestNationality: guestForm.nationality,
+          guestDateOfBirth: guestForm.dateOfBirth,
+          guestGender: guestForm.gender,
+          idType: guestForm.idType,
+          idNumber: guestForm.idNumber,
+          idIssuingCountry: guestForm.idIssuingCountry,
+          idExpiryDate: guestForm.idExpiryDate,
+          idDocumentDataUrl: guestForm.idDocumentDataUrl,
+          privacyConsent: guestForm.privacyConsent,
           paymentMethod,
         }),
       });
@@ -245,6 +310,8 @@ function PublicBusinessContent() {
         return;
       }
       if (!res.ok) {
+        setGuestFieldErrors(json.fieldErrors || {});
+        setBookingModalError(json.error || 'Booking failed');
         setBookingStatus({ ok: false, message: json.error || 'Booking failed' });
         return;
       }
@@ -256,9 +323,11 @@ function PublicBusinessContent() {
           businessName: String(data.business.name),
           amount: json.totalAmount,
           currency,
-          provider: json.paymentGateway.provider === 'flutterwave' ? 'flutterwave' : 'paystack',
+          provider: 'paystack',
           gatewayRef: json.paymentGateway.reference,
           mode: json.paymentGateway.mode,
+          authorizationUrl: json.paymentGateway.authorizationUrl,
+          requiresExternalRedirect: json.paymentGateway.requiresExternalRedirect,
           instructions: json.paymentGateway.instructions,
         });
       } else {
@@ -337,18 +406,40 @@ function PublicBusinessContent() {
   }
 
   const biz = data.business;
+  const brandPrimary = String(biz.brandPrimaryColor || '#0284c7');
+  const brandAccent = String(biz.brandAccentColor || '#10b981');
+  const socialLinks = (biz.socialLinks || {}) as Record<string, string>;
+  const showPoweredBy = biz.showPoweredByFooter !== false;
+  const scheduleCtx = data.menuScheduleContext;
 
   return (
-    <div className="min-h-screen bg-[var(--bg-app)] text-[var(--text-primary)] pb-24">
-      {/* Top Bar */}
+    <div
+      className="min-h-screen bg-[var(--bg-app)] text-[var(--text-primary)] pb-24"
+      style={
+        {
+          '--brand-primary': brandPrimary,
+          '--brand-accent': brandAccent,
+        } as React.CSSProperties
+      }
+    >
+      {/* White-Label Top Bar */}
       <header className="sticky top-0 z-30 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur-md px-4 sm:px-6 h-16 flex items-center justify-between">
-        <Link href="/customer" className="inline-flex items-center gap-2 text-xs sm:text-sm font-medium hover:text-sky-400">
-          <ArrowLeft className="w-4 h-4" /> Back to Marketplace
-        </Link>
+        <div className="flex items-center gap-3 min-w-0">
+          {biz.logoUrl ? (
+            <img src={String(biz.logoUrl)} alt={String(biz.name)} className="w-8 h-8 rounded-lg object-cover border border-[var(--border-subtle)] shrink-0" />
+          ) : null}
+          <div className="truncate font-bold text-sm sm:text-base">{String(biz.name)}</div>
+          {!qrToken && (
+            <Link href="/customer" className="hidden md:inline-flex items-center gap-1 text-xs text-[var(--text-secondary)] hover:text-sky-400 pl-2">
+              <ArrowLeft className="w-3.5 h-3.5" /> Marketplace
+            </Link>
+          )}
+        </div>
         <div className="flex items-center gap-2.5 text-xs sm:text-sm">
           <Link
             href="/customer?tab=cart"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-semibold"
+            style={{ backgroundColor: brandPrimary }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-white font-semibold"
           >
             <ShoppingCart className="w-4 h-4" />
             <span>Cart ({totalCount})</span>
@@ -436,6 +527,20 @@ function PublicBusinessContent() {
             )}
           </div>
         </section>
+
+        {scheduleCtx?.activeOverride && (
+          <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-amber-400" />
+              <span className="font-bold text-amber-300">
+                Special Menu Active Today ({scheduleCtx.activeOverride.override_date}): {scheduleCtx.activeOverride.title}
+              </span>
+            </div>
+            <span className="text-[var(--text-secondary)]">
+              {scheduleCtx.localClock.weekdayName} • {scheduleCtx.localClock.currentHHmm}
+            </span>
+          </div>
+        )}
 
         {qrToken && (
           <div className="rounded-2xl border border-sky-500/40 bg-sky-500/10 p-4 flex items-center gap-3 text-xs">
@@ -550,7 +655,7 @@ function PublicBusinessContent() {
                   />
                 </div>
 
-                {/* Category Pills */}
+                {/* Category & Meal Period Pills */}
                 <div className="flex flex-wrap gap-1.5">
                   {menuCategories.map((cat) => (
                     <button
@@ -566,6 +671,32 @@ function PublicBusinessContent() {
                       {cat}
                     </button>
                   ))}
+                  {scheduleCtx?.mealPeriods && scheduleCtx.mealPeriods.length > 0 && (
+                    <>
+                      <span className="text-[11px] text-[var(--text-secondary)] px-1 self-center">|</span>
+                      <button
+                        type="button"
+                        onClick={() => setMealPeriodFilter('all')}
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-medium border ${
+                          mealPeriodFilter === 'all' ? 'bg-sky-500/15 text-sky-400 border-sky-500/40' : 'border-[var(--border-subtle)] text-[var(--text-secondary)]'
+                        }`}
+                      >
+                        All Periods
+                      </button>
+                      {scheduleCtx.mealPeriods.map((mp) => (
+                        <button
+                          key={mp.period_key}
+                          type="button"
+                          onClick={() => setMealPeriodFilter(mp.period_key)}
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-medium border ${
+                            mealPeriodFilter === mp.period_key ? 'bg-sky-500/15 text-sky-400 border-sky-500/40' : 'border-[var(--border-subtle)] text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {mp.name}
+                        </button>
+                      ))}
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -578,10 +709,22 @@ function PublicBusinessContent() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   {filteredMenu.map((item) => {
                     const qty = visibleCartItems.find((c) => c.product.id === item.id)?.quantity || 0;
+                    const availStatus = item.availabilityStatus || 'AVAILABLE_TODAY';
+                    const isOrderable = item.canOrder !== false && availStatus === 'AVAILABLE_TODAY';
+                    const statusBadgeStyle =
+                      availStatus === 'AVAILABLE_TODAY'
+                        ? 'text-emerald-400'
+                        : availStatus === 'SOLD_OUT'
+                          ? 'text-rose-400'
+                          : availStatus === 'COMING_SOON'
+                            ? 'text-amber-400'
+                            : 'text-slate-400';
                     return (
                       <div
                         key={item.id}
-                        className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden flex flex-col justify-between hover:border-sky-500/40 transition"
+                        className={`rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden flex flex-col justify-between transition ${
+                          isOrderable ? 'hover:border-sky-500/40' : 'opacity-75'
+                        }`}
                       >
                         <div>
                           <div className="relative h-40 w-full overflow-hidden">
@@ -601,7 +744,7 @@ function PublicBusinessContent() {
                           </div>
                           <div className="p-4 space-y-1.5">
                             <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
-                              <span className="inline-flex items-center gap-1 text-sky-400 font-medium">
+                              <span className="inline-flex items-center gap-1 font-medium" style={{ color: brandPrimary }}>
                                 {item.department_type === 'bar' ? (
                                   <Wine className="w-3 h-3" />
                                 ) : (
@@ -609,7 +752,9 @@ function PublicBusinessContent() {
                                 )}
                                 {item.department_name}
                               </span>
-                              <span className="text-emerald-400 font-semibold">Available</span>
+                              <span className={`font-bold uppercase text-[10px] ${statusBadgeStyle}`}>
+                                {item.availabilityLabel || 'AVAILABLE TODAY'}
+                              </span>
                             </div>
                             <h3 className="font-bold text-sm">{item.name}</h3>
                             <p className="text-xs text-[var(--text-secondary)] line-clamp-2">{item.description}</p>
@@ -629,11 +774,16 @@ function PublicBusinessContent() {
                             <div className="text-[10px] text-[var(--text-secondary)]">per {item.unit}</div>
                           </div>
 
-                          {qty === 0 ? (
+                          {!isOrderable ? (
+                            <span className="px-3 py-1.5 rounded-xl bg-[var(--bg-elevated)] text-[11px] font-semibold text-[var(--text-secondary)]">
+                              {item.availabilityLabel || 'Unavailable'}
+                            </span>
+                          ) : qty === 0 ? (
                             <button
                               type="button"
                               onClick={() => bizMeta && addToCart(bizMeta, item, 1)}
-                              className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white px-3.5 py-2 text-xs font-semibold"
+                              style={{ backgroundColor: brandPrimary }}
+                              className="inline-flex items-center gap-1.5 rounded-xl hover:opacity-90 text-white px-3.5 py-2 text-xs font-semibold"
                             >
                               <Plus className="w-3.5 h-3.5" /> Add to Cart
                             </button>
@@ -923,65 +1073,62 @@ function PublicBusinessContent() {
 
       {/* Room Booking Modal */}
       {bookingRoom && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setBookingRoom(null)}>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3 sm:p-4" onClick={() => setBookingRoom(null)}>
           <form
             onSubmit={handleBookRoom}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 space-y-4 shadow-2xl"
+            className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-6 space-y-4 shadow-2xl"
           >
-            <h3 className="text-lg font-bold">
-              Reserve Room {bookingRoom.roomNumber} ({bookingRoom.categoryName})
-            </h3>
-            <p className="text-xs text-[var(--text-secondary)]">
-              {checkIn} → {checkOut} ({nights} night{nights > 1 ? 's' : ''})
-            </p>
-            <div className="space-y-3 text-sm">
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)] mb-1">Guest Full Name (optional if using account name)</label>
-                <input
-                  type="text"
-                  value={guestName}
-                  onChange={(e) => setGuestName(e.target.value)}
-                  placeholder="Guest full name"
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-                />
+            <div>
+              <h3 className="text-lg font-bold">
+                Reserve Room {bookingRoom.roomNumber} ({bookingRoom.categoryName})
+              </h3>
+              <p className="text-xs text-[var(--text-secondary)]">
+                {checkIn} → {checkOut} ({nights} night{nights > 1 ? 's' : ''}) • Total est.:{' '}
+                <strong>{formatMoney(nights * bookingRoom.pricePerNight, currency)}</strong>
+              </p>
+            </div>
+
+            {bookingModalError && (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                {bookingModalError}
               </div>
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)] mb-1">Phone Number</label>
-                <input
-                  type="tel"
-                  required
-                  value={guestPhone}
-                  onChange={(e) => setGuestPhone(e.target.value)}
-                  placeholder="+234 ..."
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)] mb-1">Payment Method</label>
-                <select
-                  value={paymentMethod}
-                  onChange={(e) => setPaymentMethod(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-                >
-                  <option value="paystack">Paystack Online</option>
-                  <option value="flutterwave">Flutterwave Online</option>
-                  <option value="cash">Pay at Reception</option>
-                </select>
-              </div>
+            )}
+
+            <GuestRegistrationFormSection
+              value={guestForm}
+              onChange={setGuestForm}
+              config={(data?.business?.guestRegistrationConfig as GuestRegistrationConfig | undefined) || null}
+              stage="booking"
+              checkInDate={checkIn}
+              fieldErrors={guestFieldErrors}
+              returningBanner={returningBanner}
+            />
+
+            <div>
+              <label className="block text-xs text-[var(--text-secondary)] mb-1">Payment Method</label>
+              <select
+                value={paymentMethod}
+                onChange={(e) => setPaymentMethod(e.target.value)}
+                className="w-full min-h-[44px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 text-sm sm:text-xs"
+              >
+                <option value="paystack">Paystack Online</option>
+                <option value="bank_transfer">Bank Transfer</option>
+                <option value="cash">Pay at Reception</option>
+              </select>
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => setBookingRoom(null)}
-                className="px-4 py-2 rounded-xl border border-[var(--border-subtle)] text-xs font-medium"
+                className="px-4 py-2.5 min-h-[44px] rounded-xl border border-[var(--border-subtle)] text-xs font-medium"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={submitting}
-                className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
+                className="px-4 py-2.5 min-h-[44px] rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
               >
                 {submitting ? 'Confirming...' : 'Confirm Reservation'}
               </button>
@@ -1010,6 +1157,21 @@ function PublicBusinessContent() {
           }}
         />
       )}
+
+      <footer className="max-w-7xl mx-auto px-4 sm:px-6 pt-8 pb-6 border-t border-[var(--border-subtle)] mt-12 flex flex-wrap items-center justify-between gap-4 text-xs text-[var(--text-secondary)]">
+        <div>
+          <strong className="text-[var(--text-primary)]">{String(biz.name)}</strong>
+          {biz.phone ? ` • ${String(biz.phone)}` : ''}
+          {socialLinks.instagram ? ` • IG: ${socialLinks.instagram}` : ''}
+          {socialLinks.whatsapp ? ` • WhatsApp: ${socialLinks.whatsapp}` : ''}
+        </div>
+        {showPoweredBy && (
+          <div className="inline-flex items-center gap-2 text-[11px] opacity-85">
+            <BrandLogo variant="icon" size="xs" />
+            <span>Powered by HOSPITALITY OS</span>
+          </div>
+        )}
+      </footer>
     </div>
   );
 }

@@ -43,8 +43,8 @@ export async function POST(req: NextRequest) {
 
     if (action === 'save_gateway') {
       const provider = body.provider as GatewayProviderId;
-      if (provider !== 'paystack' && provider !== 'flutterwave') {
-        return NextResponse.json({ error: 'Unsupported payment gateway provider' }, { status: 400 });
+      if (provider !== 'paystack') {
+        return NextResponse.json({ error: 'Unsupported payment gateway provider. Only Paystack is supported.' }, { status: 400 });
       }
       const mode = body.mode === 'live' ? 'live' : 'test';
       const validation = await saveGatewayConfiguration(db, {
@@ -65,8 +65,8 @@ export async function POST(req: NextRequest) {
 
     if (action === 'disconnect_gateway') {
       const provider = body.provider as GatewayProviderId;
-      if (provider !== 'paystack' && provider !== 'flutterwave') {
-        return NextResponse.json({ error: 'Unsupported payment gateway provider' }, { status: 400 });
+      if (provider !== 'paystack') {
+        return NextResponse.json({ error: 'Unsupported payment gateway provider. Only Paystack is supported.' }, { status: 400 });
       }
       await withTransaction((tx) =>
         disconnectGatewayConfig(tx, {
@@ -256,7 +256,6 @@ export async function POST(req: NextRequest) {
       const methodKey = body.methodKey as PaymentMethodKey;
       const validKeys: PaymentMethodKey[] = [
         'paystack',
-        'flutterwave',
         'bank_transfer',
         'virtual_account',
         'cash',
@@ -284,7 +283,7 @@ export async function POST(req: NextRequest) {
             session.businessId,
             methodKey
           );
-        if (methodKey === 'paystack' || methodKey === 'flutterwave') {
+        if (methodKey === 'paystack') {
           await tx
             .prepare(
               `UPDATE payment_provider_configs SET is_enabled = ?, updated_at = datetime('now') WHERE business_id = ? AND provider = ?`

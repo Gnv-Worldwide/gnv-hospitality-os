@@ -1,15 +1,24 @@
-'use client';
-
 import React from 'react';
 import Link from 'next/link';
 import { BusinessDirectory } from '@/components/public/BusinessDirectory';
+import { BrandLogo } from '@/components/ui/BrandLogo';
+import { queryPublicBusinesses, type PublicBusinessListing } from '@/lib/domain/public-directory';
 
-export default function ExplorePage() {
+export const revalidate = 30;
+
+export default async function ExplorePage() {
+  let initialBusinesses: PublicBusinessListing[] | undefined;
+  try {
+    initialBusinesses = await queryPublicBusinesses();
+  } catch {
+    initialBusinesses = undefined;
+  }
+
   return (
     <div className="min-h-screen bg-[var(--bg-app)] text-[var(--text-primary)]">
-      <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 sm:px-6 h-16 flex items-center justify-between">
-        <Link href="/" className="font-bold text-base tracking-tight">
-          HOSPITALITY OS <span className="text-sky-400 font-normal text-xs ml-2">Directory</span>
+      <header className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 sm:px-6 h-16 flex items-center justify-between gap-2">
+        <Link href="/" className="min-w-0">
+          <BrandLogo variant="compact" size="sm" priority subtitle="Registered Venues Directory" />
         </Link>
         <div className="flex items-center gap-3 text-xs sm:text-sm">
           <Link href="/customer" className="px-3 py-1.5 rounded-lg border border-[var(--border-subtle)]">
@@ -27,7 +36,7 @@ export default function ExplorePage() {
             Each venue runs its own isolated operations on HOSPITALITY OS.
           </p>
         </div>
-        <BusinessDirectory />
+        <BusinessDirectory initialBusinesses={initialBusinesses} />
       </main>
     </div>
   );

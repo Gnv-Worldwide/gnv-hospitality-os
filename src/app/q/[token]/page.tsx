@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
+import { BrandLogo } from '@/components/ui/BrandLogo';
 
 export default function QrScanRedirectPage() {
   const { token } = useParams<{ token: string }>();
@@ -38,7 +39,10 @@ export default function QrScanRedirectPage() {
           </Link>
         </div>
       ) : (
-        <div className="text-sm text-[var(--text-secondary)]">Loading table / room menu...</div>
+        <div className="space-y-4 flex flex-col items-center">
+          <BrandLogo variant="compact" size="md" subtitle="Loading venue QR menu..." />
+          <div className="text-xs text-[var(--text-secondary)]">Preparing menu &amp; table ordering...</div>
+        </div>
       )}
     </div>
   );

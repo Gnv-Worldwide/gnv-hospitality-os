@@ -1,12 +1,14 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import {
   AlertTriangle,
   Award,
   BarChart3,
   BedDouble,
+  Briefcase,
   Building2,
   Calculator,
   ClipboardCheck,
@@ -20,18 +22,33 @@ import {
   ShieldCheck,
   ShoppingBag,
   Sparkles,
+  Truck,
   Users,
+  UtensilsCrossed,
   Wallet,
 } from 'lucide-react';
 import { PortalShell, NavItem } from '@/components/ui/PortalShell';
-import { ComparisonPairChart, HorizontalBarChart } from '@/components/ui/Charts';
-import { InventoryManagerPanel } from '@/components/manager/InventoryManagerPanel';
-import { LossPreventionPanel } from '@/components/manager/LossPreventionPanel';
-import { ReportsPanel, SettingsPanel } from '@/components/manager/ReportsAndSettingsPanel';
-import { PaymentSettingsPanel } from '@/components/manager/PaymentSettingsPanel';
-import { ApprovalsManagerPanel, CashiersAndStockAuditsPanel } from '@/components/manager/ApprovalsAndCashiersPanel';
-import { SubscriptionManagementPanel } from '@/components/manager/SubscriptionManagementPanel';
+import { BrandLoadingScreen } from '@/components/ui/BrandLoadingScreen';
+import { PanelSkeleton } from '@/components/ui/PanelSkeleton';
+import { clearSensitiveOfflineCache, loadAuthorizedCache, saveAuthorizedCache } from '@/lib/offline/idb';
+import { subscribeRealtimeChannels } from '@/lib/events/realtime-client';
 import { formatMoney } from '@/lib/utils/format';
+
+const ComparisonPairChart = dynamic(() => import('@/components/ui/Charts').then((m) => m.ComparisonPairChart), { loading: () => <PanelSkeleton /> });
+const HorizontalBarChart = dynamic(() => import('@/components/ui/Charts').then((m) => m.HorizontalBarChart), { loading: () => <PanelSkeleton /> });
+const InventoryManagerPanel = dynamic(() => import('@/components/manager/InventoryManagerPanel').then((m) => m.InventoryManagerPanel), { loading: () => <PanelSkeleton /> });
+const SmartMenuManagerPanel = dynamic(() => import('@/components/manager/SmartMenuManagerPanel').then((m) => m.SmartMenuManagerPanel), { loading: () => <PanelSkeleton /> });
+const LossPreventionPanel = dynamic(() => import('@/components/manager/LossPreventionPanel').then((m) => m.LossPreventionPanel), { loading: () => <PanelSkeleton /> });
+const ReportsPanel = dynamic(() => import('@/components/manager/ReportsAndSettingsPanel').then((m) => m.ReportsPanel), { loading: () => <PanelSkeleton /> });
+const SettingsPanel = dynamic(() => import('@/components/manager/ReportsAndSettingsPanel').then((m) => m.SettingsPanel), { loading: () => <PanelSkeleton /> });
+const PaymentSettingsPanel = dynamic(() => import('@/components/manager/PaymentSettingsPanel').then((m) => m.PaymentSettingsPanel), { loading: () => <PanelSkeleton /> });
+const ApprovalsManagerPanel = dynamic(() => import('@/components/manager/ApprovalsAndCashiersPanel').then((m) => m.ApprovalsManagerPanel), { loading: () => <PanelSkeleton /> });
+const CashiersAndStockAuditsPanel = dynamic(() => import('@/components/manager/ApprovalsAndCashiersPanel').then((m) => m.CashiersAndStockAuditsPanel), { loading: () => <PanelSkeleton /> });
+const SubscriptionManagementPanel = dynamic(() => import('@/components/manager/SubscriptionManagementPanel').then((m) => m.SubscriptionManagementPanel), { loading: () => <PanelSkeleton /> });
+const BusinessEmailPreferencesPanel = dynamic(() => import('@/components/manager/BusinessEmailPreferencesPanel').then((m) => m.BusinessEmailPreferencesPanel), { loading: () => <PanelSkeleton /> });
+const DeviceSessionsPanel = dynamic(() => import('@/components/ui/DeviceSessionsPanel').then((m) => m.DeviceSessionsPanel), { loading: () => <PanelSkeleton /> });
+const DeliveryControlCentrePanel = dynamic(() => import('@/components/manager/DeliveryControlCentrePanel').then((m) => m.DeliveryControlCentrePanel), { loading: () => <PanelSkeleton /> });
+const EnterpriseOperationsPanel = dynamic(() => import('@/components/manager/EnterpriseOperationsPanel').then((m) => m.EnterpriseOperationsPanel), { loading: () => <PanelSkeleton /> });
 
 export default function ManagerPortalPage() {
   const router = useRouter();
@@ -70,22 +87,29 @@ export default function ManagerPortalPage() {
         fetch('/api/manager/subscription'),
       ]);
       if (ovRes.status === 401 || ovRes.status === 403) {
+        await clearSensitiveOfflineCache();
         router.push('/staff');
         return;
       }
+      let nextOv = overview;
+      let nextEmp = employees;
+      let nextExp = expenses;
+      let nextSub = subBanner;
       if (subRes.ok) {
         const sj = await subRes.json();
-        setSubBanner({
+        nextSub = {
           status: sj.subscription?.status || 'active',
           planName: sj.subscription?.planName || 'Enterprise',
           remainingDays: Number(sj.subscription?.remainingDays || 0),
           licenceNumber: sj.licence?.licenceNumber || 'Pending',
           onboardingPct: Number(sj.onboarding?.percent ?? 100),
           suspensionReason: sj.subscription?.suspensionReason || '',
-        });
+        };
+        setSubBanner(nextSub);
       }
       if (ovRes.ok) {
         const ov = await ovRes.json();
+        nextOv = ov;
         setOverview(ov);
         if (!deptForm.branchId && ov.branches?.[0]) {
           const bId = ov.branches[0].id;
@@ -94,12 +118,40 @@ export default function ManagerPortalPage() {
           setExpForm((ex) => ({ ...ex, branchId: bId }));
         }
       }
-      if (empRes.ok) setEmployees((await empRes.json()).employees || []);
-      if (expRes.ok) setExpenses((await expRes.json()).expenses || []);
+      if (empRes.ok) {
+        nextEmp = (await empRes.json()).employees || [];
+        setEmployees(nextEmp);
+      }
+      if (expRes.ok) {
+        nextExp = (await expRes.json()).expenses || [];
+        setExpenses(nextExp);
+      }
+      if (nextOv) {
+        await saveAuthorizedCache(`ceo_dashboard_${branchFilter || 'all'}`, {
+          overview: nextOv,
+          employees: nextEmp,
+          expenses: nextExp,
+          subBanner: nextSub,
+        });
+      }
     } catch {
-      setMsg('Connection interrupted while refreshing dashboard. Please retry.');
+      const cached = await loadAuthorizedCache<{
+        overview: Record<string, unknown>;
+        employees: Array<Record<string, unknown>>;
+        expenses: Array<Record<string, unknown>>;
+        subBanner: typeof subBanner;
+      }>(`ceo_dashboard_${branchFilter || 'all'}`);
+      if (cached?.overview) {
+        setOverview(cached.overview);
+        setEmployees(cached.employees || []);
+        setExpenses(cached.expenses || []);
+        setSubBanner(cached.subBanner || null);
+        setMsg('Offline view: displaying last synchronized executive snapshot.');
+      } else {
+        setMsg('Connection interrupted while refreshing dashboard. Please retry.');
+      }
     }
-  }, [branchFilter, deptForm.branchId, router]);
+  }, [branchFilter, deptForm.branchId, employees, expenses, overview, router, subBanner]);
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -107,13 +159,38 @@ export default function ManagerPortalPage() {
       if (tabParam) setActiveTab(tabParam);
     }
     loadAll();
+
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const unsubRealtime = subscribeRealtimeChannels({
+      onEvent: () => {
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+            loadAll();
+          }
+        }, 500);
+      },
+    });
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        loadAll();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      unsubRealtime();
+      if (debounceTimer) clearTimeout(debounceTimer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [loadAll]);
 
   if (!overview) {
     return (
-      <div className="min-h-screen bg-[var(--bg-app)] flex items-center justify-center text-sm text-[var(--text-secondary)]">
-        Loading Executive Dashboard...
-      </div>
+      <BrandLoadingScreen
+        label="Loading Executive Command Dashboard..."
+        sublabel="Powered by HOSPITALITY OS"
+      />
     );
   }
 
@@ -184,8 +261,11 @@ export default function ManagerPortalPage() {
     { id: 'branches', label: 'Branches', icon: <Building2 className="w-4 h-4" /> },
     { id: 'departments', label: 'Departments', icon: <Layers className="w-4 h-4" /> },
     { id: 'employees', label: 'Employees & Perf.', icon: <Users className="w-4 h-4" /> },
+    { id: 'enterprise-ops', label: 'HR, Procurement & Hotel', icon: <Briefcase className="w-4 h-4" /> },
+    { id: 'smart-menu', label: 'Smart Menu & Planner', icon: <UtensilsCrossed className="w-4 h-4" /> },
     { id: 'inventory', label: 'Inventory & QR', icon: <Package className="w-4 h-4" />, badge: lowStock.length },
     { id: 'sales', label: 'Sales & Orders', icon: <ShoppingBag className="w-4 h-4" /> },
+    { id: 'deliveries', label: 'Deliveries & Riders', icon: <Truck className="w-4 h-4" /> },
     { id: 'bookings', label: 'Bookings', icon: <BedDouble className="w-4 h-4" /> },
     { id: 'cashiers', label: 'Cashiers & Audits', icon: <ClipboardCheck className="w-4 h-4" /> },
     { id: 'approvals', label: 'Approvals', icon: <ShieldCheck className="w-4 h-4" />, badge: pendingApprovalsCount },
@@ -202,11 +282,14 @@ export default function ManagerPortalPage() {
     <PortalShell
       portalTitle={String(business?.name || 'CEO Portal')}
       subtitle="Executive Management • Multi-Branch Operations & Loss Prevention"
+      businessLogoUrl={String(business?.logo_url || '')}
       userName="Executive Management"
       userRoleLabel={String(business?.category || 'Hospitality')}
       navItems={navItems}
       activeTab={activeTab}
       onSelectTab={setActiveTab}
+      showOfflineBar
+      onSynced={loadAll}
     >
       <div className="space-y-6">
         {/* Subscription Status Alert Strip */}
@@ -273,7 +356,7 @@ export default function ManagerPortalPage() {
         {/* OVERVIEW */}
         {activeTab === 'overview' && (
           <div className="space-y-6">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4">
               {[
                 ['Total Revenue', formatMoney(metrics.totalRevenue, currency), `Today: ${formatMoney(metrics.dailySales, currency)}`, 'text-emerald-400'],
                 ['Gross Profit (Rev - COGS)', formatMoney(metrics.grossProfit, currency), `COGS: ${formatMoney(metrics.cogs, currency)}`, 'text-sky-400'],
@@ -284,10 +367,10 @@ export default function ManagerPortalPage() {
                 ['Outstanding Balances', formatMoney(metrics.outstandingPayments, currency), 'Unpaid orders & folios', 'text-amber-400'],
                 ['Open Loss Prevention Alerts', String(openAlerts.length), `Damaged: ${formatMoney(metrics.damagedGoodsValue, currency)}`, openAlerts.length > 0 ? 'text-rose-400' : 'text-emerald-400'],
               ].map(([label, val, sub, cls]) => (
-                <div key={String(label)} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-                  <div className="text-[11px] text-[var(--text-secondary)]">{label}</div>
-                  <div className={`text-xl font-bold tabular-nums mt-1 ${cls}`}>{val}</div>
-                  <div className="text-[11px] text-[var(--text-secondary)] mt-0.5">{sub}</div>
+                <div key={String(label)} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 sm:p-4 min-w-0">
+                  <div className="text-[11px] text-[var(--text-secondary)] truncate">{label}</div>
+                  <div className={`text-sm sm:text-xl font-bold tabular-nums break-words mt-1 ${cls}`}>{val}</div>
+                  <div className="text-[10px] sm:text-[11px] text-[var(--text-secondary)] mt-0.5 break-words">{sub}</div>
                 </div>
               ))}
             </div>
@@ -346,8 +429,29 @@ export default function ManagerPortalPage() {
             </div>
 
             {metrics.branchBreakdown && metrics.branchBreakdown.length > 0 && (
-              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto space-y-3">
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 space-y-3">
                 <h3 className="text-sm font-semibold">Multi-Branch Separation & Performance Matrix</h3>
+                <div className="md:hidden space-y-2.5 text-xs">
+                  {metrics.branchBreakdown.map((br) => (
+                    <div key={br.branchId} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3 space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <button type="button" onClick={() => setBranchFilter(br.branchId)} className="font-bold text-sky-400 hover:underline">
+                          {br.branchName} ({br.city})
+                        </button>
+                        <span className={`text-[11px] font-bold ${br.openAlertsCount > 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                          {br.openAlertsCount} alerts
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5 text-[11px] tabular-nums">
+                        <div>Rev: <strong className="text-emerald-400">{formatMoney(br.revenue, currency)}</strong></div>
+                        <div>Exp: <strong className="text-rose-400">{formatMoney(br.expenses, currency)}</strong></div>
+                        <div>Stock: <strong>{formatMoney(br.inventoryValue, currency)}</strong></div>
+                        <div>Rooms: <strong>{br.roomsCount}</strong></div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div className="hidden md:block overflow-x-auto">
                 <table className="w-full text-xs text-left">
                   <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
                     <tr>
@@ -380,6 +484,7 @@ export default function ManagerPortalPage() {
                     ))}
                   </tbody>
                 </table>
+                </div>
               </div>
             )}
           </div>
@@ -657,6 +762,17 @@ export default function ManagerPortalPage() {
           </div>
         )}
 
+        {/* SMART MENU & 7-DAY PLANNER */}
+        {activeTab === 'smart-menu' && (
+          <SmartMenuManagerPanel
+            currency={currency}
+            branchId={branchFilter}
+            branches={branches}
+            departments={departments}
+            onChanged={loadAll}
+          />
+        )}
+
         {/* INVENTORY & ROOMS & QR */}
         {activeTab === 'inventory' && (
           <InventoryManagerPanel
@@ -685,8 +801,23 @@ export default function ManagerPortalPage() {
 
         {/* SALES & ORDERS */}
         {activeTab === 'sales' && (
-          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto">
-            <h3 className="text-sm font-semibold mb-3">Recent Master Orders</h3>
+          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 space-y-3">
+            <h3 className="text-sm font-semibold">Recent Master Orders</h3>
+            <div className="md:hidden space-y-2.5 text-xs">
+              {recentOrders.map((o) => (
+                <div key={String(o.id)} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-bold text-sky-400">{String(o.order_ref)}</span>
+                    <span className="uppercase text-[10px] font-bold">{String(o.status)}</span>
+                  </div>
+                  <div className="font-semibold">{String(o.customer_name)} • {String(o.branch_name)}</div>
+                  <div className="text-[11px] tabular-nums">
+                    Paid {formatMoney(Number(o.amount_paid), currency)} / {formatMoney(Number(o.total_amount), currency)}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-xs text-left">
               <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
                 <tr>
@@ -711,6 +842,7 @@ export default function ManagerPortalPage() {
                 ))}
               </tbody>
             </table>
+            </div>
           </div>
         )}
 
@@ -822,6 +954,20 @@ export default function ManagerPortalPage() {
         {/* LOSS PREVENTION */}
         {activeTab === 'loss-prevention' && <LossPreventionPanel currency={currency} branchId={branchFilter} />}
 
+        {/* DELIVERIES & HYBRID RIDER CONTROL CENTRE */}
+        {activeTab === 'deliveries' && (
+          <DeliveryControlCentrePanel
+            currency={currency}
+            departments={departments as Array<{ id: string; name: string; default_prep_minutes?: number; response_sla_minutes?: number }>}
+            onUpdated={loadAll}
+          />
+        )}
+
+        {/* HR, PROCUREMENT & HOTEL OPERATIONS */}
+        {activeTab === 'enterprise-ops' && (
+          <EnterpriseOperationsPanel currency={currency} branches={branches} />
+        )}
+
         {/* PAYMENT SETTINGS */}
         {activeTab === 'payment-settings' && <PaymentSettingsPanel branches={branches} onChanged={loadAll} />}
 
@@ -843,8 +989,16 @@ export default function ManagerPortalPage() {
           />
         )}
 
-        {/* SETTINGS */}
-        {activeTab === 'settings' && <SettingsPanel onSaved={loadAll} />}
+        {/* SETTINGS & DEVICE SECURITY & COMMUNICATION PREFERENCES */}
+        {activeTab === 'settings' && (
+          <div className="space-y-6">
+            <SettingsPanel onSaved={loadAll} />
+            <BusinessEmailPreferencesPanel />
+            <div className="max-w-3xl">
+              <DeviceSessionsPanel showTeamSessions />
+            </div>
+          </div>
+        )}
       </div>
     </PortalShell>
   );

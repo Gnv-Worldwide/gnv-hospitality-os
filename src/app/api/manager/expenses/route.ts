@@ -53,11 +53,17 @@ export async function POST(req: NextRequest) {
     const branchId = String(body.branchId || session.branchId || '');
     const db = await getDb();
     const id = newId('exp');
+    const requireApproval = Boolean(body.requireApproval);
+    const status = requireApproval ? 'pending_approval' : 'approved';
+    const isRecurring = body.isRecurring ? 1 : 0;
 
     await db
       .prepare(
-        `INSERT INTO expenses (id, business_id, branch_id, department_id, category, description, amount, payment_method, expense_date, recorded_by_user_id, approved_by_user_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO expenses (
+           id, business_id, branch_id, department_id, category, description, amount, payment_method,
+           expense_date, recorded_by_user_id, approved_by_user_id, receipt_url, status, is_recurring,
+           recurrence_interval, next_due_date
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -70,7 +76,12 @@ export async function POST(req: NextRequest) {
         String(body.paymentMethod || 'cash'),
         String(body.expenseDate || new Date().toISOString().slice(0, 10)),
         session.userId,
-        session.userId
+        requireApproval ? null : session.userId,
+        String(body.receiptUrl || ''),
+        status,
+        isRecurring,
+        String(body.recurrenceInterval || ''),
+        String(body.nextDueDate || '')
       );
 
     await recordAuditLog(db, {
@@ -82,10 +93,55 @@ export async function POST(req: NextRequest) {
       action: 'expense_recorded',
       entityType: 'expense',
       entityId: id,
-      newValue: { category, description, amount },
+      newValue: { category, description, amount, status, isRecurring },
     });
 
-    return NextResponse.json({ id, amount }, { status: 201 });
+    return NextResponse.json({ id, amount, status }, { status: 201 });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}
+
+export async function PATCH(req: NextRequest) {
+  try {
+    const rawSession = await requireSession(req);
+    const session = requireManagementSession(rawSession);
+    requirePermission(session, PERMISSIONS.EXPENSES_RECORD);
+    const body = await req.json();
+    const id = String(body.id || '');
+    const decision = String(body.decision || '') as 'approved' | 'rejected';
+    if (!id || !['approved', 'rejected'].includes(decision)) {
+      return NextResponse.json({ error: 'Valid expense id and decision (approved/rejected) required' }, { status: 400 });
+    }
+    const db = await getDb();
+    const existing = await db
+      .prepare(`SELECT id, branch_id, status FROM expenses WHERE id = ? AND business_id = ?`)
+      .get(id, session.businessId) as { id: string; branch_id: string; status: string } | undefined;
+    if (!existing) {
+      return NextResponse.json({ error: 'Expense not found' }, { status: 404 });
+    }
+
+    await db
+      .prepare(
+        `UPDATE expenses
+         SET status = ?, approved_by_user_id = ?, rejection_reason = ?
+         WHERE id = ? AND business_id = ?`
+      )
+      .run(decision, session.userId, String(body.reason || ''), id, session.businessId);
+
+    await recordAuditLog(db, {
+      businessId: session.businessId,
+      branchId: existing.branch_id,
+      actorUserId: session.userId,
+      actorName: session.fullName,
+      action: `expense_${decision}`,
+      entityType: 'expense',
+      entityId: id,
+      previousValue: { status: existing.status },
+      newValue: { status: decision, reason: String(body.reason || '') },
+    });
+
+    return NextResponse.json({ ok: true, id, status: decision });
   } catch (err) {
     return handleApiError(err);
   }

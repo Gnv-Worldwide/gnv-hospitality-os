@@ -3,10 +3,12 @@
 import React, { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { LogOut, Menu, Moon, Sun, X } from 'lucide-react';
+import { LayoutGrid, LogOut, Menu, Moon, Sun, X } from 'lucide-react';
 import { useTheme } from './ThemeProvider';
 import { OfflineSyncBar } from './OfflineSyncBar';
 import { NotificationBell } from './NotificationBell';
+import { clearSensitiveOfflineCache } from '@/lib/offline/idb';
+import { BrandLogo } from './BrandLogo';
 
 export interface NavItem {
   id: string;
@@ -18,6 +20,7 @@ export interface NavItem {
 export function PortalShell({
   portalTitle,
   subtitle,
+  businessLogoUrl,
   userName,
   userRoleLabel,
   navItems,
@@ -29,6 +32,7 @@ export function PortalShell({
 }: {
   portalTitle: string;
   subtitle: string;
+  businessLogoUrl?: string;
   userName: string;
   userRoleLabel: string;
   navItems: NavItem[];
@@ -43,21 +47,22 @@ export function PortalShell({
   const router = useRouter();
 
   const handleLogout = async () => {
-    await fetch('/api/auth/logout', { method: 'POST' });
-    router.push('/login');
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' });
+    } finally {
+      await clearSensitiveOfflineCache();
+      router.push('/login');
+    }
   };
+
+  const primaryMobileNav = navItems.slice(0, 4);
+  const hasMoreTabs = navItems.length > 4;
 
   const sidebarContent = (
     <div className="flex flex-col h-full">
-      <div className="px-4 py-5 border-b border-[var(--border-subtle)]">
-        <Link href="/" className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-lg bg-sky-500/20 border border-sky-400/40 flex items-center justify-center font-bold text-sky-400">
-            G
-          </div>
-          <div>
-            <div className="text-sm font-bold tracking-tight">GNV HOSPITALITY</div>
-            <div className="text-[11px] text-[var(--text-secondary)] truncate max-w-[160px]">{portalTitle}</div>
-          </div>
+      <div className="px-4 py-4 pr-12 lg:pr-4 border-b border-[var(--border-subtle)] bg-[#031335]/40">
+        <Link href="/" className="block min-w-0">
+          <BrandLogo variant="compact" size="md" subtitle={portalTitle} />
         </Link>
       </div>
 
@@ -72,18 +77,18 @@ export function PortalShell({
                 onSelectTab(item.id);
                 setMobileOpen(false);
               }}
-              className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-medium transition ${
+              className={`w-full flex items-center justify-between px-3 py-2.5 min-h-[42px] rounded-xl text-sm font-medium transition ${
                 active
                   ? 'bg-sky-500/15 text-sky-400 border border-sky-500/30'
                   : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]'
               }`}
             >
-              <span className="flex items-center gap-2.5">
-                {item.icon}
-                <span>{item.label}</span>
+              <span className="flex items-center gap-2.5 min-w-0">
+                <span className="shrink-0">{item.icon}</span>
+                <span className="truncate">{item.label}</span>
               </span>
               {item.badge !== undefined && Number(item.badge) > 0 && (
-                <span className="rounded-full bg-rose-500/20 text-rose-400 px-2 py-0.5 text-[11px] font-semibold">
+                <span className="rounded-full bg-rose-500/20 text-rose-400 px-2 py-0.5 text-[11px] font-semibold shrink-0">
                   {item.badge}
                 </span>
               )}
@@ -100,7 +105,7 @@ export function PortalShell({
         <button
           type="button"
           onClick={handleLogout}
-          className="w-full flex items-center justify-center gap-2 rounded-xl border border-[var(--border-subtle)] py-2 text-xs font-medium text-[var(--text-secondary)] hover:text-rose-400 hover:border-rose-500/40 transition"
+          className="w-full flex items-center justify-center gap-2 rounded-xl border border-[var(--border-subtle)] py-2.5 text-xs font-medium text-[var(--text-secondary)] hover:text-rose-400 hover:border-rose-500/40 transition"
         >
           <LogOut className="w-3.5 h-3.5" />
           <span>Sign Out</span>
@@ -116,48 +121,58 @@ export function PortalShell({
         {sidebarContent}
       </aside>
 
-      {/* Mobile Drawer */}
+      {/* Mobile & Tablet Navigation Drawer */}
       {mobileOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="w-64 bg-[var(--bg-surface)] border-r border-[var(--border-subtle)] h-full relative">
+          <div className="w-72 max-w-[85vw] bg-[var(--bg-surface)] border-r border-[var(--border-subtle)] h-full relative">
             <button
               type="button"
               onClick={() => setMobileOpen(false)}
-              className="absolute top-4 right-3 p-1.5 rounded-lg border border-[var(--border-subtle)]"
+              aria-label="Close navigation menu"
+              className="absolute top-4 right-3 p-2 rounded-lg border border-[var(--border-subtle)]"
             >
               <X className="w-4 h-4" />
             </button>
             {sidebarContent}
           </div>
-          <div className="flex-1 bg-black/50" onClick={() => setMobileOpen(false)} />
+          <div className="flex-1 bg-black/50 backdrop-blur-xs" onClick={() => setMobileOpen(false)} />
         </div>
       )}
 
       {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="sticky top-0 z-30 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/90 backdrop-blur-md px-4 sm:px-6 py-3 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="no-print sticky top-0 z-30 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur-md px-3 sm:px-6 py-2.5 sm:py-3 flex items-center justify-between gap-2 sm:gap-3">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
-              className="lg:hidden p-2 rounded-lg border border-[var(--border-subtle)]"
+              className="lg:hidden p-2 rounded-xl border border-[var(--border-subtle)] min-w-[40px] min-h-[40px] flex items-center justify-center shrink-0"
               aria-label="Open menu"
             >
               <Menu className="w-4 h-4" />
             </button>
+            {businessLogoUrl ? (
+              <img
+                src={businessLogoUrl}
+                alt={portalTitle}
+                className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl object-cover border border-[var(--border-subtle)] shrink-0"
+              />
+            ) : (
+              <BrandLogo variant="icon" size="sm" className="lg:hidden" />
+            )}
             <div className="min-w-0">
-              <h1 className="text-base sm:text-lg font-semibold truncate">{portalTitle}</h1>
-              <p className="text-xs text-[var(--text-secondary)] truncate">{subtitle}</p>
+              <h1 className="text-sm sm:text-lg font-semibold truncate">{portalTitle}</h1>
+              <p className="text-[11px] sm:text-xs text-[var(--text-secondary)] truncate hidden xs:block sm:block">{subtitle}</p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
             {showOfflineBar && <OfflineSyncBar onSynced={onSynced} />}
             <NotificationBell />
             <button
               type="button"
               onClick={toggleTheme}
-              className="p-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-elevated)] transition"
+              className="p-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-elevated)] transition min-w-[38px] min-h-[38px] flex items-center justify-center"
               aria-label="Toggle theme"
             >
               {theme === 'dark' ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-slate-700" />}
@@ -165,7 +180,52 @@ export function PortalShell({
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">{children}</main>
+        <main className="flex-1 p-3 sm:p-6 pb-24 lg:pb-8 max-w-[1440px] w-full mx-auto min-w-0">{children}</main>
+
+        {/* Mobile & Tablet One-Hand Bottom Navigation Bar */}
+        {navItems.length > 0 && (
+          <nav
+            aria-label="Primary mobile navigation"
+            className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-30 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 backdrop-blur-md pb-safe"
+          >
+            <div className="flex items-stretch justify-around px-1">
+              {primaryMobileNav.map((item) => {
+                const active = item.id === activeTab;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => onSelectTab(item.id)}
+                    className={`relative flex-1 flex flex-col items-center justify-center gap-0.5 py-2 px-1 min-h-[56px] text-[10px] font-medium transition ${
+                      active ? 'text-sky-400' : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    <span className="relative">
+                      {item.icon}
+                      {item.badge !== undefined && Number(item.badge) > 0 && (
+                        <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-rose-500 text-white text-[9px] font-bold flex items-center justify-center">
+                          {Number(item.badge) > 99 ? '99+' : item.badge}
+                        </span>
+                      )}
+                    </span>
+                    <span className="truncate max-w-[68px]">{item.label}</span>
+                    {active && <span className="absolute top-0 left-3 right-3 h-0.5 rounded-full bg-sky-400" />}
+                  </button>
+                );
+              })}
+              {hasMoreTabs && (
+                <button
+                  type="button"
+                  onClick={() => setMobileOpen(true)}
+                  className="flex-1 flex flex-col items-center justify-center gap-0.5 py-2 px-1 min-h-[56px] text-[10px] font-medium text-[var(--text-secondary)]"
+                >
+                  <LayoutGrid className="w-4 h-4" />
+                  <span>More ({navItems.length - 4})</span>
+                </button>
+              )}
+            </div>
+          </nav>
+        )}
       </div>
     </div>
   );

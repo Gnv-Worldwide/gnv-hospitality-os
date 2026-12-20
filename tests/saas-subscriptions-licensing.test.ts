@@ -294,7 +294,7 @@ describe('GNV Hospitality Management — SaaS Subscription, Licensing, Renewal &
     expect(syncGate.status).toBe(403);
   });
 
-  it('5 & 21. Flutterwave Webhook HMAC activation + duplicate webhook idempotency (plus cross-tenant isolation)', async () => {
+  it('5 & 21. Paystack Webhook HMAC activation + duplicate webhook idempotency (plus cross-tenant isolation & Flutterwave rejection)', async () => {
     const reg2 = await registerBusinessRoute(
       makeJsonReq('http://localhost/api/businesses/register', 'POST', {
         businessName: 'Beta Bistro Lounge',
@@ -317,48 +317,59 @@ describe('GNV Hospitality Management — SaaS Subscription, Licensing, Renewal &
       makeJsonReq('http://localhost/api/manager/subscription', 'POST', {
         action: 'initiate_gateway',
         invoiceId: hotel2InvoiceId,
-        provider: 'flutterwave',
+        provider: 'paystack',
       }, hotel1Cookie)
     );
     expect(crossInit.status).toBe(404);
 
-    // Hotel 2 initiates Flutterwave
-    const initRes = await postSubRoute(
+    // Explicit Flutterwave gateway request is rejected cleanly
+    const flwRejected = await postSubRoute(
       makeJsonReq('http://localhost/api/manager/subscription', 'POST', {
         action: 'initiate_gateway',
         invoiceId: hotel2InvoiceId,
         provider: 'flutterwave',
       }, hotel2Cookie)
     );
+    expect(flwRejected.status).toBe(400);
+
+    // Hotel 2 initiates Paystack
+    const initRes = await postSubRoute(
+      makeJsonReq('http://localhost/api/manager/subscription', 'POST', {
+        action: 'initiate_gateway',
+        invoiceId: hotel2InvoiceId,
+        provider: 'paystack',
+      }, hotel2Cookie)
+    );
+    expect(initRes.status).toBe(200);
     const { payment } = await initRes.json();
 
-    // Deliver signed Paystack/Flutterwave webhook (using Paystack endpoint + HMAC secret to test cryptographic verification + deduplication)
-    // Re-initiate via paystack OR verify webhook with verif-hash on flutterwave:
-    const flwBody = JSON.stringify({
-      event: 'charge.completed',
-      data: { tx_ref: payment.paymentRef, status: 'successful', amount: 450000, flw_ref: 'FLW-9988' },
+    const psBody = JSON.stringify({
+      event: 'charge.success',
+      data: { reference: payment.paymentRef, status: 'success', amount: 45000000 },
     });
+    const validSig = crypto
+      .createHmac('sha512', process.env.GNV_PAYSTACK_WEBHOOK_SECRET || 'wh_sec_gnv_test_key')
+      .update(psBody)
+      .digest('hex');
+
     // Invalid signature rejected
     const badWh = await subWebhookRoute(
-      new NextRequest('http://localhost/api/webhooks/subscription/flutterwave', {
+      new NextRequest('http://localhost/api/webhooks/subscription/paystack', {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'verif-hash': 'wrong_sig' },
-        body: flwBody,
+        headers: { 'content-type': 'application/json', 'x-paystack-signature': 'wrong_sig' },
+        body: psBody,
       }),
-      { params: Promise.resolve({ provider: 'flutterwave' }) }
+      { params: Promise.resolve({ provider: 'paystack' }) }
     );
     expect(badWh.status).toBe(401);
 
-    // Notice PaystackAdapter uses HMAC-SHA512; Flutterwave uses HMAC/verif-hash with GNV_FLUTTERWAVE_SECRET_KEY.
-    // Let's set GNV_FLUTTERWAVE_SECRET_KEY temporarily and call Flutterwave webhook twice
-    process.env.GNV_FLUTTERWAVE_WEBHOOK_SECRET = 'gnv_flw_wh_secret';
     const okWh1 = await subWebhookRoute(
-      new NextRequest('http://localhost/api/webhooks/subscription/flutterwave', {
+      new NextRequest('http://localhost/api/webhooks/subscription/paystack', {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'verif-hash': 'gnv_flw_wh_secret' },
-        body: flwBody,
+        headers: { 'content-type': 'application/json', 'x-paystack-signature': validSig },
+        body: psBody,
       }),
-      { params: Promise.resolve({ provider: 'flutterwave' }) }
+      { params: Promise.resolve({ provider: 'paystack' }) }
     );
     expect(okWh1.status).toBe(200);
     const wh1Json = await okWh1.json();
@@ -367,12 +378,12 @@ describe('GNV Hospitality Management — SaaS Subscription, Licensing, Renewal &
 
     // Duplicate webhook deduplicated cleanly!
     const okWh2 = await subWebhookRoute(
-      new NextRequest('http://localhost/api/webhooks/subscription/flutterwave', {
+      new NextRequest('http://localhost/api/webhooks/subscription/paystack', {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'verif-hash': 'gnv_flw_wh_secret' },
-        body: flwBody,
+        headers: { 'content-type': 'application/json', 'x-paystack-signature': validSig },
+        body: psBody,
       }),
-      { params: Promise.resolve({ provider: 'flutterwave' }) }
+      { params: Promise.resolve({ provider: 'paystack' }) }
     );
     expect((await okWh2.json()).deduplicated).toBe(true);
   });

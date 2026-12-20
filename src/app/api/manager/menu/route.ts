@@ -1,0 +1,430 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { getDb, newId, nowIso, withTransaction } from '@/lib/db/client';
+import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
+import { PERMISSIONS } from '@/lib/auth/permissions';
+import { recordAuditLog } from '@/lib/domain/audit';
+import { adoptCatalogueItemsForBusiness, searchGlobalCatalogue, SUPER_CATEGORY_LABELS } from '@/lib/menu/catalogue';
+import {
+  DAY_NAMES,
+  ensureDefaultMealPeriods,
+  evaluateMenuForBusiness,
+  listMealPeriods,
+  setProductLiveAvailability,
+} from '@/lib/menu/scheduler';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
+import { handleApiError } from '@/lib/utils/format';
+
+export async function GET(req: NextRequest) {
+  try {
+    const rawSession = await requireSession(req);
+    const session = requireManagementSession(rawSession);
+    const { searchParams } = new URL(req.url);
+    const branchId = searchParams.get('branchId') || null;
+    const db = await getDb();
+
+    const mode = searchParams.get('mode');
+    if (mode === 'catalogue') {
+      const items = await searchGlobalCatalogue(db, {
+        q: searchParams.get('q') || undefined,
+        superCategory: searchParams.get('superCategory') || undefined,
+        subCategory: searchParams.get('subCategory') || undefined,
+        country: searchParams.get('country') || undefined,
+        ingredient: searchParams.get('ingredient') || undefined,
+        meatFish: searchParams.get('meatFish') || undefined,
+        preparation: searchParams.get('preparation') || undefined,
+      });
+      return NextResponse.json({
+        catalogue: items,
+        superCategories: SUPER_CATEGORY_LABELS,
+      });
+    }
+
+    const evaluated = await evaluateMenuForBusiness(db, {
+      businessId: session.businessId,
+      branchId,
+      includeUnavailable: true,
+    });
+
+    const schedArgs: unknown[] = [session.businessId];
+    const schedBranchFilter = branchId ? 'AND (ms.branch_id IS NULL OR ms.branch_id = ?)' : '';
+    if (branchId) schedArgs.push(branchId);
+
+    const schedules = await db
+      .prepare(
+        `SELECT ms.*, p.name AS product_name, p.selling_price, p.image_url, p.product_type, p.is_available,
+                p.sold_out_manual, d.name AS department_name, d.type AS department_type
+         FROM menu_schedules ms
+         JOIN products p ON p.id = ms.product_id
+         JOIN departments d ON d.id = p.department_id
+         WHERE ms.business_id = ? AND ms.is_active = 1 ${schedBranchFilter}
+         ORDER BY ms.day_of_week ASC, ms.sort_order ASC, p.name ASC`
+      )
+      .all(...schedArgs);
+
+    const specialOverridesRaw = (await db
+      .prepare(
+        `SELECT * FROM special_menu_overrides
+         WHERE business_id = ? ${branchId ? 'AND (branch_id IS NULL OR branch_id = ?)' : ''}
+         ORDER BY override_date DESC LIMIT 50`
+      )
+      .all(...(branchId ? [session.businessId, branchId] : [session.businessId]))) as Array<Record<string, unknown>>;
+
+    const specialOverrides = await Promise.all(
+      specialOverridesRaw.map(async (ov) => {
+        const ovItems = await db
+          .prepare(
+            `SELECT smi.*, p.name AS product_name, p.selling_price AS regular_price
+             FROM special_menu_override_items smi
+             JOIN products p ON p.id = smi.product_id
+             WHERE smi.override_id = ?`
+          )
+          .all(String(ov.id));
+        return { ...ov, items: ovItems } as Record<string, unknown>;
+      })
+    );
+
+    // Performance analytics: Most & Least ordered meals + Meal sales by day + low ingredients
+    const mealPerformance = (await db
+      .prepare(
+        `SELECT oi.product_id, oi.product_name, COALESCE(SUM(oi.quantity), 0) AS qty_sold,
+                COALESCE(SUM(oi.line_total), 0) AS revenue
+         FROM order_items oi
+         JOIN orders o ON o.id = oi.order_id
+         WHERE o.business_id = ? AND o.status != 'cancelled'
+         GROUP BY oi.product_id, oi.product_name
+         ORDER BY qty_sold DESC`
+      )
+      .all(session.businessId)) as Array<{ product_id: string; product_name: string; qty_sold: number; revenue: number }>;
+
+    const lowIngredients = await db
+      .prepare(
+        `SELECT id, name, unit, current_qty, min_stock_level
+         FROM products
+         WHERE business_id = ? AND is_active = 1 AND product_type = 'ingredient' AND current_qty <= min_stock_level
+         ORDER BY current_qty ASC LIMIT 20`
+      )
+      .all(session.businessId);
+
+    const publishLogs = await db
+      .prepare(`SELECT * FROM menu_publish_logs WHERE business_id = ? ORDER BY published_at DESC LIMIT 14`)
+      .all(session.businessId);
+
+    const bizPolicy = await db
+      .prepare(`SELECT timezone, menu_publish_time, allow_alcohol, menu_mode, inventory_deduction_stage FROM businesses WHERE id = ?`)
+      .get(session.businessId);
+
+    const allEvaluated = evaluated.allEvaluatedItems;
+    const summary = {
+      totalMenuItems: allEvaluated.length,
+      availableToday: allEvaluated.filter((i) => i.availabilityStatus === 'AVAILABLE_TODAY').length,
+      notAvailableToday: allEvaluated.filter((i) => i.availabilityStatus === 'NOT_AVAILABLE_TODAY').length,
+      soldOutCount: allEvaluated.filter((i) => i.availabilityStatus === 'SOLD_OUT').length,
+      comingSoonCount: allEvaluated.filter((i) => i.availabilityStatus === 'COMING_SOON').length,
+      scheduledCount: schedules.length,
+      upcomingOverridesCount: specialOverrides.filter((o) => String(o.override_date) >= evaluated.localClock.localDate).length,
+      mostOrdered: mealPerformance.slice(0, 5),
+      leastOrdered: mealPerformance.length > 1 ? [...mealPerformance].reverse().slice(0, 5) : [],
+    };
+
+    return NextResponse.json({
+      dayNames: DAY_NAMES,
+      localClock: evaluated.localClock,
+      policy: bizPolicy,
+      summary,
+      evaluatedMenu: allEvaluated,
+      mealPeriods: evaluated.mealPeriods,
+      schedules,
+      specialOverrides,
+      lowIngredients,
+      publishLogs,
+    });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const rawSession = await requireSession(req);
+    const session = requireManagementSession(rawSession);
+    const body = await req.json();
+    const action = String(body.action || '');
+    const db = await getDb();
+
+    await assertSubscriptionAccess(db, session.businessId);
+
+    if (action === 'adopt_catalogue') {
+      requirePermission(session, PERMISSIONS.PRODUCTS_CREATE);
+      const result = await withTransaction((tx) =>
+        adoptCatalogueItemsForBusiness(tx, {
+          businessId: session.businessId,
+          branchId: String(body.branchId || session.branchId),
+          departmentId: String(body.departmentId || ''),
+          selections: Array.isArray(body.selections) ? body.selections : [],
+        })
+      );
+      await recordAuditLog(db, {
+        businessId: session.businessId,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+        action: 'menu_catalogue_adopted',
+        entityType: 'product',
+        entityId: result.productIds.join(',').slice(0, 80) || 'batch',
+        newValue: { addedCount: result.addedCount },
+      });
+      return NextResponse.json(result, { status: 201 });
+    }
+
+    if (action === 'toggle_availability') {
+      requirePermission(session, PERMISSIONS.POS_ORDERS_MANAGE);
+      const res = await setProductLiveAvailability(db, {
+        businessId: session.businessId,
+        productId: String(body.productId || ''),
+        available: Boolean(body.available),
+        reason: String(body.reason || ''),
+        actorUserId: session.userId,
+        actorName: session.fullName,
+      });
+      return NextResponse.json(res);
+    }
+
+    if (action === 'assign_schedule') {
+      requirePermission(session, PERMISSIONS.PRODUCTS_CREATE);
+      const productId = String(body.productId || '');
+      const branchId = body.branchId ? String(body.branchId) : null;
+      const days = Array.isArray(body.daysOfWeek) ? body.daysOfWeek.map(Number) : [Number(body.dayOfWeek)];
+      const mealPeriodKey = String(body.mealPeriodKey || 'all_day');
+      const dailyQtyCap = Number(body.dailyQtyCap || 0);
+
+      const prod = await db
+        .prepare(`SELECT id FROM products WHERE id = ? AND business_id = ?`)
+        .get(productId, session.businessId);
+      if (!prod) {
+        return NextResponse.json({ error: 'Menu item not found' }, { status: 404 });
+      }
+
+      await withTransaction(async (tx) => {
+        await tx
+          .prepare(`UPDATE products SET is_menu_scheduled = 1, updated_at = ? WHERE id = ? AND business_id = ?`)
+          .run(nowIso(), productId, session.businessId);
+
+        for (const day of days) {
+          if (day < 0 || day > 6) continue;
+          const existing = (await tx
+            .prepare(
+              `SELECT id FROM menu_schedules
+               WHERE business_id = ? AND ${branchId ? 'branch_id = ?' : 'branch_id IS NULL'}
+                 AND product_id = ? AND day_of_week = ? AND meal_period_key = ?`
+            )
+            .get(...(branchId ? [session.businessId, branchId, productId, day, mealPeriodKey] : [session.businessId, productId, day, mealPeriodKey]))) as
+            | { id: string }
+            | undefined;
+
+          if (!existing) {
+            await tx
+              .prepare(
+                `INSERT INTO menu_schedules
+                 (id, business_id, branch_id, product_id, day_of_week, meal_period_key, daily_qty_cap, is_active, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+              )
+              .run(newId('msch'), session.businessId, branchId, productId, day, mealPeriodKey, dailyQtyCap, nowIso(), nowIso());
+          } else {
+            await tx
+              .prepare(`UPDATE menu_schedules SET daily_qty_cap = ?, is_active = 1, updated_at = ? WHERE id = ?`)
+              .run(dailyQtyCap, nowIso(), existing.id);
+          }
+        }
+      });
+
+      return NextResponse.json({ ok: true }, { status: 201 });
+    }
+
+    if (action === 'remove_schedule') {
+      requirePermission(session, PERMISSIONS.PRODUCTS_CREATE);
+      const scheduleId = String(body.scheduleId || '');
+      await db
+        .prepare(`DELETE FROM menu_schedules WHERE id = ? AND business_id = ?`)
+        .run(scheduleId, session.businessId);
+      return NextResponse.json({ ok: true });
+    }
+
+    if (action === 'copy_day_schedule') {
+      requirePermission(session, PERMISSIONS.PRODUCTS_CREATE);
+      const sourceDay = Number(body.sourceDay);
+      const targetDays = Array.isArray(body.targetDays) ? body.targetDays.map(Number) : [];
+      const branchId = body.branchId ? String(body.branchId) : null;
+
+      const sourceRows = (await db
+        .prepare(
+          `SELECT product_id, meal_period_key, daily_qty_cap, sort_order
+           FROM menu_schedules
+           WHERE business_id = ? AND day_of_week = ? AND is_active = 1 AND ${branchId ? 'branch_id = ?' : 'branch_id IS NULL'}`
+        )
+        .all(...(branchId ? [session.businessId, sourceDay, branchId] : [session.businessId, sourceDay]))) as Array<{
+        product_id: string;
+        meal_period_key: string;
+        daily_qty_cap: number;
+        sort_order: number;
+      }>;
+
+      let copied = 0;
+      await withTransaction(async (tx) => {
+        for (const targetDay of targetDays) {
+          if (targetDay < 0 || targetDay > 6 || targetDay === sourceDay) continue;
+          for (const row of sourceRows) {
+            const exists = await tx
+              .prepare(
+                `SELECT id FROM menu_schedules
+                 WHERE business_id = ? AND ${branchId ? 'branch_id = ?' : 'branch_id IS NULL'}
+                   AND product_id = ? AND day_of_week = ? AND meal_period_key = ?`
+              )
+              .get(...(branchId ? [session.businessId, branchId, row.product_id, targetDay, row.meal_period_key] : [session.businessId, row.product_id, targetDay, row.meal_period_key]));
+            if (!exists) {
+              await tx
+                .prepare(
+                  `INSERT INTO menu_schedules
+                   (id, business_id, branch_id, product_id, day_of_week, meal_period_key, daily_qty_cap, sort_order, is_active, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+                )
+                .run(newId('msch'), session.businessId, branchId, row.product_id, targetDay, row.meal_period_key, row.daily_qty_cap, row.sort_order, nowIso(), nowIso());
+              copied += 1;
+            }
+          }
+        }
+      });
+
+      return NextResponse.json({ ok: true, copied });
+    }
+
+    if (action === 'copy_week_to_branch') {
+      requirePermission(session, PERMISSIONS.PRODUCTS_CREATE);
+      const sourceBranchId = body.sourceBranchId ? String(body.sourceBranchId) : null;
+      const targetBranchId = String(body.targetBranchId || '');
+      const sourceRows = (await db
+        .prepare(
+          `SELECT product_id, day_of_week, meal_period_key, daily_qty_cap, sort_order
+           FROM menu_schedules
+           WHERE business_id = ? AND is_active = 1 AND ${sourceBranchId ? 'branch_id = ?' : 'branch_id IS NULL'}`
+        )
+        .all(...(sourceBranchId ? [session.businessId, sourceBranchId] : [session.businessId]))) as Array<Record<string, unknown>>;
+
+      let copied = 0;
+      for (const r of sourceRows) {
+        await db
+          .prepare(
+            `INSERT INTO menu_schedules
+             (id, business_id, branch_id, product_id, day_of_week, meal_period_key, daily_qty_cap, sort_order, is_active, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+          )
+          .run(newId('msch'), session.businessId, targetBranchId, r.product_id, r.day_of_week, r.meal_period_key, r.daily_qty_cap, r.sort_order, nowIso(), nowIso());
+        copied += 1;
+      }
+      return NextResponse.json({ ok: true, copied });
+    }
+
+    if (action === 'save_meal_period') {
+      requirePermission(session, PERMISSIONS.BUSINESS_SETTINGS_MANAGE);
+      await ensureDefaultMealPeriods(db, session.businessId);
+      const periodKey = String(body.periodKey || '');
+      await db
+        .prepare(
+          `UPDATE meal_periods
+           SET name = COALESCE(?, name),
+               start_time = COALESCE(?, start_time),
+               end_time = COALESCE(?, end_time),
+               is_24_hours = COALESCE(?, is_24_hours),
+               is_active = COALESCE(?, is_active)
+           WHERE business_id = ? AND period_key = ?`
+        )
+        .run(
+          body.name ?? null,
+          body.startTime ?? null,
+          body.endTime ?? null,
+          body.is24Hours !== undefined ? (body.is24Hours ? 1 : 0) : null,
+          body.isActive !== undefined ? (body.isActive ? 1 : 0) : null,
+          session.businessId,
+          periodKey
+        );
+      return NextResponse.json({ ok: true, mealPeriods: await listMealPeriods(db, session.businessId) });
+    }
+
+    if (action === 'create_special_override') {
+      requirePermission(session, PERMISSIONS.PRODUCTS_CREATE);
+      const overrideDate = String(body.overrideDate || '').trim();
+      const title = String(body.title || '').trim();
+      if (!overrideDate || !title) {
+        return NextResponse.json({ error: 'Special menu date and title are required' }, { status: 400 });
+      }
+      const overrideId = newId('ovd');
+      const items = (body.items || []) as Array<{
+        productId: string;
+        specialPrice?: number;
+        mealPeriodKey?: string;
+        dailyQtyCap?: number;
+      }>;
+
+      await withTransaction(async (tx) => {
+        await tx
+          .prepare(
+            `INSERT INTO special_menu_overrides
+             (id, business_id, branch_id, override_date, title, occasion_type, replace_regular_menu, notes, is_active, created_by_user_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+          )
+          .run(
+            overrideId,
+            session.businessId,
+            body.branchId ? String(body.branchId) : null,
+            overrideDate,
+            title,
+            String(body.occasionType || 'special'),
+            body.replaceRegularMenu === false ? 0 : 1,
+            String(body.notes || ''),
+            session.userId,
+            nowIso()
+          );
+
+        for (const it of items) {
+          await tx
+            .prepare(
+              `INSERT INTO special_menu_override_items
+               (id, override_id, business_id, product_id, special_price, meal_period_key, daily_qty_cap)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`
+            )
+            .run(
+              newId('ovi'),
+              overrideId,
+              session.businessId,
+              it.productId,
+              it.specialPrice !== undefined ? Number(it.specialPrice) : null,
+              String(it.mealPeriodKey || 'all_day'),
+              Number(it.dailyQtyCap || 0)
+            );
+        }
+
+        await recordAuditLog(tx, {
+          businessId: session.businessId,
+          actorUserId: session.userId,
+          actorName: session.fullName,
+          action: 'special_menu_override_created',
+          entityType: 'special_menu_override',
+          entityId: overrideId,
+          newValue: { overrideDate, title, itemsCount: items.length },
+        });
+      });
+
+      return NextResponse.json({ id: overrideId, overrideDate, title }, { status: 201 });
+    }
+
+    if (action === 'toggle_special_override') {
+      requirePermission(session, PERMISSIONS.PRODUCTS_CREATE);
+      await db
+        .prepare(`UPDATE special_menu_overrides SET is_active = ? WHERE id = ? AND business_id = ?`)
+        .run(body.isActive ? 1 : 0, String(body.overrideId || ''), session.businessId);
+      return NextResponse.json({ ok: true });
+    }
+
+    return NextResponse.json({ error: 'Unsupported menu management action' }, { status: 400 });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}

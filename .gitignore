@@ -7,10 +7,14 @@
 /.next/
 /out/
 
-# Local SQLite database & uploads
+# Local SQLite database & private encrypted storage
 /data/*.db
 /data/*.db-wal
 /data/*.db-shm
+/data/private_guest_ids/
+/data/uploads/
+/private_storage/
+/.private_storage/
 
 # Environment files (never commit Supabase passwords or secret keys)
 .env

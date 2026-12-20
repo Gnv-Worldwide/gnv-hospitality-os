@@ -1,8 +1,15 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { Download, Settings } from 'lucide-react';
+import { Download, Settings, ShieldCheck } from 'lucide-react';
 import { formatMoney } from '@/lib/utils/format';
+import {
+  DEFAULT_GUEST_REGISTRATION_CONFIG_CLIENT,
+  ExpiredDocumentPolicy,
+  GuestFieldRequirement,
+  GuestIdRequirementMode,
+  GuestRegistrationConfig,
+} from '@/lib/domain/guest-registration-types';
 
 export function ReportsPanel({
   currency,
@@ -38,7 +45,7 @@ export function ReportsPanel({
     loadReports();
   }, [loadReports]);
 
-  const exportUrl = (type: string, format: 'pdf' | 'excel') => {
+  const exportUrl = (type: string, format: 'pdf' | 'excel' | 'csv') => {
     const qs = new URLSearchParams({ type, format });
     if (filters.branchId) qs.set('branchId', filters.branchId);
     return `/api/manager/reports/export?${qs.toString()}`;
@@ -88,6 +95,8 @@ export function ReportsPanel({
             ['pnl', 'P&L'],
             ['inventory', 'Inventory'],
             ['bookings', 'Bookings'],
+            ['expenses', 'Expenses'],
+            ['wastage', 'Wastage & Loss'],
           ].map(([type, label]) => (
             <div key={type} className="inline-flex rounded-xl border border-[var(--border-subtle)] overflow-hidden">
               <a
@@ -101,6 +110,12 @@ export function ReportsPanel({
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 border-l border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)] font-medium"
               >
                 Excel
+              </a>
+              <a
+                href={exportUrl(type, 'csv')}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 border-l border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)] font-medium"
+              >
+                CSV
               </a>
             </div>
           ))}
@@ -164,10 +179,21 @@ export function SettingsPanel({ onSaved }: { onSaved: () => void }) {
     paystackPublicKey: '',
     paystackSecretKey: '',
     paystackEnabled: false,
-    flutterwavePublicKey: '',
-    flutterwaveSecretKey: '',
-    flutterwaveEnabled: false,
+    brandPrimaryColor: '#0284c7',
+    brandAccentColor: '#10b981',
+    coverUrl: '',
+    customDomain: '',
+    showPoweredByFooter: true,
+    instagramUrl: '',
+    whatsappNumber: '',
+    menuPublishTime: '06:00',
+    allowAlcohol: true,
+    menuMode: 'scheduled',
+    inventoryDeductionStage: 'preparing',
   });
+  const [guestRegConfig, setGuestRegConfig] = useState<GuestRegistrationConfig>(
+    DEFAULT_GUEST_REGISTRATION_CONFIG_CLIENT
+  );
   const [msg, setMsg] = useState('');
 
   useEffect(() => {
@@ -176,7 +202,6 @@ export function SettingsPanel({ onSaved }: { onSaved: () => void }) {
       .then((json) => {
         if (!json.business) return;
         const ps = (json.paymentProviders || []).find((p: { provider: string }) => p.provider === 'paystack');
-        const fw = (json.paymentProviders || []).find((p: { provider: string }) => p.provider === 'flutterwave');
         setForm((f) => ({
           ...f,
           name: json.business.name || '',
@@ -194,9 +219,21 @@ export function SettingsPanel({ onSaved }: { onSaved: () => void }) {
           deliveryFee: String(json.business.delivery_fee ?? 1500),
           paystackPublicKey: ps?.public_key || '',
           paystackEnabled: Boolean(ps?.is_enabled),
-          flutterwavePublicKey: fw?.public_key || '',
-          flutterwaveEnabled: Boolean(fw?.is_enabled),
+          brandPrimaryColor: json.business.brand_primary_color || '#0284c7',
+          brandAccentColor: json.business.brand_accent_color || '#10b981',
+          coverUrl: json.business.cover_url || '',
+          customDomain: json.business.custom_domain || '',
+          showPoweredByFooter: Number(json.business.show_powered_by_footer ?? 1) === 1,
+          instagramUrl: json.socialLinks?.instagram || '',
+          whatsappNumber: json.socialLinks?.whatsapp || '',
+          menuPublishTime: json.business.menu_publish_time || '06:00',
+          allowAlcohol: Number(json.business.allow_alcohol ?? 1) === 1,
+          menuMode: json.business.menu_mode || 'scheduled',
+          inventoryDeductionStage: json.business.inventory_deduction_stage || 'preparing',
         }));
+        if (json.business.guestRegistrationConfig) {
+          setGuestRegConfig(json.business.guestRegistrationConfig);
+        }
       })
       .catch(() => undefined);
   }, []);
@@ -220,6 +257,20 @@ export function SettingsPanel({ onSaved }: { onSaved: () => void }) {
         receiptFooter: form.receiptFooter,
         supportsDelivery: form.supportsDelivery,
         deliveryFee: Number(form.deliveryFee || 0),
+        brandPrimaryColor: form.brandPrimaryColor,
+        brandAccentColor: form.brandAccentColor,
+        coverUrl: form.coverUrl,
+        customDomain: form.customDomain || null,
+        showPoweredByFooter: form.showPoweredByFooter,
+        socialLinks: {
+          instagram: form.instagramUrl || undefined,
+          whatsapp: form.whatsappNumber || undefined,
+        },
+        menuPublishTime: form.menuPublishTime,
+        allowAlcohol: form.allowAlcohol,
+        menuMode: form.menuMode,
+        inventoryDeductionStage: form.inventoryDeductionStage,
+        guestRegistrationConfig: guestRegConfig,
       }),
     });
     if (form.paystackPublicKey || form.paystackSecretKey) {
@@ -236,21 +287,7 @@ export function SettingsPanel({ onSaved }: { onSaved: () => void }) {
         }),
       });
     }
-    if (form.flutterwavePublicKey || form.flutterwaveSecretKey) {
-      await fetch('/api/manager/settings', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          paymentProvider: {
-            provider: 'flutterwave',
-            publicKey: form.flutterwavePublicKey,
-            secretKey: form.flutterwaveSecretKey || undefined,
-            isEnabled: form.flutterwaveEnabled,
-          },
-        }),
-      });
-    }
-    setMsg('Business settings & payment gateways saved.');
+    setMsg('Business settings & payment gateway saved.');
     onSaved();
   };
 
@@ -323,8 +360,209 @@ export function SettingsPanel({ onSaved }: { onSaved: () => void }) {
       </div>
 
       <div className="border-t border-[var(--border-subtle)] pt-4 space-y-3">
-        <h4 className="font-semibold text-sm">Nigerian Payment Gateways (Paystack & Flutterwave)</h4>
+        <h4 className="font-semibold text-sm">Smart Menu Automation & Inventory Deduction Policy</h4>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-[var(--text-secondary)] mb-1">Daily Menu Auto-Publish Time</label>
+            <input
+              type="time"
+              value={form.menuPublishTime}
+              onChange={(e) => setForm((f) => ({ ...f, menuPublishTime: e.target.value }))}
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+            />
+          </div>
+          <div>
+            <label className="block text-[var(--text-secondary)] mb-1">Menu Operating Mode</label>
+            <select
+              value={form.menuMode}
+              onChange={(e) => setForm((f) => ({ ...f, menuMode: e.target.value }))}
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+            >
+              <option value="scheduled">Smart 7-Day Scheduled Menu</option>
+              <option value="always_open">Always Available (Unscheduled)</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-[var(--text-secondary)] mb-1">Ingredient / Stock Deduction Trigger</label>
+            <select
+              value={form.inventoryDeductionStage}
+              onChange={(e) => setForm((f) => ({ ...f, inventoryDeductionStage: e.target.value }))}
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+            >
+              <option value="received">When Order is Placed (Received)</option>
+              <option value="accepted">When Kitchen/Bar Accepts Order</option>
+              <option value="preparing">When Preparation Starts (Recommended)</option>
+              <option value="completed">When Order is Completed / Served</option>
+            </select>
+          </div>
+          <div className="flex items-center pt-4">
+            <label className="flex items-center gap-2 cursor-pointer font-medium">
+              <input
+                type="checkbox"
+                checked={form.allowAlcohol}
+                onChange={(e) => setForm((f) => ({ ...f, allowAlcohol: e.target.checked }))}
+              />
+              <span>Permit Alcoholic Beverages on Customer Menu</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div className="border-t border-[var(--border-subtle)] pt-4 space-y-3">
+        <h4 className="font-semibold text-sm">White-Label Customer Storefront & Custom QR Domain</h4>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-[var(--text-secondary)] mb-1">Brand Primary Color</label>
+            <div className="flex items-center gap-2">
+              <input type="color" value={form.brandPrimaryColor} onChange={(e) => setForm((f) => ({ ...f, brandPrimaryColor: e.target.value }))} className="h-9 w-12 rounded border border-[var(--border-subtle)] bg-[var(--bg-app)]" />
+              <input value={form.brandPrimaryColor} onChange={(e) => setForm((f) => ({ ...f, brandPrimaryColor: e.target.value }))} className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 font-mono" />
+            </div>
+          </div>
+          <div>
+            <label className="block text-[var(--text-secondary)] mb-1">Brand Accent Color</label>
+            <div className="flex items-center gap-2">
+              <input type="color" value={form.brandAccentColor} onChange={(e) => setForm((f) => ({ ...f, brandAccentColor: e.target.value }))} className="h-9 w-12 rounded border border-[var(--border-subtle)] bg-[var(--bg-app)]" />
+              <input value={form.brandAccentColor} onChange={(e) => setForm((f) => ({ ...f, brandAccentColor: e.target.value }))} className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 font-mono" />
+            </div>
+          </div>
+          <div>
+            <label className="block text-[var(--text-secondary)] mb-1">Custom White-Label Domain (optional)</label>
+            <input value={form.customDomain} onChange={(e) => setForm((f) => ({ ...f, customDomain: e.target.value }))} placeholder="menu.yourhotel.com" className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+          </div>
+          <div>
+            <label className="block text-[var(--text-secondary)] mb-1">Hero Cover Image URL</label>
+            <input value={form.coverUrl} onChange={(e) => setForm((f) => ({ ...f, coverUrl: e.target.value }))} placeholder="/images/cover-hotel.svg" className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+          </div>
+          <div>
+            <label className="block text-[var(--text-secondary)] mb-1">Instagram Handle / URL</label>
+            <input value={form.instagramUrl} onChange={(e) => setForm((f) => ({ ...f, instagramUrl: e.target.value }))} placeholder="@yourvenue" className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+          </div>
+          <div>
+            <label className="block text-[var(--text-secondary)] mb-1">WhatsApp Order / Concierge Number</label>
+            <input value={form.whatsappNumber} onChange={(e) => setForm((f) => ({ ...f, whatsappNumber: e.target.value }))} placeholder="+234800..." className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+          </div>
+          <div className="sm:col-span-2">
+            <label className="flex items-center gap-2 cursor-pointer font-medium">
+              <input
+                type="checkbox"
+                checked={form.showPoweredByFooter}
+                onChange={(e) => setForm((f) => ({ ...f, showPoweredByFooter: e.target.checked }))}
+              />
+              <span>Show discreet &quot;Powered by HOSPITALITY OS&quot; attribution in customer footer</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div className="border-t border-[var(--border-subtle)] pt-4 space-y-3">
+        <h4 className="font-semibold text-sm flex items-center gap-2">
+          <ShieldCheck className="w-4 h-4 text-emerald-400" />
+          Hotel Guest Registration, ID Verification & Privacy Policy
+        </h4>
+        <p className="text-[11px] text-[var(--text-secondary)]">
+          Full Name and Phone Number are always required for hotel room reservations. Configure optional guest fields, ID requirements, and automatic document retention below (does not apply to restaurant food/drink orders).
+        </p>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label className="block text-[var(--text-secondary)] mb-1">Guest Identification Requirement</label>
+            <select
+              value={guestRegConfig.idRequirementMode}
+              onChange={(e) =>
+                setGuestRegConfig((c) => ({ ...c, idRequirementMode: e.target.value as GuestIdRequirementMode }))
+              }
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+            >
+              <option value="optional_at_booking">Optional at Booking (Recommended)</option>
+              <option value="required_at_checkin">Required at Physical Check-In Only</option>
+              <option value="required_at_booking">Required at Online Booking</option>
+              <option value="hidden">Disabled / Do Not Collect</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-[var(--text-secondary)] mb-1">Expired ID Document Policy</label>
+            <select
+              value={guestRegConfig.expiredDocumentPolicy || 'warn'}
+              onChange={(e) =>
+                setGuestRegConfig((c) => ({ ...c, expiredDocumentPolicy: e.target.value as ExpiredDocumentPolicy }))
+              }
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+            >
+              <option value="warn">Warn Only (Allow &amp; Flag Staff)</option>
+              <option value="block_checkin">Allow Booking, Block Check-In</option>
+              <option value="block_booking">Block Booking &amp; Check-In</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-[var(--text-secondary)] mb-1">ID Document Auto-Purge Retention (Days)</label>
+            <input
+              type="number"
+              min={7}
+              max={3650}
+              value={guestRegConfig.idRetentionDays}
+              onChange={(e) =>
+                setGuestRegConfig((c) => ({ ...c, idRetentionDays: Number(e.target.value || 90) }))
+              }
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+            />
+          </div>
+        </div>
+
+        <label className="flex items-center gap-2 cursor-pointer font-medium">
+          <input
+            type="checkbox"
+            checked={guestRegConfig.collectIdDocumentImage}
+            onChange={(e) => setGuestRegConfig((c) => ({ ...c, collectIdDocumentImage: e.target.checked }))}
+          />
+          <span>Allow uploading encrypted ID document scan/photo (requires explicit guest consent)</span>
+        </label>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          {(
+            [
+              ['email', 'Email Address'],
+              ['address', 'Residential Address'],
+              ['city', 'City'],
+              ['stateRegion', 'State / Region'],
+              ['country', 'Country'],
+              ['nationality', 'Nationality'],
+              ['dateOfBirth', 'Date of Birth'],
+              ['gender', 'Gender'],
+            ] as Array<[keyof GuestRegistrationConfig['fields'], string]>
+          ).map(([fieldKey, label]) => (
+            <div key={fieldKey}>
+              <label className="block text-[11px] text-[var(--text-secondary)] mb-1">{label}</label>
+              <select
+                value={guestRegConfig.fields[fieldKey]}
+                onChange={(e) =>
+                  setGuestRegConfig((c) => ({
+                    ...c,
+                    fields: { ...c.fields, [fieldKey]: e.target.value as GuestFieldRequirement },
+                  }))
+                }
+                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2 py-1.5 text-[11px]"
+              >
+                <option value="optional">Optional</option>
+                <option value="required">Required</option>
+                <option value="hidden">Hidden</option>
+              </select>
+            </div>
+          ))}
+        </div>
+
+        <div>
+          <label className="block text-[var(--text-secondary)] mb-1">Guest Privacy Consent Notice</label>
+          <textarea
+            rows={2}
+            value={guestRegConfig.privacyNoticeText}
+            onChange={(e) => setGuestRegConfig((c) => ({ ...c, privacyNoticeText: e.target.value }))}
+            className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+          />
+        </div>
+      </div>
+
+      <div className="border-t border-[var(--border-subtle)] pt-4 space-y-3">
+        <h4 className="font-semibold text-sm">Nigerian Payment Gateway (Paystack)</h4>
+        <div className="max-w-md">
           <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 space-y-2">
             <label className="flex items-center justify-between font-semibold">
               <span>Paystack Integration</span>
@@ -332,14 +570,6 @@ export function SettingsPanel({ onSaved }: { onSaved: () => void }) {
             </label>
             <input placeholder="Paystack Public Key" value={form.paystackPublicKey} onChange={(e) => setForm((f) => ({ ...f, paystackPublicKey: e.target.value }))} className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-1.5" />
             <input type="password" placeholder="Paystack Secret Key (leave blank to keep)" value={form.paystackSecretKey} onChange={(e) => setForm((f) => ({ ...f, paystackSecretKey: e.target.value }))} className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-1.5" />
-          </div>
-          <div className="rounded-xl bg-[var(--bg-elevated)] p-3.5 space-y-2">
-            <label className="flex items-center justify-between font-semibold">
-              <span>Flutterwave Integration</span>
-              <input type="checkbox" checked={form.flutterwaveEnabled} onChange={(e) => setForm((f) => ({ ...f, flutterwaveEnabled: e.target.checked }))} />
-            </label>
-            <input placeholder="Flutterwave Public Key" value={form.flutterwavePublicKey} onChange={(e) => setForm((f) => ({ ...f, flutterwavePublicKey: e.target.value }))} className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-1.5" />
-            <input type="password" placeholder="Flutterwave Secret Key (leave blank to keep)" value={form.flutterwaveSecretKey} onChange={(e) => setForm((f) => ({ ...f, flutterwaveSecretKey: e.target.value }))} className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-1.5" />
           </div>
         </div>
       </div>

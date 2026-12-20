@@ -4,6 +4,8 @@ import { requireManagementSession, requirePermission, requireSession } from '@/l
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { encryptSecret } from '@/lib/auth/crypto';
+import { syncBusinessEmailDirectory } from '@/lib/email/centre';
+import { normalizeGuestRegistrationConfig } from '@/lib/domain/guest-registration';
 import { handleApiError, safeJsonParse } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -14,8 +16,10 @@ export async function GET(req: NextRequest) {
 
     const business = (await db
       .prepare(
-        `SELECT b.*, bp.logo_url, bp.cover_url, bp.description, bp.phone, bp.email, bp.website, bp.operating_hours, bp.services_json,
-                bp.tax_id, bp.receipt_footer, bp.receipt_prefix
+        `SELECT b.*, bp.logo_url, bp.cover_url, bp.gallery_json, bp.description, bp.phone, bp.email, bp.website,
+                bp.operating_hours, bp.services_json, bp.tax_id, bp.receipt_footer, bp.receipt_prefix,
+                bp.brand_primary_color, bp.brand_accent_color, bp.custom_domain, bp.social_links_json,
+                bp.show_powered_by_footer, bp.ordering_preferences_json, bp.guest_registration_config_json
          FROM businesses b
          LEFT JOIN business_profiles bp ON bp.business_id = b.id
          WHERE b.id = ?`
@@ -34,6 +38,10 @@ export async function GET(req: NextRequest) {
       business: {
         ...business,
         services: safeJsonParse<string[]>(business?.services_json, []),
+        gallery: safeJsonParse<string[]>(business?.gallery_json, []),
+        socialLinks: safeJsonParse<Record<string, string>>(business?.social_links_json, {}),
+        orderingPreferences: safeJsonParse<Record<string, unknown>>(business?.ordering_preferences_json, {}),
+        guestRegistrationConfig: normalizeGuestRegistrationConfig(business?.guest_registration_config_json),
       },
       paymentProviders: providers,
     });
@@ -63,6 +71,10 @@ export async function PATCH(req: NextRequest) {
              timezone = COALESCE(?, timezone),
              supports_delivery = COALESCE(?, supports_delivery),
              delivery_fee = COALESCE(?, delivery_fee),
+             inventory_deduction_stage = COALESCE(?, inventory_deduction_stage),
+             menu_publish_time = COALESCE(?, menu_publish_time),
+             allow_alcohol = COALESCE(?, allow_alcohol),
+             menu_mode = COALESCE(?, menu_mode),
              updated_at = datetime('now')
            WHERE id = ?`
         )
@@ -76,6 +88,10 @@ export async function PATCH(req: NextRequest) {
           body.timezone ?? null,
           body.supportsDelivery !== undefined ? (body.supportsDelivery ? 1 : 0) : null,
           body.deliveryFee ?? null,
+          body.inventoryDeductionStage ?? null,
+          body.menuPublishTime ?? null,
+          body.allowAlcohol !== undefined ? (body.allowAlcohol ? 1 : 0) : null,
+          body.menuMode ?? null,
           session.businessId
         );
 
@@ -83,6 +99,8 @@ export async function PATCH(req: NextRequest) {
         .prepare(
           `UPDATE business_profiles SET
              logo_url = COALESCE(?, logo_url),
+             cover_url = COALESCE(?, cover_url),
+             gallery_json = COALESCE(?, gallery_json),
              description = COALESCE(?, description),
              phone = COALESCE(?, phone),
              email = COALESCE(?, email),
@@ -91,11 +109,20 @@ export async function PATCH(req: NextRequest) {
              services_json = COALESCE(?, services_json),
              tax_id = COALESCE(?, tax_id),
              receipt_footer = COALESCE(?, receipt_footer),
-             receipt_prefix = COALESCE(?, receipt_prefix)
+             receipt_prefix = COALESCE(?, receipt_prefix),
+             brand_primary_color = COALESCE(?, brand_primary_color),
+             brand_accent_color = COALESCE(?, brand_accent_color),
+             custom_domain = COALESCE(?, custom_domain),
+             social_links_json = COALESCE(?, social_links_json),
+             show_powered_by_footer = COALESCE(?, show_powered_by_footer),
+             ordering_preferences_json = COALESCE(?, ordering_preferences_json),
+             guest_registration_config_json = COALESCE(?, guest_registration_config_json)
            WHERE business_id = ?`
         )
         .run(
           body.logoUrl ?? null,
+          body.coverUrl ?? null,
+          Array.isArray(body.gallery) ? JSON.stringify(body.gallery) : null,
           body.description ?? null,
           body.phone ?? null,
           body.email ?? null,
@@ -105,10 +132,25 @@ export async function PATCH(req: NextRequest) {
           body.taxId ?? null,
           body.receiptFooter ?? null,
           body.receiptPrefix ?? null,
+          body.brandPrimaryColor ?? null,
+          body.brandAccentColor ?? null,
+          body.customDomain ?? null,
+          body.socialLinks ? JSON.stringify(body.socialLinks) : null,
+          body.showPoweredByFooter !== undefined ? (body.showPoweredByFooter ? 1 : 0) : null,
+          body.orderingPreferences ? JSON.stringify(body.orderingPreferences) : null,
+          body.guestRegistrationConfig
+            ? JSON.stringify(normalizeGuestRegistrationConfig(body.guestRegistrationConfig))
+            : null,
           session.businessId
         );
 
-      if (body.paymentProvider && (body.paymentProvider.provider === 'paystack' || body.paymentProvider.provider === 'flutterwave')) {
+      if (body.paymentProvider) {
+        if (body.paymentProvider.provider !== 'paystack') {
+          return NextResponse.json(
+            { error: 'Unsupported payment provider. Only Paystack is supported.' },
+            { status: 400 }
+          );
+        }
         const p = body.paymentProvider;
         const existing = await tx
           .prepare(`SELECT id FROM payment_provider_configs WHERE business_id = ? AND provider = ?`)
@@ -160,6 +202,9 @@ export async function PATCH(req: NextRequest) {
         newValue: { ...body, paymentProvider: body.paymentProvider ? { provider: body.paymentProvider.provider } : undefined },
       });
     });
+
+    const db = await getDb();
+    await syncBusinessEmailDirectory(db, session.businessId);
 
     return NextResponse.json({ ok: true });
   } catch (err) {

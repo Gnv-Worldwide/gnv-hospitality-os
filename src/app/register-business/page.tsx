@@ -4,6 +4,7 @@ import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Award, Building2, Upload } from 'lucide-react';
+import { BrandLogo } from '@/components/ui/BrandLogo';
 import { formatMoney } from '@/lib/utils/format';
 
 const BUSINESS_CATEGORIES = [
@@ -60,8 +61,14 @@ export default function RegisterBusinessPage() {
   }>>([]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [idempotencyKey, setIdempotencyKey] = useState('');
 
   useEffect(() => {
+    const newKey =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `bizreg_${crypto.randomUUID()}`
+        : `bizreg_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    setIdempotencyKey(newKey);
     fetch('/api/public/plans')
       .then((r) => r.json())
       .then((d) => {
@@ -89,44 +96,71 @@ export default function RegisterBusinessPage() {
     try {
       const res = await fetch('/api/businesses/register', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idempotencyKey ? { 'x-idempotency-key': idempotencyKey } : {}),
+        },
         body: JSON.stringify({
           ...form,
+          idempotencyKey,
           taxRate: Number(form.taxRate),
           serviceChargeRate: Number(form.serviceChargeRate),
           branchCount: Number(form.branchCount),
         }),
+        signal: AbortSignal.timeout(32_000),
       });
-      const data = await res.json();
+      const isJson = (res.headers.get('content-type') || '').includes('application/json');
+      const data = isJson ? await res.json().catch(() => ({})) : {};
       if (!res.ok) {
-        setError(data.error || 'Business registration failed');
+        setError(
+          data.error ||
+            (res.status >= 500
+              ? 'Server or database connection timed out temporarily. Tap Create Business again — your request is protected against duplicates.'
+              : 'Business registration failed')
+        );
         return;
       }
       router.push(data.redirectTo || '/manager');
+    } catch (err) {
+      const isAbort = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+      setError(
+        isAbort
+          ? 'The registration request took too long to respond. Please tap Create Business again cleanly — duplicate accounts are automatically prevented.'
+          : 'Network error during registration. Check your connection and tap Create Business to retry safely.'
+      );
     } finally {
       setLoading(false);
     }
   };
 
-  const setField = (key: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) =>
+  const setField = (key: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
+    if (key === 'ownerEmail' || key === 'businessName') {
+      const nextKey =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? `bizreg_${crypto.randomUUID()}`
+          : `bizreg_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      setIdempotencyKey(nextKey);
+    }
     setForm((prev) => ({ ...prev, [key]: e.target.value }));
+  };
 
   return (
     <div className="min-h-screen bg-[var(--bg-app)] py-8 px-4">
       <div className="max-w-4xl mx-auto rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 sm:p-8 space-y-6 shadow-2xl">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] pb-4">
-          <div>
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[var(--border-subtle)] pb-4">
+          <div className="min-w-0 flex-1">
             <Link href="/" className="text-xs font-semibold text-sky-400 hover:underline">
               ← Back to HOSPITALITY OS
             </Link>
             <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2 pt-1">
-              <Building2 className="w-6 h-6 text-sky-400" />
-              Register Hospitality Business — GNV Hospitality Management
+              <Building2 className="w-6 h-6 text-sky-400 shrink-0" />
+              <span>Register Hospitality Business — HOSPITALITY OS</span>
             </h1>
             <p className="text-xs text-[var(--text-secondary)]">
               Provisions your isolated database workspace, public directory page, branches, starter departments, and CEO account.
             </p>
           </div>
+          <BrandLogo variant="full" size="sm" className="shrink-0" />
         </div>
 
         {error && (
@@ -177,7 +211,7 @@ export default function RegisterBusinessPage() {
                 <label className="block text-xs text-[var(--text-secondary)] mb-1">Business Logo</label>
                 <label className="flex items-center gap-2 rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 cursor-pointer text-xs">
                   <Upload className="w-4 h-4 text-sky-400" />
-                  <span>{form.logoUrl ? 'Logo uploaded ✓' : 'Upload PNG/JPG/SVG logo'}</span>
+                  <span>{form.logoUrl ? 'Logo uploaded ✓' : 'Upload PNG/JPG/WebP logo'}</span>
                   <input type="file" accept="image/*" onChange={handleLogoUpload} className="hidden" />
                 </label>
               </div>

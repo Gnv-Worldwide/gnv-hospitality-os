@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
-import { CheckCircle2, CreditCard, ShieldCheck, X } from 'lucide-react';
+import { CheckCircle2, CreditCard, ExternalLink, ShieldCheck, X } from 'lucide-react';
 import { formatMoney } from '@/lib/utils/format';
 
 export interface PendingGatewaySession {
@@ -11,9 +11,11 @@ export interface PendingGatewaySession {
   businessName: string;
   amount: number;
   currency: string;
-  provider: 'paystack' | 'flutterwave' | 'online';
+  provider: 'paystack' | 'online';
   gatewayRef: string;
   mode: 'live' | 'test' | 'offline_channel';
+  authorizationUrl?: string;
+  requiresExternalRedirect?: boolean;
   instructions: string;
 }
 
@@ -41,7 +43,7 @@ export function PaymentVerificationModal({
           reservationId: session.reservationId,
           provider: session.provider,
           gatewayRef: session.gatewayRef,
-          confirmSandbox: true,
+          confirmSandbox: !session.requiresExternalRedirect,
         }),
       });
       const json = await res.json();
@@ -107,7 +109,7 @@ export function PaymentVerificationModal({
           <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-400">{error}</div>
         )}
 
-        <div className="flex justify-end gap-2 pt-1">
+        <div className="flex flex-wrap justify-end gap-2 pt-1">
           <button
             type="button"
             onClick={onClose}
@@ -115,6 +117,17 @@ export function PaymentVerificationModal({
           >
             Pay Later / Counter
           </button>
+          {session.authorizationUrl && (
+            <a
+              href={session.authorizationUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              Open {session.provider.toUpperCase()} Checkout
+            </a>
+          )}
           <button
             type="button"
             disabled={verifying}
@@ -122,7 +135,11 @@ export function PaymentVerificationModal({
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50"
           >
             <CheckCircle2 className="w-4 h-4" />
-            {verifying ? 'Verifying Payment...' : 'Authorize & Verify Payment'}
+            {verifying
+              ? 'Verifying Payment...'
+              : session.authorizationUrl
+                ? 'Verify Completed Payment'
+                : 'Verify Sandbox Payment'}
           </button>
         </div>
       </div>

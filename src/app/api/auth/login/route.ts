@@ -24,12 +24,14 @@ export async function POST(req: NextRequest) {
     const db = await getDb();
     const user = (await db
       .prepare(
-        `SELECT u.id, u.email, u.full_name, u.password_hash, u.portal_type, u.platform_role, u.is_active,
+        `SELECT u.id, u.email, u.full_name, u.password_hash, u.portal_type, u.platform_role, u.email_verified, u.is_active,
                 e.business_id, e.branch_id, e.department_id, e.role, e.status AS emp_status,
-                d.type AS department_type, d.name AS department_name
+                d.type AS department_type, d.name AS department_name,
+                rd.id AS rider_id, rd.rider_type, rd.business_id AS rider_business_id, rd.branch_id AS rider_branch_id, rd.account_status AS rider_status
          FROM users u
          LEFT JOIN employees e ON e.user_id = u.id
          LEFT JOIN departments d ON d.id = e.department_id
+         LEFT JOIN riders rd ON rd.user_id = u.id
          WHERE LOWER(u.email) = ?`
       )
       .get(email)) as Record<string, unknown> | undefined;
@@ -42,8 +44,23 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'This user account has been deactivated' }, { status: 403 });
     }
 
-    if ((user.portal_type === 'staff' || user.portal_type === 'ceo') && user.emp_status !== 'active') {
+    if (Number(user.email_verified ?? 1) === 0) {
+      return NextResponse.json(
+        {
+          error: 'Please verify your email address with the 6-digit code before signing in.',
+          code: 'EMAIL_NOT_VERIFIED',
+          requiresEmailVerification: true,
+          email: user.email,
+        },
+        { status: 403 }
+      );
+    }
+
+    if ((user.portal_type === 'staff' || user.portal_type === 'ceo') && user.emp_status && user.emp_status !== 'active') {
       return NextResponse.json({ error: 'Your staff account is currently suspended. Contact management.' }, { status: 403 });
+    }
+    if (user.rider_id && user.rider_status !== 'active') {
+      return NextResponse.json({ error: 'Your rider account is suspended or pending approval.' }, { status: 403 });
     }
 
     if (expectedPortal === 'staff' && user.portal_type === 'customer') {
@@ -55,8 +72,8 @@ export async function POST(req: NextRequest) {
 
     const session = await createUserSession({
       userId: String(user.id),
-      businessId: user.business_id ? String(user.business_id) : null,
-      branchId: user.branch_id ? String(user.branch_id) : null,
+      businessId: user.business_id ? String(user.business_id) : user.rider_business_id ? String(user.rider_business_id) : null,
+      branchId: user.branch_id ? String(user.branch_id) : user.rider_branch_id ? String(user.rider_branch_id) : null,
       deviceInfo: req.headers.get('user-agent') || '',
       ipAddress: ip,
     });
@@ -64,7 +81,9 @@ export async function POST(req: NextRequest) {
     const redirectTo =
       user.portal_type === 'platform_admin'
         ? '/super-admin'
-        : user.portal_type === 'ceo' || user.role === 'manager' || user.role === 'branch_manager'
+        : user.role === 'rider' || user.rider_id
+        ? '/rider'
+        : user.portal_type === 'ceo' || user.role === 'manager' || user.role === 'branch_manager' || user.role === 'delivery_manager'
         ? '/manager'
         : user.role === 'accountant'
         ? '/accountant'

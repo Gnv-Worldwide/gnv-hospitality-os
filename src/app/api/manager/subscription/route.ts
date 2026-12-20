@@ -70,7 +70,13 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === 'initiate_gateway') {
-      const provider = body.provider === 'flutterwave' ? 'flutterwave' : 'paystack';
+      if (body.provider === 'flutterwave') {
+        return NextResponse.json(
+          { error: 'Flutterwave has been removed. Only Paystack is supported for subscription billing.' },
+          { status: 400 }
+        );
+      }
+      const provider = 'paystack' as const;
       const init = await initiateGnvSubscriptionGatewayPayment(db, {
         businessId: session.businessId,
         invoiceId: String(body.invoiceId || ''),

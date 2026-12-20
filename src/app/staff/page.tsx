@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import {
   ChefHat,
@@ -19,13 +20,24 @@ import {
   Wine,
 } from 'lucide-react';
 import { PortalShell, NavItem } from '@/components/ui/PortalShell';
-import { ReceptionPanel } from '@/components/staff/ReceptionPanel';
-import { ShiftClosingPanel } from '@/components/staff/ShiftClosingPanel';
-import { CashierDrawerPanel, StaffApprovalsAndCountPanel } from '@/components/staff/CashierAndCountPanels';
-import { AddCustomerBillPanel } from '@/components/staff/AddCustomerBillPanel';
-import { ReceiptPreviewModal } from '@/components/receipts/ReceiptPreviewModal';
+import { BrandLoadingScreen } from '@/components/ui/BrandLoadingScreen';
+import { PanelSkeleton } from '@/components/ui/PanelSkeleton';
 import { formatMoney } from '@/lib/utils/format';
-import { enqueueOfflineTx, loadAuthorizedCache, saveAuthorizedCache } from '@/lib/offline/idb';
+import { subscribeRealtimeChannels } from '@/lib/events/realtime-client';
+import { clearSensitiveOfflineCache, enqueueOfflineTx, loadAuthorizedCache, saveAuthorizedCache } from '@/lib/offline/idb';
+
+const ReceptionPanel = dynamic(() => import('@/components/staff/ReceptionPanel').then((m) => m.ReceptionPanel), { loading: () => <PanelSkeleton /> });
+const ShiftClosingPanel = dynamic(() => import('@/components/staff/ShiftClosingPanel').then((m) => m.ShiftClosingPanel), { loading: () => <PanelSkeleton /> });
+const CashierDrawerPanel = dynamic(() => import('@/components/staff/CashierAndCountPanels').then((m) => m.CashierDrawerPanel), { loading: () => <PanelSkeleton /> });
+const StaffApprovalsAndCountPanel = dynamic(() => import('@/components/staff/CashierAndCountPanels').then((m) => m.StaffApprovalsAndCountPanel), { loading: () => <PanelSkeleton /> });
+const AddCustomerBillPanel = dynamic(() => import('@/components/staff/AddCustomerBillPanel').then((m) => m.AddCustomerBillPanel), { loading: () => <PanelSkeleton /> });
+const ReceiptPreviewModal = dynamic(() => import('@/components/receipts/ReceiptPreviewModal').then((m) => m.ReceiptPreviewModal));
+const DeviceSessionsPanel = dynamic(() => import('@/components/ui/DeviceSessionsPanel').then((m) => m.DeviceSessionsPanel), { loading: () => <PanelSkeleton /> });
+import {
+  DepartmentOrderRespondModal,
+  NotificationPrefsBar,
+  StaffNotificationPrefs,
+} from '@/components/staff/DepartmentOrderWorkflowModal';
 
 interface StaffWorkspace {
   session: {
@@ -37,7 +49,7 @@ interface StaffWorkspace {
     businessId: string;
     branchId: string;
   };
-  business: { name: string; currency: string; tax_rate: number; service_charge_rate: number };
+  business: { name: string; currency: string; tax_rate: number; service_charge_rate: number; logo_url?: string };
   branch: { id: string; name: string; closing_time: string; timezone: string };
   department: { id: string; name: string; type: string; description: string };
   availableDepartments: Array<{ id: string; name: string; type: string }>;
@@ -67,12 +79,20 @@ interface StaffWorkspace {
     customer_name: string;
     table_or_room_label: string;
     special_instructions: string;
+    delivery_address?: string;
     status: string;
     subtotal: number;
     payment_status: string;
+    estimated_prep_minutes?: number | null;
+    estimated_ready_at?: string | null;
+    escalated_at?: string | null;
+    delivery_ref?: string | null;
+    delivery_status?: string | null;
+    rider_name?: string | null;
     created_at: string;
     items: Array<{ id: string; product_name: string; quantity: number; serving_unit: string; line_total: number }>;
   }>;
+  notificationPreferences?: StaffNotificationPrefs;
   transactions: Array<{
     id: string;
     payment_ref: string;
@@ -114,6 +134,20 @@ export default function StaffPortalPage() {
   const [activeTab, setActiveTab] = useState('dashboard');
   const [feedback, setFeedback] = useState<string>('');
   const [receiptFolioId, setReceiptFolioId] = useState<string | null>(null);
+  const [respondModal, setRespondModal] = useState<{
+    deptOrderId: string;
+    orderRef: string;
+    customerName: string;
+    mode: 'accept' | 'reject' | 'request_more_time';
+    defaultMinutes: number;
+  } | null>(null);
+  const [notifPrefs, setNotifPrefs] = useState<StaffNotificationPrefs>({
+    inAppEnabled: true,
+    soundEnabled: true,
+    pushEnabled: false,
+    emailEnabled: true,
+    mutedCategories: [],
+  });
 
   // Quick POS state
   const [posItems, setPosItems] = useState<Array<{ productId: string; name: string; unitPrice: number; quantity: number; servingUnit: string }>>([]);
@@ -124,39 +158,121 @@ export default function StaffPortalPage() {
 
   // Stock Wastage / Movement state
   const [stockForm, setStockForm] = useState({ productId: '', movementType: 'wastage', quantity: '1', reason: '' });
+  const [staffMenu, setStaffMenu] = useState<{
+    localClock?: { weekdayName?: string; localDate: string; currentHHmm?: string; timezone: string };
+    items: Array<{
+      id: string;
+      name: string;
+      product_type: string;
+      selling_price: number;
+      availabilityStatus: string;
+      availabilityLabel: string;
+      sold_out_manual: number;
+      sold_out_reason?: string;
+      availability_updated_by?: string;
+    }>;
+  }>({ items: [] });
 
   const loadWorkspace = useCallback(async () => {
     try {
       const qs = selectedDeptId ? `?departmentId=${encodeURIComponent(selectedDeptId)}` : '';
-      const res = await fetch(`/api/staff/workspace${qs}`);
+      const [res, menuRes] = await Promise.all([
+        fetch(`/api/staff/workspace${qs}`),
+        fetch(`/api/staff/menu${qs}`),
+      ]);
       if (res.status === 401 || res.status === 403) {
+        await clearSensitiveOfflineCache();
         router.push('/staff/login');
         return;
       }
       if (!res.ok) return;
       const json = (await res.json()) as StaffWorkspace;
       setWorkspace(json);
+      if (json.notificationPreferences) setNotifPrefs(json.notificationPreferences);
+      if (menuRes.ok) {
+        const menuJson = await menuRes.json();
+        setStaffMenu(menuJson);
+        await saveAuthorizedCache('staff_menu_latest', menuJson);
+      }
       await saveAuthorizedCache('staff_workspace_latest', json);
       if (!stockForm.productId && json.products?.length > 0) {
         setStockForm((p) => ({ ...p, productId: json.products[0].id }));
       }
     } catch {
-      const cached = await loadAuthorizedCache<StaffWorkspace>('staff_workspace_latest');
+      const [cached, cachedMenu] = await Promise.all([
+        loadAuthorizedCache<StaffWorkspace>('staff_workspace_latest'),
+        loadAuthorizedCache<typeof staffMenu>('staff_menu_latest'),
+      ]);
       if (cached) setWorkspace(cached);
+      if (cachedMenu) setStaffMenu(cachedMenu);
     }
   }, [router, selectedDeptId, stockForm.productId]);
 
   useEffect(() => {
     loadWorkspace();
-    const id = setInterval(loadWorkspace, 12_000);
-    return () => clearInterval(id);
-  }, [loadWorkspace]);
+    let sseOpen = false;
+    let rtOpen = false;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRefresh = () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+          loadWorkspace();
+        }
+      }, 250);
+    };
+
+    const unsubRealtime = subscribeRealtimeChannels({
+      departmentId: selectedDeptId || undefined,
+      onConnectionChange: (ok) => {
+        rtOpen = ok;
+      },
+      onEvent: () => {
+        scheduleRefresh();
+      },
+    });
+
+    const qs = selectedDeptId ? `?departmentId=${encodeURIComponent(selectedDeptId)}` : '';
+    const es = new EventSource(`/api/staff/orders/stream${qs}`);
+    es.addEventListener('connected', () => {
+      sseOpen = true;
+    });
+    es.addEventListener('department_event', () => {
+      scheduleRefresh();
+    });
+    es.onerror = () => {
+      sseOpen = false;
+    };
+
+    // Fallback polling only when both Supabase Realtime & SSE are disconnected and tab is visible
+    const id = setInterval(() => {
+      if (!sseOpen && !rtOpen && typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        loadWorkspace();
+      }
+    }, 30_000);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        loadWorkspace();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      unsubRealtime();
+      es.close();
+      clearInterval(id);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [loadWorkspace, selectedDeptId]);
 
   if (!workspace) {
     return (
-      <div className="min-h-screen bg-[var(--bg-app)] flex items-center justify-center text-sm text-[var(--text-secondary)]">
-        Loading department workspace...
-      </div>
+      <BrandLoadingScreen
+        label="Loading Department Operations Workspace..."
+        sublabel="Powered by HOSPITALITY OS"
+      />
     );
   }
 
@@ -263,15 +379,35 @@ export default function StaffPortalPage() {
 
   const handleStockMovement = async (e: React.FormEvent) => {
     e.preventDefault();
+    const payload = {
+      productId: stockForm.productId,
+      movementType: stockForm.movementType,
+      quantity: Number(stockForm.quantity),
+      reason: stockForm.reason,
+    };
+
+    if (!navigator.onLine && (stockForm.movementType === 'wastage' || stockForm.movementType === 'damaged')) {
+      const prodName = products.find((p) => p.id === stockForm.productId)?.name || 'Stock Item';
+      const clientTxId = `off-stk-${crypto.randomUUID()}`;
+      await enqueueOfflineTx({
+        clientTxId,
+        type: 'stock_wastage',
+        label: `${stockForm.movementType.toUpperCase()}: ${prodName} (${stockForm.quantity})`,
+        createdAt: new Date().toISOString(),
+        employeeName: session.fullName,
+        status: 'pending',
+        payload,
+      });
+      window.dispatchEvent(new Event('hos-offline-queue-updated'));
+      setFeedback(`Offline mode: stock ${stockForm.movementType} queued locally (${clientTxId}).`);
+      setStockForm((p) => ({ ...p, reason: '' }));
+      return;
+    }
+
     const res = await fetch('/api/staff/inventory', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        productId: stockForm.productId,
-        movementType: stockForm.movementType,
-        quantity: Number(stockForm.quantity),
-        reason: stockForm.reason,
-      }),
+      body: JSON.stringify(payload),
     });
     const json = await res.json();
     if (!res.ok) {
@@ -291,6 +427,7 @@ export default function StaffPortalPage() {
     <PortalShell
       portalTitle={`${business.name} — ${department.name}`}
       subtitle={`${branch.name} • Shift Date: ${workspace.activeShift.business_date}`}
+      businessLogoUrl={String(business.logo_url || '')}
       userName={session.fullName}
       userRoleLabel={`${session.role?.toUpperCase()} • ${department.name}`}
       navItems={navItems}
@@ -324,6 +461,11 @@ export default function StaffPortalPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <NotificationPrefsBar
+              pendingNewCount={departmentOrders.filter((o) => o.status === 'received').length}
+              prefs={notifPrefs}
+              onSaved={(next) => setNotifPrefs(next)}
+            />
             <button
               type="button"
               onClick={() => setActiveTab('add-bill')}
@@ -410,16 +552,37 @@ export default function StaffPortalPage() {
                               key={ord.id}
                               className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-4 space-y-3"
                             >
-                              <div className="flex items-center justify-between text-xs">
+                              <div className="flex items-center justify-between text-xs gap-2">
                                 <span className="font-mono font-bold text-sky-400">{ord.order_ref}</span>
-                                <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400 font-semibold uppercase">
-                                  {ord.status}
-                                </span>
+                                <div className="flex items-center gap-1.5">
+                                  {ord.escalated_at && ord.status === 'received' && (
+                                    <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 font-bold uppercase text-[10px]">
+                                      SLA Overdue
+                                    </span>
+                                  )}
+                                  <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-400 font-semibold uppercase">
+                                    {ord.status}
+                                  </span>
+                                </div>
                               </div>
                               <div className="text-xs">
                                 <strong>{ord.customer_name}</strong> • {ord.order_type.replace('_', ' ')}{' '}
                                 {ord.table_or_room_label ? `(${ord.table_or_room_label})` : ''}
+                                {ord.estimated_prep_minutes && (
+                                  <span className="ml-2 text-emerald-400 font-semibold">
+                                    • ETA: {ord.estimated_prep_minutes}m
+                                    {ord.estimated_ready_at
+                                      ? ` (~${new Date(ord.estimated_ready_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`
+                                      : ''}
+                                  </span>
+                                )}
                               </div>
+                              {ord.delivery_ref && (
+                                <div className="text-[11px] text-sky-300 bg-sky-500/10 px-2.5 py-1 rounded-lg">
+                                  Delivery {ord.delivery_ref} ({String(ord.delivery_status || '').replace(/_/g, ' ')})
+                                  {ord.rider_name ? ` • Rider: ${ord.rider_name}` : ''}
+                                </div>
+                              )}
                               {ord.special_instructions && (
                                 <div className="text-[11px] text-amber-300 bg-amber-500/10 px-2.5 py-1 rounded-lg">
                                   Note: {ord.special_instructions}
@@ -436,31 +599,85 @@ export default function StaffPortalPage() {
                                 ))}
                               </ul>
                               <div className="flex flex-wrap gap-2 pt-1">
-                                {ord.status === 'ready' && ord.order_type === 'delivery' && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleAdvanceStatus(ord.id, 'out_for_delivery')}
-                                    className="rounded-lg bg-sky-600 hover:bg-sky-500 text-white px-3 py-1.5 text-xs font-semibold"
-                                  >
-                                    Out for Delivery
-                                  </button>
+                                {ord.status === 'received' ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setRespondModal({
+                                          deptOrderId: ord.id,
+                                          orderRef: ord.order_ref,
+                                          customerName: ord.customer_name,
+                                          mode: 'accept',
+                                          defaultMinutes: Number(ord.estimated_prep_minutes || 20),
+                                        })
+                                      }
+                                      className="flex-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white py-2 px-3 text-xs font-bold"
+                                    >
+                                      ACCEPT ORDER (Set ETA)
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setRespondModal({
+                                          deptOrderId: ord.id,
+                                          orderRef: ord.order_ref,
+                                          customerName: ord.customer_name,
+                                          mode: 'reject',
+                                          defaultMinutes: 20,
+                                        })
+                                      }
+                                      className="rounded-lg border border-rose-500/40 text-rose-400 px-3 py-2 text-xs font-semibold"
+                                    >
+                                      REJECT
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    {ord.status === 'ready' && ord.order_type === 'delivery' && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleAdvanceStatus(ord.id, 'out_for_delivery')}
+                                        className="rounded-lg bg-sky-600 hover:bg-sky-500 text-white px-3 py-1.5 text-xs font-semibold"
+                                      >
+                                        Out for Delivery
+                                      </button>
+                                    )}
+                                    {nextSt && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleAdvanceStatus(ord.id, nextSt)}
+                                        className="flex-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white py-1.5 text-xs font-semibold capitalize"
+                                      >
+                                        Mark {nextSt}
+                                      </button>
+                                    )}
+                                    {['accepted', 'preparing'].includes(ord.status) && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setRespondModal({
+                                            deptOrderId: ord.id,
+                                            orderRef: ord.order_ref,
+                                            customerName: ord.customer_name,
+                                            mode: 'request_more_time',
+                                            defaultMinutes: Number(ord.estimated_prep_minutes || 25) + 10,
+                                          })
+                                        }
+                                        className="px-3 rounded-lg border border-amber-500/40 text-amber-300 text-xs font-semibold"
+                                      >
+                                        + More Time
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => handleAdvanceStatus(ord.id, 'cancelled')}
+                                      className="px-3 rounded-lg border border-rose-500/40 text-rose-400 text-xs"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </>
                                 )}
-                                {nextSt && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleAdvanceStatus(ord.id, nextSt)}
-                                    className="flex-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white py-1.5 text-xs font-semibold capitalize"
-                                  >
-                                    Mark {nextSt}
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() => handleAdvanceStatus(ord.id, 'cancelled')}
-                                  className="px-3 rounded-lg border border-rose-500/40 text-rose-400 text-xs"
-                                >
-                                  Cancel
-                                </button>
                               </div>
                             </div>
                           );
@@ -603,58 +820,144 @@ export default function StaffPortalPage() {
           )
         )}
 
-        {/* PRODUCTS */}
+        {/* PRODUCTS & LIVE SMART MENU OVERRIDE */}
         {activeTab === 'products' && (
-          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto space-y-3">
-            <h2 className="text-sm font-semibold">Department Products & Recipes</h2>
-            <table className="w-full text-xs text-left">
-              <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
-                <tr>
-                  <th className="py-2 pr-3">Product</th>
-                  <th className="py-2 pr-3">Type</th>
-                  <th className="py-2 pr-3">Price</th>
-                  <th className="py-2 pr-3">Stock</th>
-                  <th className="py-2">Availability</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--border-subtle)]">
-                {products.map((p) => (
-                  <tr key={p.id}>
-                    <td className="py-2.5 pr-3">
-                      <div className="font-semibold">{p.name}</div>
-                      <div className="text-[11px] text-[var(--text-secondary)]">{p.sku}</div>
-                    </td>
-                    <td className="py-2.5 pr-3 capitalize">{p.product_type.replace('_', ' ')}</td>
-                    <td className="py-2.5 pr-3 tabular-nums">{formatMoney(p.selling_price, currency)}</td>
-                    <td className="py-2.5 pr-3 tabular-nums">
-                      {p.current_qty} {p.unit}
-                    </td>
-                    <td className="py-2.5">
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await fetch('/api/staff/inventory', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
-                              action: 'toggle_availability',
-                              productId: p.id,
-                              isAvailable: !p.is_available,
-                            }),
-                          });
-                          loadWorkspace();
-                        }}
-                        className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${
-                          p.is_available ? 'bg-emerald-500/15 text-emerald-400' : 'bg-rose-500/15 text-rose-400'
-                        }`}
-                      >
-                        {p.is_available ? 'Available' : 'Marked Out'}
-                      </button>
-                    </td>
+          <div className="space-y-4">
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold">Today&apos;s Department Live Menu & Sold-Out Override</h2>
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    {staffMenu.localClock
+                      ? `${staffMenu.localClock.weekdayName || ''}, ${staffMenu.localClock.localDate} ${staffMenu.localClock.currentHHmm || ''} (${staffMenu.localClock.timezone}) — Instant sync to Customer Portal & QR Menus`
+                      : 'Toggle live sold-out or available status for today.'}
+                  </p>
+                </div>
+              </div>
+              <table className="w-full text-xs text-left">
+                <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
+                  <tr>
+                    <th className="py-2 pr-3">Product / Meal</th>
+                    <th className="py-2 pr-3">Price</th>
+                    <th className="py-2 pr-3">Today&apos;s Schedule Status</th>
+                    <th className="py-2 pr-3">Updated By</th>
+                    <th className="py-2">Live Customer Menu Control</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-subtle)]">
+                  {staffMenu.items.map((item) => {
+                    const isOut = Number(item.sold_out_manual) === 1 || item.availabilityStatus === 'SOLD_OUT';
+                    return (
+                    <tr key={item.id}>
+                      <td className="py-2.5 pr-3 font-semibold">{item.name}</td>
+                      <td className="py-2.5 pr-3 tabular-nums">{formatMoney(Number(item.selling_price || 0), currency)}</td>
+                      <td className="py-2.5 pr-3">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                            item.availabilityStatus === 'AVAILABLE_TODAY'
+                              ? 'bg-emerald-500/15 text-emerald-400'
+                              : item.availabilityStatus === 'SOLD_OUT'
+                                ? 'bg-rose-500/15 text-rose-400'
+                                : 'bg-amber-500/15 text-amber-400'
+                          }`}
+                        >
+                          {item.availabilityLabel}
+                        </span>
+                        {item.sold_out_reason && <div className="text-[10px] text-[var(--text-secondary)] mt-0.5">{item.sold_out_reason}</div>}
+                      </td>
+                      <td className="py-2.5 pr-3 text-[11px] text-[var(--text-secondary)]">
+                        {item.availability_updated_by || 'Auto Scheduler'}
+                      </td>
+                      <td className="py-2.5">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const nextAvail = isOut;
+                            const res = await fetch('/api/staff/menu', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                productId: item.id,
+                                available: nextAvail,
+                                reason: nextAvail ? 'Fresh batch ready' : 'Out of stock in kitchen/bar',
+                              }),
+                            });
+                            if (res.ok) {
+                              setFeedback(
+                                nextAvail
+                                  ? `${item.name} marked AVAILABLE on customer portal.`
+                                  : `${item.name} marked SOLD OUT on customer portal.`
+                              );
+                              loadWorkspace();
+                            }
+                          }}
+                          className={`px-3 py-1 rounded-xl text-[11px] font-bold ${
+                            isOut
+                              ? 'bg-emerald-600 text-white'
+                              : 'border border-rose-500/40 text-rose-400 hover:bg-rose-500/10'
+                          }`}
+                        >
+                          {isOut ? 'MARK AS AVAILABLE' : 'MARK AS SOLD OUT'}
+                        </button>
+                      </td>
+                    </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto space-y-3">
+              <h2 className="text-sm font-semibold">Department Stock Items & Quick Toggle</h2>
+              <table className="w-full text-xs text-left">
+                <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
+                  <tr>
+                    <th className="py-2 pr-3">Product</th>
+                    <th className="py-2 pr-3">Type</th>
+                    <th className="py-2 pr-3">Price</th>
+                    <th className="py-2 pr-3">Stock</th>
+                    <th className="py-2">Active Flag</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-subtle)]">
+                  {products.map((p) => (
+                    <tr key={p.id}>
+                      <td className="py-2.5 pr-3">
+                        <div className="font-semibold">{p.name}</div>
+                        <div className="text-[11px] text-[var(--text-secondary)]">{p.sku}</div>
+                      </td>
+                      <td className="py-2.5 pr-3 capitalize">{p.product_type.replace('_', ' ')}</td>
+                      <td className="py-2.5 pr-3 tabular-nums">{formatMoney(p.selling_price, currency)}</td>
+                      <td className="py-2.5 pr-3 tabular-nums">
+                        {p.current_qty} {p.unit}
+                      </td>
+                      <td className="py-2.5">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await fetch('/api/staff/inventory', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                action: 'toggle_availability',
+                                productId: p.id,
+                                isAvailable: !p.is_available,
+                              }),
+                            });
+                            loadWorkspace();
+                          }}
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${
+                            p.is_available ? 'bg-emerald-500/15 text-emerald-400' : 'bg-rose-500/15 text-rose-400'
+                          }`}
+                        >
+                          {p.is_available ? 'Active' : 'Disabled'}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
 
@@ -757,8 +1060,25 @@ export default function StaffPortalPage() {
 
         {/* TRANSACTIONS */}
         {activeTab === 'transactions' && (
-          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto">
-            <h2 className="text-sm font-semibold mb-3">Department Transaction Ledger</h2>
+          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-5 space-y-3">
+            <h2 className="text-sm font-semibold">Department Transaction Ledger</h2>
+            <div className="md:hidden space-y-2.5 text-xs">
+              {transactions.map((t) => (
+                <div key={t.id} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-bold text-sky-400 truncate">{t.payment_ref}</span>
+                    <span className="font-bold tabular-nums">{formatMoney(t.amount, currency)}</span>
+                  </div>
+                  <div className="text-[11px] text-[var(--text-secondary)]">
+                    {t.order_ref || t.booking_ref || '—'} • {t.payment_method.replace('_', ' ').toUpperCase()}
+                  </div>
+                  <div className="text-[10px] text-[var(--text-secondary)]">
+                    By {t.recorded_by_name} • {new Date(t.created_at).toLocaleString()}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-xs text-left">
               <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
                 <tr>
@@ -783,6 +1103,7 @@ export default function StaffPortalPage() {
                 ))}
               </tbody>
             </table>
+            </div>
           </div>
         )}
 
@@ -850,29 +1171,94 @@ export default function StaffPortalPage() {
           </div>
         )}
 
-        {/* PROFILE */}
+        {/* PROFILE & DEVICE SECURITY */}
         {activeTab === 'profile' && (
-          <div className="max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 space-y-3 text-xs">
-            <h2 className="text-base font-bold">Employee Account & Permissions</h2>
-            <div>Name: <strong>{session.fullName}</strong></div>
-            <div>Email: <strong>{session.email}</strong></div>
-            <div>Role: <strong className="uppercase">{session.role}</strong></div>
-            <div>Assigned Department: <strong>{department.name}</strong></div>
-            <div>Branch: <strong>{branch.name}</strong></div>
-            <div className="pt-2">
-              <div className="text-[var(--text-secondary)] mb-1">Granted Permissions:</div>
-              <div className="flex flex-wrap gap-1.5">
-                {perms.map((p) => (
-                  <span key={p} className="px-2 py-0.5 rounded-md bg-[var(--bg-elevated)] font-mono text-[10px]">
-                    {p}
-                  </span>
-                ))}
+          <div className="space-y-5 max-w-2xl">
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 text-xs">
+              <h2 className="text-base font-bold">Employee Account & Permissions</h2>
+              <div>Name: <strong>{session.fullName}</strong></div>
+              <div>Email: <strong>{session.email}</strong></div>
+              <div>Role: <strong className="uppercase">{session.role}</strong></div>
+              <div>Assigned Department: <strong>{department.name}</strong></div>
+              <div>Branch: <strong>{branch.name}</strong></div>
+              <div className="pt-2">
+                <div className="text-[var(--text-secondary)] mb-1">Granted Permissions:</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {perms.map((p) => (
+                    <span key={p} className="px-2 py-0.5 rounded-md bg-[var(--bg-elevated)] font-mono text-[10px]">
+                      {p}
+                    </span>
+                  ))}
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2 pt-3 border-t border-[var(--border-subtle)]">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const r = await fetch('/api/staff/hr', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ action: 'clock_in' }),
+                    });
+                    if (r.ok) setFeedback('Attendance clock-in recorded for today.');
+                  }}
+                  className="rounded-xl bg-emerald-600 text-white px-3.5 py-2 font-semibold"
+                >
+                  Clock In Today
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const r = await fetch('/api/staff/hr', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ action: 'clock_out' }),
+                    });
+                    if (r.ok) setFeedback('Attendance clock-out recorded.');
+                  }}
+                  className="rounded-xl border border-[var(--border-subtle)] px-3.5 py-2 font-semibold"
+                >
+                  Clock Out
+                </button>
               </div>
             </div>
+            <DeviceSessionsPanel />
           </div>
         )}
       </div>
       {receiptFolioId && <ReceiptPreviewModal folioId={receiptFolioId} onClose={() => setReceiptFolioId(null)} />}
+      {respondModal && (
+        <DepartmentOrderRespondModal
+          mode={respondModal.mode}
+          orderRef={respondModal.orderRef}
+          customerName={respondModal.customerName}
+          defaultMinutes={respondModal.defaultMinutes}
+          onClose={() => setRespondModal(null)}
+          onSubmit={async ({ estimatedPrepMinutes, reason }) => {
+            const res = await fetch(`/api/staff/orders/${respondModal.deptOrderId}/respond`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: respondModal.mode,
+                estimatedPrepMinutes,
+                reason,
+              }),
+            });
+            const json = await res.json();
+            if (!res.ok) {
+              throw new Error(json.error || 'Could not update order');
+            }
+            setFeedback(
+              respondModal.mode === 'accept'
+                ? `Accepted ${respondModal.orderRef} (${estimatedPrepMinutes}m prep ETA). Customer notified.`
+                : respondModal.mode === 'reject'
+                  ? `Rejected ${respondModal.orderRef}. Customer & management notified.`
+                  : `Updated ${respondModal.orderRef} ETA to ${estimatedPrepMinutes}m.`
+            );
+            loadWorkspace();
+          }}
+        />
+      )}
     </PortalShell>
   );
 }

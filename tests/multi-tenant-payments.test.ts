@@ -59,7 +59,7 @@ describe('Multi-Tenant Payment Gateway & Individual Bank Account Configuration (
   let customerCookie = '';
 
   const hotelAPaystackWebhookSecret = 'whsec_hotel_a_secret_999';
-  const restBFlwWebhookSecret = 'flw_wh_hash_rest_b_777';
+  const restBPaystackWebhookSecret = 'whsec_rest_b_secret_777';
 
   beforeAll(async () => {
     const db = await getDb();
@@ -222,7 +222,7 @@ describe('Multi-Tenant Payment Gateway & Individual Bank Account Configuration (
     }
   });
 
-  it('1-5 & 12-14 & 17. Connects Paystack (Hotel A), Flutterwave (Rest B), Bank Accounts (Hotel A & Club C), toggles methods, encrypts & isolates secrets, rejects invalid creds & unauth users, audits changes', async () => {
+  it('1-5 & 12-14 & 17. Connects Paystack (Hotel A & Rest B independently), rejects Flutterwave, Bank Accounts (Hotel A & Club C), toggles methods, encrypts & isolates secrets, rejects invalid creds & unauth users, audits changes', async () => {
     const db = await getDb();
 
     // 12. Invalid Paystack credentials rejected (wrong prefix & test key in live mode)
@@ -270,8 +270,8 @@ describe('Multi-Tenant Payment Gateway & Individual Bank Account Configuration (
     expect(String(psRow.secret_key_encrypted)).not.toContain('sk_test_hotela');
     expect(psRow.connection_status).toBe('verified');
 
-    // 2. Restaurant B connects its own Flutterwave account
-    const fwSave = await paymentSettingsPost(
+    // 2. Flutterwave is rejected cleanly; Restaurant B connects its own independent Paystack account
+    const flwSave = await paymentSettingsPost(
       reqWithCookie(
         'http://localhost/api/manager/payments/settings',
         'POST',
@@ -281,16 +281,32 @@ describe('Multi-Tenant Payment Gateway & Individual Bank Account Configuration (
           mode: 'test',
           publicKey: 'FLWPUBK_TEST-restb-123456',
           secretKey: 'FLWSECK_TEST-restb-sandbox-987654',
-          encryptionKey: 'FLWSECK_TEST-enc-111222',
-          webhookSecret: restBFlwWebhookSecret,
           isEnabled: true,
         },
         restBCeoCookie
       )
     );
-    expect(fwSave.status).toBe(200);
+    expect(flwSave.status).toBe(400);
 
-    // 5. Restaurant B disables Paystack
+    const psSaveB = await paymentSettingsPost(
+      reqWithCookie(
+        'http://localhost/api/manager/payments/settings',
+        'POST',
+        {
+          action: 'save_gateway',
+          provider: 'paystack',
+          mode: 'test',
+          publicKey: 'pk_test_restb_public_123456',
+          secretKey: 'sk_test_restb_sandbox_987654',
+          webhookSecret: restBPaystackWebhookSecret,
+          isEnabled: true,
+        },
+        restBCeoCookie
+      )
+    );
+    expect(psSaveB.status).toBe(200);
+
+    // 5. Restaurant B temporarily disables Paystack
     const disablePs = await paymentSettingsPost(
       reqWithCookie(
         'http://localhost/api/manager/payments/settings',
@@ -399,7 +415,7 @@ describe('Multi-Tenant Payment Gateway & Individual Bank Account Configuration (
     ).json();
     expect(optB.defaultBankAccount).toBeNull();
     expect(optB.methods.find((m: { key: string }) => m.key === 'paystack').enabled).toBe(false);
-    expect(optB.methods.find((m: { key: string }) => m.key === 'flutterwave').enabled).toBe(true);
+    expect(optB.methods.find((m: { key: string }) => m.key === 'flutterwave')).toBeUndefined();
 
     // Restaurant B rejects Paystack checkout since it was disabled (400 PAYMENT_METHOD_DISABLED)
     const blockedPsOrder = await customerOrdersPost(
@@ -474,7 +490,17 @@ describe('Multi-Tenant Payment Gateway & Individual Bank Account Configuration (
     );
     expect(okVerA.status).toBe(200);
 
-    // 8. Restaurant B Flutterwave order & verified settlement
+    // 8. Restaurant B re-enables its own Paystack account -> order & verified settlement
+    const enablePsB = await paymentSettingsPost(
+      reqWithCookie(
+        'http://localhost/api/manager/payments/settings',
+        'POST',
+        { action: 'update_payment_method', methodKey: 'paystack', isEnabled: true },
+        restBCeoCookie
+      )
+    );
+    expect(enablePsB.status).toBe(200);
+
     const ordBRes = await customerOrdersPost(
       reqWithCookie(
         'http://localhost/api/customer/orders',
@@ -483,7 +509,7 @@ describe('Multi-Tenant Payment Gateway & Individual Bank Account Configuration (
           businessId: restBId,
           branchId: restBBranchId,
           orderType: 'takeaway',
-          paymentChoice: 'online_flutterwave',
+          paymentChoice: 'online_paystack',
           items: [{ productId: restBMealId, quantity: 1 }], // 8,000 + 7.5% + 5% = 9,000
         },
         customerCookie
@@ -496,7 +522,7 @@ describe('Multi-Tenant Payment Gateway & Individual Bank Account Configuration (
       reqWithCookie(
         'http://localhost/api/customer/payments/verify',
         'POST',
-        { orderId: ordB.orderId, provider: 'flutterwave', gatewayRef: ordB.paymentGateway.reference, confirmSandbox: true },
+        { orderId: ordB.orderId, provider: 'paystack', gatewayRef: ordB.paymentGateway.reference, confirmSandbox: true },
         customerCookie
       )
     );
@@ -513,7 +539,7 @@ describe('Multi-Tenant Payment Gateway & Individual Bank Account Configuration (
     expect(accADash.kpis.totalReceivedToday).toBe(11250);
     expect(accADash.payments[0].bank_account_id).toBe(hotelABankId);
     expect(accBDash.kpis.totalReceivedToday).toBe(9000);
-    expect(accBDash.payments[0].gateway_used).toBe('flutterwave');
+    expect(accBDash.payments[0].gateway_used).toBe('paystack');
     expect(accADash.payments.some((p: { business_id: string }) => p.business_id === restBId)).toBe(false);
   });
 

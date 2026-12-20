@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, Minus, Plus, Receipt, Search, UserCheck, UserPlus } from 'lucide-react';
 import { formatMoney } from '@/lib/utils/format';
-import { enqueueOfflineTx } from '@/lib/offline/idb';
+import { enqueueOfflineTx, loadAuthorizedCache, saveAuthorizedCache } from '@/lib/offline/idb';
 
 interface CustomerMatch {
   id: string;
@@ -80,13 +80,24 @@ export function AddCustomerBillPanel({
   const [submitting, setSubmitting] = useState(false);
 
   const loadLocations = useCallback(async () => {
-    const res = await fetch(`/api/staff/billing?branchId=${encodeURIComponent(branchId)}`);
-    if (!res.ok) return;
-    const json = await res.json();
-    setRooms(json.rooms || []);
-    setTables(json.tables || []);
-    if (!selectedRoomId && json.rooms?.length > 0) setSelectedRoomId(json.rooms[0].id);
-    if (!selectedTableId && json.tables?.length > 0) setSelectedTableId(json.tables[0].id);
+    try {
+      const res = await fetch(`/api/staff/billing?branchId=${encodeURIComponent(branchId)}`);
+      if (!res.ok) return;
+      const json = await res.json();
+      setRooms(json.rooms || []);
+      setTables(json.tables || []);
+      await saveAuthorizedCache(`billing_locations_${branchId}`, { rooms: json.rooms || [], tables: json.tables || [] });
+      if (!selectedRoomId && json.rooms?.length > 0) setSelectedRoomId(json.rooms[0].id);
+      if (!selectedTableId && json.tables?.length > 0) setSelectedTableId(json.tables[0].id);
+    } catch {
+      const cached = await loadAuthorizedCache<{ rooms: typeof rooms; tables: typeof tables }>(`billing_locations_${branchId}`);
+      if (cached) {
+        setRooms(cached.rooms || []);
+        setTables(cached.tables || []);
+        if (!selectedRoomId && cached.rooms?.length > 0) setSelectedRoomId(cached.rooms[0].id);
+        if (!selectedTableId && cached.tables?.length > 0) setSelectedTableId(cached.tables[0].id);
+      }
+    }
   }, [branchId, selectedRoomId, selectedTableId]);
 
   useEffect(() => {
@@ -99,12 +110,24 @@ export function AddCustomerBillPanel({
       setMatches([]);
       return;
     }
-    const res = await fetch(`/api/staff/customers?phone=${encodeURIComponent(phoneVal.trim())}`);
-    if (!res.ok) return;
-    const json = await res.json();
-    setMatches(json.matches || []);
-    if (json.exactMatch && json.history) {
-      setCustomerHistory(json.history);
+    try {
+      const res = await fetch(`/api/staff/customers?phone=${encodeURIComponent(phoneVal.trim())}`);
+      if (!res.ok) return;
+      const json = await res.json();
+      const found = (json.matches || []) as CustomerMatch[];
+      setMatches(found);
+      if (found.length > 0) {
+        const prev = (await loadAuthorizedCache<CustomerMatch[]>(`billing_customers_${branchId}`)) || [];
+        const merged = [...found, ...prev.filter((p) => !found.some((f) => f.id === p.id))].slice(0, 60);
+        await saveAuthorizedCache(`billing_customers_${branchId}`, merged);
+      }
+      if (json.exactMatch && json.history) {
+        setCustomerHistory(json.history);
+      }
+    } catch {
+      const cached = (await loadAuthorizedCache<CustomerMatch[]>(`billing_customers_${branchId}`)) || [];
+      const q = phoneVal.trim().toLowerCase();
+      setMatches(cached.filter((c) => c.phone.toLowerCase().includes(q) || c.full_name.toLowerCase().includes(q)));
     }
   };
 

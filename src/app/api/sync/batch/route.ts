@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTransaction } from '@/lib/db/client';
+import { getDb, withTenantTransaction, withTransaction } from '@/lib/db/client';
 import {
   assertDepartmentAccessOrAlert,
   hasPermission,
@@ -12,6 +12,11 @@ import { createAndRouteOrder } from '@/lib/domain/orders';
 import { registerPropertyCustomer } from '@/lib/domain/customers';
 import { LocationType } from '@/lib/domain/folios';
 import { createReservation } from '@/lib/domain/reservations';
+import {
+  getBusinessGuestRegistrationConfig,
+  saveGuestRegistrationForReservation,
+  validateGuestRegistrationInput,
+} from '@/lib/domain/guest-registration';
 import { recordStockMovement } from '@/lib/domain/inventory';
 import { getOrCreateOpenShift } from '@/lib/domain/shifts';
 import { SAAS_FEATURES } from '@/lib/saas/plans';
@@ -24,6 +29,8 @@ export interface OfflineQueueItem {
   createdAt: string;
   payload: Record<string, unknown>;
 }
+
+const REQUIRES_ONLINE_VERIFICATION_METHODS = new Set(['bank_transfer', 'paystack', 'online']);
 
 export async function POST(req: NextRequest) {
   try {
@@ -72,11 +79,16 @@ export async function POST(req: NextRequest) {
           const branchId = String(payload.branchId || session.branchId || '');
           const discountAmount = Number(payload.discountAmount || 0);
           const isDiscountAuth = hasPermission(session, PERMISSIONS.POS_DISCOUNT_APPLY);
+          const rawPayments = Array.isArray(payload.payments)
+            ? (payload.payments as Array<{ method: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'online'; amount: number }>)
+            : [];
+          // Financial safeguard: never mark offline bank transfers or gateway payments as settled without online verification
+          const settledPayments = rawPayments.filter((p) => !REQUIRES_ONLINE_VERIFICATION_METHODS.has(p.method));
+          const unverifiedOfflinePayments = rawPayments.filter((p) => REQUIRES_ONLINE_VERIFICATION_METHODS.has(p.method));
           const wantsPay =
             (item.type === 'pos_order' || Boolean(payload.collectPaymentNow)) &&
-            Array.isArray(payload.payments) &&
-            payload.payments.length > 0;
-          if (item.type === 'customer_bill' && wantsPay) {
+            settledPayments.length > 0;
+          if (item.type === 'customer_bill' && (wantsPay || unverifiedOfflinePayments.length > 0)) {
             requirePermission(session, PERMISSIONS.POS_PAYMENTS_COLLECT);
           }
 
@@ -96,7 +108,7 @@ export async function POST(req: NextRequest) {
               customerId = String(reg.customer.id);
               customerName = String(reg.customer.full_name);
             }
-            return createAndRouteOrder(tx, {
+            const createdOrder = await createAndRouteOrder(tx, {
               businessId: session.businessId,
               branchId,
               folioId: payload.folioId ? String(payload.folioId) : null,
@@ -108,15 +120,49 @@ export async function POST(req: NextRequest) {
               roomId: payload.roomId ? String(payload.roomId) : null,
               tableId: payload.tableId ? String(payload.tableId) : null,
               tableOrRoomLabel: String(payload.tableOrRoomLabel || ''),
-              specialInstructions: `[Offline @ ${item.createdAt}] ${String(payload.specialInstructions || '')}`.trim(),
+              specialInstructions: `${unverifiedOfflinePayments.length > 0 ? '[Offline transfer/gateway entry PENDING VERIFICATION] ' : ''}[Offline @ ${item.createdAt}] ${String(payload.specialInstructions || '')}`.trim(),
               items: (payload.items as Array<{ productId: string; quantity: number; servingUnit?: string }>) || [],
               discountAmount,
-              payments: wantsPay ? (payload.payments as Array<{ method: 'cash' | 'pos_card' | 'bank_transfer'; amount: number }>) : [],
+              payments: wantsPay ? (settledPayments as Array<{ method: 'cash' | 'pos_card' | 'bank_transfer'; amount: number }>) : [],
               createdByUserId: session.userId,
               createdByName: session.fullName,
               clientTxId: item.clientTxId,
               isStaffDiscountAuthorized: isDiscountAuth,
             });
+
+            if (unverifiedOfflinePayments.length > 0 && createdOrder.departmentOrders[0]) {
+              const firstDeptId = createdOrder.departmentOrders[0].departmentId;
+              const shift = await getOrCreateOpenShift(tx, {
+                businessId: session.businessId,
+                branchId,
+                departmentId: firstDeptId,
+                openedByUserId: session.userId,
+              });
+              for (const uPay of unverifiedOfflinePayments) {
+                await tx
+                  .prepare(
+                    `INSERT INTO payments
+                     (id, payment_ref, business_id, branch_id, department_id, shift_id, order_id, folio_id, payment_method, payment_type, amount, status, reconciliation_status, notes, recorded_by_user_id, recorded_by_name)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'payment', ?, 'pending', 'awaiting_verification', ?, ?, ?)`
+                  )
+                  .run(
+                    `pay_${crypto.randomUUID()}`,
+                    `PEND-${crypto.randomUUID().slice(0, 8).toUpperCase()}`,
+                    session.businessId,
+                    branchId,
+                    firstDeptId,
+                    shift.id,
+                    createdOrder.orderId,
+                    createdOrder.folioId,
+                    uPay.method,
+                    Number(uPay.amount || 0),
+                    `Offline payment entry (${uPay.method}) awaiting accountant online verification`,
+                    session.userId,
+                    session.fullName
+                  );
+              }
+            }
+            return createdOrder;
           });
 
           results.push({
@@ -128,8 +174,10 @@ export async function POST(req: NextRequest) {
         } else if (item.type === 'walk_in_reservation') {
           requirePermission(session, PERMISSIONS.RESERVATIONS_MANAGE);
           const p = item.payload;
-          const res = await withTransaction((tx) =>
-            createReservation(tx, {
+          const rawMethod = String(p.paymentMethod || 'cash');
+          const resDeposit = REQUIRES_ONLINE_VERIFICATION_METHODS.has(rawMethod) ? 0 : Number(p.depositAmount || 0);
+          const res = await withTenantTransaction(session.businessId, async (tx) => {
+            const created = await createReservation(tx, {
               businessId: session.businessId,
               branchId: String(p.branchId || session.branchId || ''),
               roomId: String(p.roomId || ''),
@@ -138,16 +186,44 @@ export async function POST(req: NextRequest) {
               guestEmail: String(p.guestEmail || ''),
               checkInDate: String(p.checkInDate || ''),
               checkOutDate: String(p.checkOutDate || ''),
-              depositAmount: Number(p.depositAmount || 0),
-              paymentMethod: (p.paymentMethod as 'cash' | 'pos_card' | 'bank_transfer') || 'cash',
+              depositAmount: resDeposit,
+              paymentMethod: (rawMethod as 'cash' | 'pos_card' | 'bank_transfer') || 'cash',
               source: 'offline_sync',
               immediateCheckIn: Boolean(p.immediateCheckIn),
               createdByUserId: session.userId,
               createdByName: session.fullName,
               clientTxId: item.clientTxId,
-              notes: `[Offline @ ${item.createdAt}] ${String(p.notes || '')}`.trim(),
-            })
-          );
+              notes: `${REQUIRES_ONLINE_VERIFICATION_METHODS.has(rawMethod) && Number(p.depositAmount || 0) > 0 ? `[Offline ${rawMethod} deposit ${p.depositAmount} pending online verification] ` : ''}[Offline @ ${item.createdAt}] ${String(p.notes || '')}`.trim(),
+            });
+
+            if (!created.deduplicated && p.guestName && p.guestPhone) {
+              const regConfig = await getBusinessGuestRegistrationConfig(tx, session.businessId);
+              const val = validateGuestRegistrationInput(
+                regConfig,
+                {
+                  fullName: String(p.guestName || ''),
+                  phone: String(p.guestPhone || ''),
+                  email: p.guestEmail ? String(p.guestEmail) : '',
+                },
+                Boolean(p.immediateCheckIn) ? 'checkin' : 'booking',
+                { checkInDate: String(p.checkInDate || '') }
+              );
+              if (val.valid) {
+                await saveGuestRegistrationForReservation(tx, {
+                  businessId: session.businessId,
+                  branchId: String(p.branchId || session.branchId || ''),
+                  reservationId: created.reservationId,
+                  checkOutDate: String(p.checkOutDate || ''),
+                  retentionDays: regConfig.idRetentionDays,
+                  guest: val.data,
+                  verifiedAtCheckIn: Boolean(p.immediateCheckIn),
+                  actorUserId: session.userId,
+                  actorName: session.fullName,
+                });
+              }
+            }
+            return created;
+          });
 
           results.push({
             clientTxId: item.clientTxId,

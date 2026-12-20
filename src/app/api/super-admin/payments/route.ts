@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
 import { requirePlatformAdminSession, requireSession } from '@/lib/auth/session';
-import { updatePlatformBankConfig } from '@/lib/saas/subscriptions';
+import { savePlatformGatewayConfig, updatePlatformBankConfig } from '@/lib/saas/subscriptions';
 import { adminRefundSubscriptionPayment, adminReviewSubscriptionTransfer } from '@/lib/saas/super-admin';
 import { handleApiError } from '@/lib/utils/format';
 
@@ -42,6 +42,7 @@ export async function POST(req: NextRequest) {
           bankName: body.bankName,
           accountName: body.accountName,
           accountNumber: body.accountNumber,
+          swiftCode: body.swiftCode,
           instructions: body.instructions,
           supportEmail: body.supportEmail,
           supportPhone: body.supportPhone,
@@ -51,6 +52,27 @@ export async function POST(req: NextRequest) {
         admin.fullName
       );
       return NextResponse.json({ ok: true, platformBank: next });
+    }
+
+    if (action === 'update_platform_gateway') {
+      if (body.provider === 'flutterwave') {
+        return NextResponse.json(
+          { error: 'Flutterwave has been removed. Only Paystack is supported for GNV subscriptions.' },
+          { status: 400 }
+        );
+      }
+      const provider = 'paystack' as const;
+      const mode = body.mode === 'live' ? 'live' : 'test';
+      const validation = await savePlatformGatewayConfig(db, {
+        provider,
+        mode,
+        publicKey: String(body.publicKey || ''),
+        secretKey: body.secretKey ? String(body.secretKey) : undefined,
+        webhookSecret: body.webhookSecret ? String(body.webhookSecret) : undefined,
+        actorUserId: admin.userId,
+        actorName: admin.fullName,
+      });
+      return NextResponse.json({ ok: true, validation });
     }
 
     return NextResponse.json({ error: 'Unsupported Super Admin payment action' }, { status: 400 });
