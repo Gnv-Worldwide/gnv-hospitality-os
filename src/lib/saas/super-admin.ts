@@ -4,7 +4,11 @@ import { recordAuditLog } from '@/lib/domain/audit';
 import { evaluateProductionReadiness } from '@/lib/config/production-readiness';
 import { DomainError, generateRef, safeJsonParse } from '@/lib/utils/format';
 import { issueOrUpdateLicenceForSubscription, LicenceStatus } from './licensing';
-import { dispatchSubscriptionNotification } from './notifications';
+import {
+  DeferredSubscriptionNotice,
+  deliverDeferredSubscriptionNotice,
+  dispatchSubscriptionNotification,
+} from './notifications';
 import { ensureDefaultSubscriptionPlans, getSubscriptionPlanByCodeOrId, listSubscriptionPlans } from './plans';
 import {
   activateOrRenewSubscriptionFromVerifiedPayment,
@@ -324,7 +328,8 @@ export async function adminPerformBusinessAction(
   const now = new Date();
   const nowStr = now.toISOString();
 
-  return withTransaction(async (tx) => {
+  const deferredNotice = await withTransaction(async (tx) => {
+    let pendingNotice: DeferredSubscriptionNotice | null = null;
     const sub = (await tx
       .prepare(`SELECT * FROM subscriptions WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`)
       .get(params.businessId)) as Record<string, unknown>;
@@ -344,12 +349,13 @@ export async function adminPerformBusinessAction(
         .prepare(`UPDATE licences SET status = 'suspended', notes = ?, updated_at = ? WHERE subscription_id = ?`)
         .run(reason, nowStr, subId);
 
-      await dispatchSubscriptionNotification(tx, {
+      pendingNotice = await dispatchSubscriptionNotification(tx, {
         businessId: params.businessId,
         subscriptionId: subId,
         milestone: 'suspended',
         title: `GNV Subscription Suspended`,
         message: `Your GNV Hospitality Management subscription has been suspended: ${reason}. Please contact GNV Support.`,
+        deferExternalDispatch: true,
       });
     } else if (params.action === 'cancel') {
       await tx
@@ -393,12 +399,13 @@ export async function adminPerformBusinessAction(
         notes: `${params.action}: ${reason}`,
       });
 
-      await dispatchSubscriptionNotification(tx, {
+      pendingNotice = await dispatchSubscriptionNotification(tx, {
         businessId: params.businessId,
         subscriptionId: subId,
         milestone: 'reactivated',
         title: `GNV Subscription Active`,
         message: `Your GNV Hospitality Management subscription and licence are active until ${newExpiresAt.slice(0, 10)}. Note: ${reason}`,
+        deferExternalDispatch: true,
       });
     } else if (params.action === 'extend') {
       const days = Math.max(1, Math.min(730, Number(params.extendDays || 30)));
@@ -487,8 +494,14 @@ export async function adminPerformBusinessAction(
       newValue: { action: params.action, reason, planCodeOrId: params.planCodeOrId, extendDays: params.extendDays },
     });
 
-    return { ok: true };
+    return pendingNotice;
   });
+
+  if (deferredNotice) {
+    await deliverDeferredSubscriptionNotice(db, deferredNotice);
+  }
+
+  return { ok: true };
 }
 
 export async function adminReviewSubscriptionTransfer(
@@ -501,7 +514,7 @@ export async function adminReviewSubscriptionTransfer(
     actorName: string;
   }
 ) {
-  return withTransaction(async (tx) => {
+  const txOutcome = await withTransaction(async (tx) => {
     const pay = (await tx
       .prepare(`SELECT * FROM subscription_payments WHERE id = ?`)
       .get(params.paymentId)) as Record<string, unknown> | undefined;
@@ -533,14 +546,15 @@ export async function adminReviewSubscriptionTransfer(
         newValue: { paymentRef: pay.payment_ref, reason: params.notes },
       });
 
-      await dispatchSubscriptionNotification(tx, {
+      const deferredNotice = await dispatchSubscriptionNotification(tx, {
         businessId: String(pay.business_id),
         subscriptionId: pay.subscription_id ? String(pay.subscription_id) : null,
         milestone: 'payment_failed',
         title: `GNV Bank Transfer Could Not Be Verified`,
         message: `Transfer ${pay.payment_ref} was rejected by GNV Billing: ${params.notes || 'No matching deposit found'}.`,
+        deferExternalDispatch: true,
       });
-      return { ok: true, status: 'rejected' };
+      return { ok: true, status: 'rejected' as const, deferredNotice };
     }
 
     const res = await activateOrRenewSubscriptionFromVerifiedPayment(tx, {
@@ -552,10 +566,17 @@ export async function adminReviewSubscriptionTransfer(
       paidAmount: Number(pay.amount),
       verifiedByUserId: params.actorUserId,
       verifiedByName: `GNV Admin: ${params.actorName}`,
+      deferExternalDispatch: true,
     });
 
-    return { ok: true, status: 'paid', ...res };
+    return { ok: true, status: 'paid' as const, ...res };
   });
+
+  const { deferredNotice, ...publicOutcome } = txOutcome;
+  if (deferredNotice) {
+    await deliverDeferredSubscriptionNotice(db, deferredNotice);
+  }
+  return publicOutcome;
 }
 
 export async function adminRefundSubscriptionPayment(

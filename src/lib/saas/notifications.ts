@@ -29,7 +29,8 @@ async function sendOptionalEmail(
   to: string,
   subject: string,
   body: string,
-  businessName?: string
+  businessName?: string,
+  meta?: { businessId?: string; subscriptionId?: string | null; db?: DbClient }
 ): Promise<{ status: string; ref: string }> {
   if (!to) return { status: 'skipped_unconfigured', ref: '' };
   const brand = getBrandContactConfig();
@@ -50,6 +51,16 @@ async function sendOptionalEmail(
     subject: rendered.subject,
     text: rendered.text,
     html: rendered.html,
+    auditContext: meta?.db
+      ? {
+          db: meta.db,
+          businessId: meta.businessId ?? null,
+          subscriptionId: meta.subscriptionId ?? null,
+          category: 'subscription',
+          recipientName: businessName || '',
+          actorName: 'Subscription Lifecycle',
+        }
+      : undefined,
   });
   if (res.delivered) {
     return { status: 'sent', ref: res.messageId || res.channel };
@@ -104,7 +115,11 @@ export async function deliverDeferredSubscriptionNotice(
   const now = nowIso();
   if (notice.targetEmail) {
     try {
-      const emailRes = await sendOptionalEmail(notice.targetEmail, notice.title, notice.message);
+      const emailRes = await sendOptionalEmail(notice.targetEmail, notice.title, notice.message, undefined, {
+        businessId: notice.businessId,
+        subscriptionId: notice.subscriptionId,
+        db,
+      });
       await db
         .prepare(
           `INSERT INTO subscription_notifications

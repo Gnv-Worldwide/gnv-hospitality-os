@@ -236,16 +236,108 @@ describe('HOSPITALITY OS — Final Hardening Verification Suite', () => {
     }
   });
 
-  it('3. Resend email webhook enforces Svix HMAC signature and deduplicates repeated deliveries', async () => {
+  it('3. Resend email webhook fails closed (503) without RESEND_WEBHOOK_SECRET, blocks EMAIL_WEBHOOK_SECRET bypass, enforces Svix HMAC (401), updates delivery logs idempotently', async () => {
     const prevSecret = process.env.RESEND_WEBHOOK_SECRET;
-    const rawKey = Buffer.from('super-secret-resend-webhook-key-32bytes').toString('base64');
-    process.env.RESEND_WEBHOOK_SECRET = `whsec_${rawKey}`;
+    const prevGenericSecret = process.env.EMAIL_WEBHOOK_SECRET;
+    const db = await getDb();
+
+    // Seed an accepted email_delivery_logs row + campaign + contact so we verify real DB processing + idempotent counters
+    const cmpId = `cmp_whsec_${Date.now()}`;
+    const contactId = `cnt_whsec_${Date.now()}`;
+    const logId = `elg_whsec_${Date.now()}`;
+    const msgId = `re_msg_unique_${Date.now()}`;
+    const nowStr = new Date().toISOString();
+
+    await db
+      .prepare(
+        `INSERT INTO business_email_contacts
+         (id, business_id, email, is_primary, allow_product_updates, allow_marketing, suppressed, suppression_reason, unsubscribe_token, created_at, updated_at)
+         VALUES (?, ?, 'webhook-guest@hotel.test', 1, 1, 1, 0, '', ?, ?, ?)`
+      )
+      .run(contactId, businessId, `unsub_${Date.now()}`, nowStr, nowStr);
+
+    await db
+      .prepare(
+        `INSERT INTO email_campaigns
+         (id, campaign_ref, title, category, audience_type, subject, body_html, status, total_recipients, accepted_count, delivered_count, bounced_count, created_at, updated_at)
+         VALUES (?, ?, 'Webhook Hardening Campaign', 'announcements', 'all', 'Test', '<p>Hi</p>', 'sent', 1, 1, 0, 0, ?, ?)`
+      )
+      .run(cmpId, `CMP-${Date.now()}`, nowStr, nowStr);
+
+    await db
+      .prepare(
+        `INSERT INTO email_delivery_logs
+         (id, campaign_id, business_id, contact_id, idempotency_key, category, recipient_email, subject, status, provider, provider_message_id, accepted_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'announcements', 'webhook-guest@hotel.test', 'Test', 'accepted', 'resend', ?, ?, ?, ?)`
+      )
+      .run(logId, cmpId, businessId, contactId, `idemp_${logId}`, msgId, nowStr, nowStr, nowStr);
 
     try {
       const payloadStr = JSON.stringify({
         type: 'email.delivered',
-        data: { email_id: 're_msg_unique_9001', to: ['guest@hotel.com'] },
+        data: { email_id: msgId, to: ['webhook-guest@hotel.test'] },
       });
+
+      // A. Unset RESEND_WEBHOOK_SECRET + unset EMAIL_WEBHOOK_SECRET -> MUST fail closed with 503 (never accept unsigned events)
+      delete process.env.RESEND_WEBHOOK_SECRET;
+      delete process.env.EMAIL_WEBHOOK_SECRET;
+      const missingRes = await emailWebhookPost(
+        new NextRequest('http://localhost/api/webhooks/email/resend', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: payloadStr,
+        }),
+        { params: Promise.resolve({ provider: 'resend' }) }
+      );
+      expect(missingRes.status).toBe(503);
+      expect(JSON.stringify(await missingRes.json())).not.toContain('whsec_');
+
+      // B. Placeholder RESEND_WEBHOOK_SECRET -> MUST also fail closed with 503
+      process.env.RESEND_WEBHOOK_SECRET = 'replace-with-resend-webhook-signing-secret';
+      const placeholderRes = await emailWebhookPost(
+        new NextRequest('http://localhost/api/webhooks/email/resend', {
+          method: 'POST',
+          body: payloadStr,
+        }),
+        { params: Promise.resolve({ provider: 'resend' }) }
+      );
+      expect(placeholderRes.status).toBe(503);
+
+      // C. EMAIL_WEBHOOK_SECRET present on Resend route MUST NOT bypass missing RESEND_WEBHOOK_SECRET
+      delete process.env.RESEND_WEBHOOK_SECRET;
+      process.env.EMAIL_WEBHOOK_SECRET = 'fallback-shared-secret-value-12345';
+      const bypassMissingRes = await emailWebhookPost(
+        new NextRequest('http://localhost/api/webhooks/email/resend', {
+          method: 'POST',
+          headers: { 'x-gnv-email-webhook-secret': process.env.EMAIL_WEBHOOK_SECRET },
+          body: payloadStr,
+        }),
+        { params: Promise.resolve({ provider: 'resend' }) }
+      );
+      expect(bypassMissingRes.status).toBe(503);
+
+      // D. Non-resend provider also fails closed (503) without EMAIL_WEBHOOK_SECRET and rejects invalid header (401)
+      delete process.env.EMAIL_WEBHOOK_SECRET;
+      const genericMissing = await emailWebhookPost(
+        new NextRequest('http://localhost/api/webhooks/email/custom', { method: 'POST', body: payloadStr }),
+        { params: Promise.resolve({ provider: 'custom' }) }
+      );
+      expect(genericMissing.status).toBe(503);
+
+      // E. Configure real RESEND_WEBHOOK_SECRET -> missing headers, invalid Svix sig, or fallback header bypass all return 401
+      const rawKey = Buffer.from('super-secret-resend-webhook-key-32bytes').toString('base64');
+      process.env.RESEND_WEBHOOK_SECRET = `whsec_${rawKey}`;
+      process.env.EMAIL_WEBHOOK_SECRET = 'fallback-shared-secret-value-12345';
+
+      const bypassAttemptWithSecret = await emailWebhookPost(
+        new NextRequest('http://localhost/api/webhooks/email/resend', {
+          method: 'POST',
+          headers: { 'x-gnv-email-webhook-secret': process.env.EMAIL_WEBHOOK_SECRET },
+          body: payloadStr,
+        }),
+        { params: Promise.resolve({ provider: 'resend' }) }
+      );
+      expect(bypassAttemptWithSecret.status).toBe(401);
 
       const badRes = await emailWebhookPost(
         new NextRequest('http://localhost/api/webhooks/email/resend', {
@@ -261,6 +353,13 @@ describe('HOSPITALITY OS — Final Hardening Verification Suite', () => {
       );
       expect(badRes.status).toBe(401);
 
+      // Ensure zero events were stored from any rejected requests
+      const preEvents = (await db
+        .prepare(`SELECT COUNT(*) AS cnt FROM email_webhook_events WHERE provider_message_id = ?`)
+        .get(msgId)) as { cnt: number };
+      expect(preEvents.cnt).toBe(0);
+
+      // F. Valid Svix signature processes delivery event and updates log + campaign counters
       const validSig = buildSvixSigHeader(process.env.RESEND_WEBHOOK_SECRET, 'msg_1', '1700000000', payloadStr);
       const firstRes = await emailWebhookPost(
         new NextRequest('http://localhost/api/webhooks/email/resend', {
@@ -275,10 +374,20 @@ describe('HOSPITALITY OS — Final Hardening Verification Suite', () => {
         { params: Promise.resolve({ provider: 'resend' }) }
       );
       expect(firstRes.status).toBe(200);
-      const firstBody = (await firstRes.json()) as { ok: boolean; skippedDuplicate?: boolean };
+      const firstBody = (await firstRes.json()) as { ok: boolean; skippedDuplicate?: boolean; updated?: number };
       expect(firstBody.ok).toBe(true);
       expect(firstBody.skippedDuplicate).toBeFalsy();
+      expect(firstBody.updated).toBe(1);
 
+      const updatedLog = (await db.prepare(`SELECT status FROM email_delivery_logs WHERE id = ?`).get(logId)) as { status: string };
+      expect(updatedLog.status).toBe('delivered');
+      const updatedCmp = (await db
+        .prepare(`SELECT delivered_count, accepted_count FROM email_campaigns WHERE id = ?`)
+        .get(cmpId)) as { delivered_count: number; accepted_count: number };
+      expect(updatedCmp.delivered_count).toBe(1);
+      expect(updatedCmp.accepted_count).toBe(0);
+
+      // G. Duplicate delivery is idempotent and does not insert a second event or alter counters
       const dupRes = await emailWebhookPost(
         new NextRequest('http://localhost/api/webhooks/email/resend', {
           method: 'POST',
@@ -295,8 +404,50 @@ describe('HOSPITALITY OS — Final Hardening Verification Suite', () => {
       const dupBody = (await dupRes.json()) as { ok: boolean; skippedDuplicate?: boolean };
       expect(dupBody.ok).toBe(true);
       expect(dupBody.skippedDuplicate).toBe(true);
+
+      const eventCount = (await db
+        .prepare(`SELECT COUNT(*) AS cnt FROM email_webhook_events WHERE provider_message_id = ?`)
+        .get(msgId)) as { cnt: number };
+      expect(eventCount.cnt).toBe(1);
+
+      // H. Signed email.complained event suppresses contact and deduplicates repeated deliveries cleanly
+      const complaintPayload = JSON.stringify({
+        type: 'email.complained',
+        data: { email_id: msgId, to: ['webhook-guest@hotel.test'], reason: 'Marked as spam' },
+      });
+      const complaintSig = buildSvixSigHeader(process.env.RESEND_WEBHOOK_SECRET, 'msg_2', '1700000001', complaintPayload);
+      const complaintRes = await emailWebhookPost(
+        new NextRequest('http://localhost/api/webhooks/email/resend', {
+          method: 'POST',
+          headers: { 'svix-id': 'msg_2', 'svix-timestamp': '1700000001', 'svix-signature': complaintSig },
+          body: complaintPayload,
+        }),
+        { params: Promise.resolve({ provider: 'resend' }) }
+      );
+      expect(complaintRes.status).toBe(200);
+
+      const suppressedContact = (await db
+        .prepare(`SELECT suppressed, suppression_reason, allow_marketing FROM business_email_contacts WHERE id = ?`)
+        .get(contactId)) as { suppressed: number; suppression_reason: string; allow_marketing: number };
+      expect(suppressedContact.suppressed).toBe(1);
+      expect(suppressedContact.suppression_reason).toBe('complaint');
+      expect(suppressedContact.allow_marketing).toBe(0);
+
+      const dupComplaintRes = await emailWebhookPost(
+        new NextRequest('http://localhost/api/webhooks/email/resend', {
+          method: 'POST',
+          headers: { 'svix-id': 'msg_2', 'svix-timestamp': '1700000001', 'svix-signature': complaintSig },
+          body: complaintPayload,
+        }),
+        { params: Promise.resolve({ provider: 'resend' }) }
+      );
+      expect(dupComplaintRes.status).toBe(200);
+      expect(((await dupComplaintRes.json()) as { skippedDuplicate?: boolean }).skippedDuplicate).toBe(true);
     } finally {
-      process.env.RESEND_WEBHOOK_SECRET = prevSecret;
+      if (prevSecret === undefined) delete process.env.RESEND_WEBHOOK_SECRET;
+      else process.env.RESEND_WEBHOOK_SECRET = prevSecret;
+      if (prevGenericSecret === undefined) delete process.env.EMAIL_WEBHOOK_SECRET;
+      else process.env.EMAIL_WEBHOOK_SECRET = prevGenericSecret;
     }
   });
 
@@ -362,22 +513,35 @@ describe('HOSPITALITY OS — Final Hardening Verification Suite', () => {
     expect(traversalGet.status).toBe(400);
   });
 
-  it('5. Production readiness check rejects mismatched Paystack pk_test_ + sk_live_ keys and warns on whsec_ webhook prefix', () => {
+  it('5. Production readiness check rejects mismatched Paystack pk_test_ + sk_live_ keys, warns on whsec_ prefix, and reports missing RESEND_WEBHOOK_SECRET accurately', () => {
     const prevPub = process.env.GNV_PAYSTACK_PUBLIC_KEY;
     const prevSec = process.env.GNV_PAYSTACK_SECRET_KEY;
     const prevWh = process.env.GNV_PAYSTACK_WEBHOOK_SECRET;
     const prevApp = process.env.NEXT_PUBLIC_APP_URL;
+    const prevResendKey = process.env.RESEND_API_KEY;
+    const prevResendWh = process.env.RESEND_WEBHOOK_SECRET;
+
     process.env.GNV_PAYSTACK_PUBLIC_KEY = 'pk_test_placeholder';
     process.env.GNV_PAYSTACK_SECRET_KEY = 'sk_live_placeholder';
     process.env.GNV_PAYSTACK_WEBHOOK_SECRET = 'whsec_test_placeholder';
     process.env.NEXT_PUBLIC_APP_URL = 'https://hospitalityos.ng';
+    process.env.RESEND_API_KEY = 're_test_readiness_key_123456';
+    delete process.env.RESEND_WEBHOOK_SECRET;
 
     try {
       const report = evaluateProductionReadiness();
       expect(report.checks.gnvSubscriptionGatewayConfigured).toBe(false);
+      expect(report.checks.emailDeliveryConfigured).toBe(true);
+      expect(report.checks.emailWebhookSecretConfigured).toBe(false);
       expect(report.verdict).toBe('NO_GO');
       expect(report.missingRequired.some((m) => m.includes('mode mismatch'))).toBe(true);
       expect(report.warnings.some((w) => w.includes('whsec_'))).toBe(true);
+      expect(report.warnings.some((w) => w.includes('RESEND_WEBHOOK_SECRET') && w.includes('503'))).toBe(true);
+
+      process.env.RESEND_WEBHOOK_SECRET = 'whsec_real_signing_secret_abcdef123456';
+      const configuredReport = evaluateProductionReadiness();
+      expect(configuredReport.checks.emailWebhookSecretConfigured).toBe(true);
+      expect(configuredReport.warnings.some((w) => w.includes('RESEND_WEBHOOK_SECRET is unset'))).toBe(false);
     } finally {
       if (prevPub === undefined) delete process.env.GNV_PAYSTACK_PUBLIC_KEY;
       else process.env.GNV_PAYSTACK_PUBLIC_KEY = prevPub;
@@ -387,6 +551,10 @@ describe('HOSPITALITY OS — Final Hardening Verification Suite', () => {
       else process.env.GNV_PAYSTACK_WEBHOOK_SECRET = prevWh;
       if (prevApp === undefined) delete process.env.NEXT_PUBLIC_APP_URL;
       else process.env.NEXT_PUBLIC_APP_URL = prevApp;
+      if (prevResendKey === undefined) delete process.env.RESEND_API_KEY;
+      else process.env.RESEND_API_KEY = prevResendKey;
+      if (prevResendWh === undefined) delete process.env.RESEND_WEBHOOK_SECRET;
+      else process.env.RESEND_WEBHOOK_SECRET = prevResendWh;
     }
   });
 

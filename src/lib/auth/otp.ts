@@ -190,6 +190,11 @@ export async function deliverIssuedOtpEmail(record: CreatedOtpRecord): Promise<{
     to: record.email,
     replyTo: brand.supportEmail,
     ...content,
+    auditContext: {
+      category: 'general',
+      recipientName: record.fullName,
+      actorName: record.purpose === 'reset_password' ? 'Auth Password Reset' : 'Auth Email Verification',
+    },
   });
   return {
     deliveryChannel: delivery.channel,

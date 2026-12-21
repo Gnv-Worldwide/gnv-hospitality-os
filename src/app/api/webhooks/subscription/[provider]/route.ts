@@ -191,10 +191,19 @@ export async function POST(
         paidAmount,
         paidCurrency,
         verifiedByName: `GNV ${provider.toUpperCase()} Signed Webhook`,
+        deferExternalDispatch: true,
       });
     });
 
-    return NextResponse.json({ received: true, paid: true, status: 'successful', ...activation });
+    const { deferredNotice, ...publicActivation } = activation as typeof activation & {
+      deferredNotice?: import('@/lib/saas/notifications').DeferredSubscriptionNotice | null;
+    };
+    if (deferredNotice) {
+      const { deliverDeferredSubscriptionNotice } = await import('@/lib/saas/notifications');
+      await deliverDeferredSubscriptionNotice(db, deferredNotice);
+    }
+
+    return NextResponse.json({ received: true, paid: true, status: 'successful', ...publicActivation });
   } catch (err) {
     return handleApiError(err);
   }

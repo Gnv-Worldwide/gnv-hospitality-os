@@ -9,7 +9,12 @@ import {
 import { getLocalDateTimeInTimezone } from '@/lib/menu/scheduler';
 import { purgeExpiredGuestIdDocuments } from '@/lib/domain/guest-registration';
 import { runAutoShiftClosingSweep } from '@/lib/domain/shifts';
-import { dispatchSubscriptionNotification, SubscriptionMilestone } from './notifications';
+import {
+  DeferredSubscriptionNotice,
+  deliverDeferredSubscriptionNotice,
+  dispatchSubscriptionNotification,
+  SubscriptionMilestone,
+} from './notifications';
 import { addDays, createSubscriptionInvoice } from './subscriptions';
 
 export interface LifecycleSweepResult {
@@ -91,7 +96,7 @@ export async function runSubscriptionLifecycleSweep(
     // 1. Expired past grace period -> LOCKED ('expired') + post-expiry renewal email
     if (nowMs >= graceMs) {
       if (status !== 'expired') {
-        await withTransaction(async (tx) => {
+        const deferredExpiredNotice = await withTransaction(async (tx) => {
           await tx
             .prepare(
               `UPDATE subscriptions SET status = 'expired', last_reminder_stage = 'expired', updated_at = ? WHERE id = ?`
@@ -111,7 +116,7 @@ export async function runSubscriptionLifecycleSweep(
             newValue: { status: 'expired', expiredAt: expiresAtStr, graceEndedAt: graceEndsAtStr },
           });
 
-          await dispatchSubscriptionNotification(tx, {
+          return dispatchSubscriptionNotification(tx, {
             businessId,
             subscriptionId: subId,
             milestone: 'expired',
@@ -120,8 +125,12 @@ export async function runSubscriptionLifecycleSweep(
             notifyPlatformAdmins: true,
             adminTitle: `Subscription Expired: ${bizName}`,
             adminMessage: `${bizName} (${planName}) moved to EXPIRED after grace period.`,
+            deferExternalDispatch: true,
           });
         });
+        if (deferredExpiredNotice) {
+          await deliverDeferredSubscriptionNotice(db, deferredExpiredNotice);
+        }
         result.movedToExpired += 1;
       }
 
@@ -147,7 +156,7 @@ export async function runSubscriptionLifecycleSweep(
 
     // 2. Past expiry date, inside grace period -> 'grace_period'
     if (nowMs >= expMs && nowMs < graceMs && status !== 'grace_period') {
-      await withTransaction(async (tx) => {
+      const deferredGraceNotice = await withTransaction(async (tx) => {
         await tx
           .prepare(
             `UPDATE subscriptions SET status = 'grace_period', grace_ends_at = ?, last_reminder_stage = 'grace', updated_at = ? WHERE id = ?`
@@ -167,15 +176,19 @@ export async function runSubscriptionLifecycleSweep(
           newValue: { status: 'grace_period', graceEndsAt: graceEndsAtStr },
         });
 
-        await dispatchSubscriptionNotification(tx, {
+        return dispatchSubscriptionNotification(tx, {
           businessId,
           subscriptionId: subId,
           milestone: 'grace_period',
           title: `Urgent: ${graceDays}-Day Grace Period Active (${bizName})`,
           message: `Your GNV ${planName} subscription expired on ${expiresAtStr.slice(0, 10)}. Renew before ${graceEndsAtStr.slice(0, 10)} to prevent operational interruption.`,
           notifyPlatformAdmins: true,
+          deferExternalDispatch: true,
         });
       });
+      if (deferredGraceNotice) {
+        await deliverDeferredSubscriptionNotice(db, deferredGraceNotice);
+      }
 
       await sendSubscriptionReminderEmail(db, {
         businessId,
@@ -218,7 +231,7 @@ export async function runSubscriptionLifecycleSweep(
       };
       const milestone: SubscriptionMilestone = milestoneMap[matchedInterval] || 'reminder_7d';
 
-      await withTransaction(async (tx) => {
+      const deferredReminderNotice: DeferredSubscriptionNotice | null = await withTransaction(async (tx) => {
         await tx
           .prepare(
             `UPDATE subscriptions SET status = 'expiring_soon', last_reminder_stage = ?, updated_at = ? WHERE id = ?`
@@ -243,7 +256,7 @@ export async function runSubscriptionLifecycleSweep(
           }
         }
 
-        await dispatchSubscriptionNotification(tx, {
+        return dispatchSubscriptionNotification(tx, {
           businessId,
           subscriptionId: subId,
           milestone,
@@ -255,8 +268,12 @@ export async function runSubscriptionLifecycleSweep(
                 : `${matchedInterval}-Day Annual Renewal Reminder: ${bizName}`,
           message: `Your GNV ${planName} subscription expires on ${expiresAtStr.slice(0, 10)} (${Math.max(0, daysLeft)} days remaining). Renew early to add a full year from your current expiry date.`,
           notifyPlatformAdmins: matchedInterval <= 7 || matchedInterval >= 30,
+          deferExternalDispatch: true,
         });
       });
+      if (deferredReminderNotice) {
+        await deliverDeferredSubscriptionNotice(db, deferredReminderNotice);
+      }
 
       const emailRes = await sendSubscriptionReminderEmail(db, {
         businessId,

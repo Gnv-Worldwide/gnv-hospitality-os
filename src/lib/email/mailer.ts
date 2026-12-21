@@ -8,6 +8,17 @@ export interface EmailAttachmentInput {
   contentType?: string;
 }
 
+export interface EmailAuditContext {
+  businessId?: string | null;
+  subscriptionId?: string | null;
+  category?: 'platform_updates' | 'maintenance' | 'announcements' | 'general' | 'subscription';
+  recipientName?: string;
+  actorName?: string;
+  idempotencyKey?: string;
+  /** Optional explicit DbClient; if omitted, uses getDb() non-blockingly outside callers' transactions. */
+  db?: import('@/lib/db/client').DbClient;
+}
+
 export interface SendEmailInput {
   to: string;
   subject: string;
@@ -17,6 +28,10 @@ export interface SendEmailInput {
   replyTo?: string;
   headers?: Record<string, string>;
   attachments?: EmailAttachmentInput[];
+  /** Maximum transient retries (HTTP 429/5xx or network timeout) on Resend API. Defaults to 2; pass 0 for DB-backed batch queues. */
+  retries?: number;
+  /** Optional audit logging context into email_delivery_logs (never blocks caller or stores sensitive OTP bodies). */
+  auditContext?: EmailAuditContext;
 }
 
 export interface SendEmailResult {
@@ -33,13 +48,21 @@ export interface SendEmailResult {
 
 export type EmailPurpose = 'admin' | 'general' | 'support' | 'automated';
 
+function isLegacyRootGnvAddress(value: string): boolean {
+  // Block legacy unverified root @gnvworldwide.com addresses while explicitly permitting verified @send.gnvworldwide.com
+  return /@gnvworldwide\.com\b/i.test(value);
+}
+
 export function getDefaultFromAddress(): string {
   const brand = getBrandContactConfig();
   const configuredFrom = process.env.EMAIL_FROM?.trim();
-  if (configuredFrom && !configuredFrom.toLowerCase().includes('gnvworldwide.com')) {
+  if (configuredFrom && !isLegacyRootGnvAddress(configuredFrom)) {
     return configuredFrom;
   }
-  // Use verified admin sender by default until no-reply@hospitalityos.ng is verified on the active provider
+  if (process.env.RESEND_API_KEY?.trim()) {
+    return `${brand.brandName} <${brand.verifiedResendSenderEmail}>`;
+  }
+  // Fallback when Resend is not configured
   return `${brand.brandName} <${brand.adminEmail}>`;
 }
 
@@ -50,9 +73,18 @@ export function getEmailIdentityForPurpose(purpose: EmailPurpose): {
 } {
   const brand = getBrandContactConfig();
   const defaultFrom = getDefaultFromAddress();
+  const hasResend = Boolean(process.env.RESEND_API_KEY?.trim());
+  const hasSmtp = Boolean(
+    process.env.SMTP_HOST?.trim() && process.env.SMTP_USER?.trim() && process.env.SMTP_PASS?.trim()
+  );
+  const usingVerifiedSendSubdomain =
+    hasResend &&
+    defaultFrom.toLowerCase().includes('@send.gnvworldwide.com') &&
+    !shouldPreferSmtpForFrom(defaultFrom, hasSmtp, hasResend);
+
   if (purpose === 'admin') {
     return {
-      from: `${brand.brandName} Administration <${brand.adminEmail}>`,
+      from: usingVerifiedSendSubdomain ? defaultFrom : `${brand.brandName} Administration <${brand.adminEmail}>`,
       replyTo: brand.adminEmail,
       purposeEmail: brand.adminEmail,
     };
@@ -86,12 +118,17 @@ export function getEmailProviderConfigStatus() {
   );
   const fromAddress = getDefaultFromAddress();
   const preferSmtp = shouldPreferSmtpForFrom(fromAddress, hasSmtp, hasResend);
+  const resendWebhookVal = (process.env.RESEND_WEBHOOK_SECRET || '').trim();
+  const hasWebhookSecret =
+    resendWebhookVal.length >= 10 &&
+    !resendWebhookVal.toLowerCase().startsWith('replace-with-') &&
+    !resendWebhookVal.toLowerCase().includes('[your-');
   return {
     configured: hasResend || hasSmtp,
     activeProvider: preferSmtp ? 'smtp' : hasResend ? 'resend' : hasSmtp ? 'smtp' : 'none',
     hasResend,
     hasSmtp,
-    hasWebhookSecret: Boolean(process.env.RESEND_WEBHOOK_SECRET?.trim()),
+    hasWebhookSecret,
     fromAddress,
     replyToAddress: brand.replyToEmail,
     supportEmail: brand.supportEmail,
@@ -104,7 +141,11 @@ function shouldPreferSmtpForFrom(fromAddress: string, hasSmtp: boolean, hasResen
   if (!hasSmtp) return false;
   if (!hasResend) return true;
   if (process.env.EMAIL_PROVIDER?.trim().toLowerCase() === 'smtp') return true;
-  // Until hospitalityos.ng is independently verified in Resend, route @hospitalityos.ng directly via verified Zoho SMTP
+  // Verified Resend sending subdomain (@send.gnvworldwide.com) always uses Resend first when RESEND_API_KEY is configured
+  if (fromAddress.toLowerCase().includes('@send.gnvworldwide.com')) {
+    return false;
+  }
+  // Until hospitalityos.ng is independently verified in Resend, route @hospitalityos.ng via verified Zoho SMTP
   if (
     fromAddress.toLowerCase().includes('@hospitalityos.ng') &&
     process.env.RESEND_HOSPITALITYOS_VERIFIED !== 'true'
@@ -112,6 +153,10 @@ function shouldPreferSmtpForFrom(fromAddress: string, hasSmtp: boolean, hasResen
     return true;
   }
   return false;
+}
+
+function isRetryableResendStatus(status: number): boolean {
+  return status === 429 || (status >= 500 && status <= 599);
 }
 
 async function sendViaResend(params: {
@@ -124,62 +169,77 @@ async function sendViaResend(params: {
   text: string;
   html: string;
   attachments?: EmailAttachmentInput[];
+  retries?: number;
 }): Promise<SendEmailResult> {
-  try {
-    const payload: Record<string, unknown> = {
-      from: params.from,
-      to: [params.to],
-      subject: params.subject,
-      text: params.text,
-      html: params.html,
-    };
-    if (params.replyTo) payload.reply_to = params.replyTo;
-    if (params.headers && Object.keys(params.headers).length > 0) payload.headers = params.headers;
-    if (params.attachments && params.attachments.length > 0) {
-      payload.attachments = params.attachments
-        .filter((a) => a.contentBase64)
-        .map((a) => ({
-          filename: a.filename,
-          content: a.contentBase64,
-        }));
+  const payload: Record<string, unknown> = {
+    from: params.from,
+    to: [params.to],
+    subject: params.subject,
+    text: params.text,
+    html: params.html,
+  };
+  if (params.replyTo) payload.reply_to = params.replyTo;
+  if (params.headers && Object.keys(params.headers).length > 0) payload.headers = params.headers;
+  if (params.attachments && params.attachments.length > 0) {
+    payload.attachments = params.attachments
+      .filter((a) => a.contentBase64)
+      .map((a) => ({
+        filename: a.filename,
+        content: a.contentBase64,
+      }));
+  }
+
+  const maxRetries = Math.max(0, Math.min(3, params.retries ?? 2));
+  let lastError = 'Resend request error';
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (attempt > 0) {
+      const delayMs = 250 * 2 ** (attempt - 1);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
 
-    const res = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${params.resendKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(7_000),
-    });
-    if (res.ok) {
-      const json = (await res.json()) as { id?: string };
-      return {
-        delivered: true,
-        deliveryState: 'accepted',
-        channel: 'resend',
-        messageId: json.id || `resend_${Date.now()}`,
-      };
+    try {
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${params.resendKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(7_000),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as { id?: string };
+        return {
+          delivered: true,
+          deliveryState: 'accepted',
+          channel: 'resend',
+          messageId: json.id || `resend_${Date.now()}`,
+        };
+      }
+      const errText = await res.text();
+      lastError = `Resend API ${res.status}: ${errText.slice(0, 220)}`;
+      console.error('[Email Resend Error]', { attempt: attempt + 1, status: res.status, error: errText.slice(0, 180) });
+      if (!isRetryableResendStatus(res.status)) {
+        return {
+          delivered: false,
+          deliveryState: 'failed',
+          channel: 'failed',
+          error: lastError,
+        };
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'Resend request error';
+      console.error('[Email Resend Exception]', { attempt: attempt + 1, error: lastError });
     }
-    const errText = await res.text();
-    console.error('[Email Resend Error]', res.status, errText);
-    return {
-      delivered: false,
-      deliveryState: 'failed',
-      channel: 'failed',
-      error: `Resend API ${res.status}: ${errText.slice(0, 220)}`,
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Resend request error';
-    console.error('[Email Resend Exception]', msg);
-    return {
-      delivered: false,
-      deliveryState: 'failed',
-      channel: 'failed',
-      error: msg,
-    };
   }
+
+  return {
+    delivered: false,
+    deliveryState: 'failed',
+    channel: 'failed',
+    error: lastError,
+  };
 }
 
 async function sendViaSmtp(params: {
@@ -248,6 +308,59 @@ async function sendViaSmtp(params: {
   }
 }
 
+export async function recordTransactionalEmailDeliveryLog(params: {
+  to: string;
+  subject: string;
+  result: SendEmailResult;
+  context?: EmailAuditContext;
+}): Promise<void> {
+  try {
+    const dbMod = await import('@/lib/db/client');
+    const db = params.context?.db || (await dbMod.getDb());
+    const now = dbMod.nowIso();
+    const logId = dbMod.newId('elg');
+    const status =
+      params.result.deliveryState === 'accepted'
+        ? 'accepted'
+        : params.result.deliveryState === 'dev_console'
+          ? 'queued'
+          : 'failed';
+    const category = params.context?.category || 'general';
+    const idempotencyKey = params.context?.idempotencyKey || `tx-${logId}`;
+
+    await db
+      .prepare(
+        `INSERT INTO email_delivery_logs
+         (id, campaign_id, business_id, contact_id, subscription_id, reminder_interval_key, idempotency_key,
+          category, recipient_email, recipient_name, subject, body_html, status, provider, provider_message_id,
+          failure_reason, sent_by_name, accepted_at, failed_at, created_at, updated_at)
+         VALUES (?, NULL, ?, NULL, ?, '', ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (idempotency_key) DO NOTHING`
+      )
+      .run(
+        logId,
+        params.context?.businessId ?? null,
+        params.context?.subscriptionId ?? null,
+        idempotencyKey,
+        category,
+        params.to.trim().toLowerCase(),
+        params.context?.recipientName || '',
+        params.subject.slice(0, 240),
+        status,
+        params.result.channel,
+        params.result.messageId || '',
+        params.result.error ? params.result.error.slice(0, 400) : '',
+        params.context?.actorName || 'HOSPITALITY OS System',
+        status === 'accepted' ? now : null,
+        status === 'failed' ? now : null,
+        now,
+        now
+      );
+  } catch {
+    // Non-blocking audit logging: never fail caller flows if log insertion cannot execute (e.g., transient pool pressure or unit mocks).
+  }
+}
+
 export async function sendTransactionalEmail(input: SendEmailInput): Promise<SendEmailResult> {
   const brand = getBrandContactConfig();
   const from = input.from?.trim() || getDefaultFromAddress();
@@ -268,39 +381,63 @@ export async function sendTransactionalEmail(input: SendEmailInput): Promise<Sen
     attachments: input.attachments,
   };
 
-  // 1. Verified Zoho SMTP transport first when sending @hospitalityos.ng before Resend domain verification
+  let finalResult: SendEmailResult | null = null;
+
+  // 1. Verified Zoho SMTP transport first when explicitly preferred or sending unverified @hospitalityos.ng
   if (preferSmtp) {
     const smtpRes = await sendViaSmtp(common);
-    if (smtpRes?.delivered) return smtpRes;
-    if (resendKey && process.env.RESEND_HOSPITALITYOS_VERIFIED === 'true') {
-      return sendViaResend({ resendKey, ...common });
+    if (smtpRes?.delivered) {
+      finalResult = smtpRes;
+    } else if (
+      resendKey &&
+      (process.env.RESEND_HOSPITALITYOS_VERIFIED === 'true' || from.toLowerCase().includes('@send.gnvworldwide.com'))
+    ) {
+      finalResult = await sendViaResend({ resendKey, ...common, retries: input.retries });
+    } else if (smtpRes) {
+      finalResult = smtpRes;
     }
-    if (smtpRes) return smtpRes;
   }
 
   // 2. Resend HTTP API
-  if (resendKey) {
-    const resendRes = await sendViaResend({ resendKey, ...common });
-    if (resendRes.delivered) return resendRes;
-    if (!hasSmtp) return resendRes;
+  if (!finalResult && resendKey) {
+    const resendRes = await sendViaResend({ resendKey, ...common, retries: input.retries });
+    if (resendRes.delivered || !hasSmtp) {
+      finalResult = resendRes;
+    }
   }
 
-  // 3. Standard SMTP fallback (e.g., Zoho Mail smtp.zoho.com)
-  if (hasSmtp) {
-    const smtpRes = await sendViaSmtp(common);
-    if (smtpRes) return smtpRes;
+  // 3. Standard SMTP fallback (e.g., Zoho Mail smtp.zoho.com) — swap from domain to authenticated SMTP mailbox when falling back from Resend subdomain
+  if (!finalResult && hasSmtp) {
+    const smtpFrom = common.from.toLowerCase().includes('@send.gnvworldwide.com')
+      ? `${brand.brandName} <${process.env.SMTP_USER?.trim() || brand.adminEmail}>`
+      : common.from;
+    const smtpRes = await sendViaSmtp({ ...common, from: smtpFrom });
+    if (smtpRes) finalResult = smtpRes;
   }
 
   // 4. Safe development fallback when no email provider is configured yet
-  if (process.env.NODE_ENV !== 'production') {
-    console.info(
-      `\n[DEV EMAIL FALLBACK — Configure RESEND_API_KEY or SMTP_* in .env]\nTo: ${input.to}\nFrom: ${from}\nSubject: ${input.subject}\n${input.text}\n`
-    );
+  if (!finalResult) {
+    if (process.env.NODE_ENV !== 'production') {
+      console.info(
+        `\n[DEV EMAIL FALLBACK — Configure RESEND_API_KEY or SMTP_* in .env]\nTo: ${input.to}\nFrom: ${from}\nSubject: ${input.subject}\n${input.text}\n`
+      );
+    }
+    finalResult = {
+      delivered: false,
+      deliveryState: 'dev_console',
+      channel: 'dev_console',
+      error: 'No live email provider configured (set RESEND_API_KEY or SMTP_* in .env)',
+    };
   }
-  return {
-    delivered: false,
-    deliveryState: 'dev_console',
-    channel: 'dev_console',
-    error: 'No live email provider configured (set RESEND_API_KEY or SMTP_* in .env)',
-  };
+
+  if (input.auditContext) {
+    await recordTransactionalEmailDeliveryLog({
+      to: input.to,
+      subject: input.subject,
+      result: finalResult,
+      context: input.auditContext,
+    });
+  }
+
+  return finalResult;
 }

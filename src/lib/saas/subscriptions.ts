@@ -8,7 +8,11 @@ import { getPublicBrandBaseUrl } from '@/lib/brand/assets';
 import { getPaymentGatewayAdapter } from '@/lib/payments/providers';
 import { DomainError, generateRef, safeJsonParse } from '@/lib/utils/format';
 import { issueOrUpdateLicenceForSubscription, LicenceStatus } from './licensing';
-import { dispatchSubscriptionNotification, type DeferredSubscriptionNotice } from './notifications';
+import {
+  deliverDeferredSubscriptionNotice,
+  dispatchSubscriptionNotification,
+  type DeferredSubscriptionNotice,
+} from './notifications';
 import {
   ensureDefaultSubscriptionPlans,
   evaluatePromoCode,
@@ -717,6 +721,7 @@ export async function activateOrRenewSubscriptionFromVerifiedPayment(
     paidCurrency?: string;
     verifiedByUserId?: string | null;
     verifiedByName: string;
+    deferExternalDispatch?: boolean;
   }
 ) {
   const invoice = (await tx
@@ -949,7 +954,7 @@ export async function activateOrRenewSubscriptionFromVerifiedPayment(
   });
 
   const bizRow = (await tx.prepare(`SELECT name FROM businesses WHERE id = ?`).get(businessId)) as { name: string } | undefined;
-  await dispatchSubscriptionNotification(tx, {
+  const deferredNotice = await dispatchSubscriptionNotification(tx, {
     businessId,
     subscriptionId,
     milestone: isUnexpiredActive ? 'renewal_success' : 'payment_verified',
@@ -960,6 +965,7 @@ export async function activateOrRenewSubscriptionFromVerifiedPayment(
     notifyPlatformAdmins: true,
     adminTitle: `GNV Subscription Payment Verified: ${bizRow?.name || businessId}`,
     adminMessage: `${bizRow?.name || businessId} (${plan.name}) verified via ${params.provider} (${receiptNumber}).`,
+    deferExternalDispatch: params.deferExternalDispatch,
   });
 
   return {
@@ -968,6 +974,7 @@ export async function activateOrRenewSubscriptionFromVerifiedPayment(
     subscriptionId,
     licenceNumber: licence.licenceNumber,
     expiresAt: newExpiresAt,
+    deferredNotice,
   };
 }
 
@@ -1201,10 +1208,18 @@ export async function verifyGnvSubscriptionGatewayPayment(
       paidAmount: result.amount,
       verifiedByUserId: params.actorUserId ?? null,
       verifiedByName: `${provider.toUpperCase()} Server Verification (${params.actorName})`,
+      deferExternalDispatch: true,
     });
   });
 
-  return { verified: true, status: 'successful', ...activated };
+  const { deferredNotice, ...publicResult } = activated as typeof activated & {
+    deferredNotice?: DeferredSubscriptionNotice | null;
+  };
+  if (deferredNotice) {
+    await deliverDeferredSubscriptionNotice(db, deferredNotice);
+  }
+
+  return { verified: true, status: 'successful', ...publicResult };
 }
 
 export async function submitGnvBankTransfer(
@@ -1229,7 +1244,7 @@ export async function submitGnvBankTransfer(
   const paymentRef = generateRef('GNV-TRF');
   const nowStr = nowIso();
 
-  await withTransaction(async (tx) => {
+  const deferredNotice = await withTransaction(async (tx) => {
     await tx
       .prepare(
         `INSERT INTO subscription_payments
@@ -1273,7 +1288,7 @@ export async function submitGnvBankTransfer(
       },
     });
 
-    await dispatchSubscriptionNotification(tx, {
+    return dispatchSubscriptionNotification(tx, {
       businessId: params.businessId,
       subscriptionId: invoice.subscription_id ? String(invoice.subscription_id) : null,
       milestone: 'payment_pending',
@@ -1282,8 +1297,13 @@ export async function submitGnvBankTransfer(
       notifyPlatformAdmins: true,
       adminTitle: `Subscription Bank Transfer Awaiting Verification: ${biz?.name || params.businessId}`,
       adminMessage: `${biz?.name || params.businessId} submitted transfer ${paymentRef} (${invoice.currency} ${Number(invoice.total_amount).toLocaleString()}) from ${params.senderName} (${params.senderBank}).`,
+      deferExternalDispatch: true,
     });
   });
+
+  if (deferredNotice) {
+    await deliverDeferredSubscriptionNotice(db, deferredNotice);
+  }
 
   return { paymentId, paymentRef, status: 'pending_verification' };
 }

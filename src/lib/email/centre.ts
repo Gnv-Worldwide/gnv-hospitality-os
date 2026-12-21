@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { DbClient } from '@/lib/db/client';
-import { newId, nowIso } from '@/lib/db/client';
+import { newId, nowIso, withTransaction } from '@/lib/db/client';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { getPublicBrandBaseUrl } from '@/lib/brand/assets';
 import { getBrandContactConfig } from '@/lib/config/brand-contact';
@@ -34,7 +34,7 @@ export interface PlatformEmailSettings {
 const _brand = getBrandContactConfig();
 const DEFAULT_EMAIL_SETTINGS: PlatformEmailSettings = {
   senderName: _brand.brandName,
-  senderEmail: _brand.noreplyEmail,
+  senderEmail: _brand.verifiedResendSenderEmail,
   replyToEmail: _brand.supportEmail,
   supportEmail: _brand.supportEmail,
   footerText: 'GNV Worldwide • HOSPITALITY OS • https://hospitalityos.ng • +234 9100788490',
@@ -42,7 +42,7 @@ const DEFAULT_EMAIL_SETTINGS: PlatformEmailSettings = {
   sendPostExpiryReminder: true,
   batchSize: 25,
   rateLimitDelayMs: 40,
-  domainVerified: false,
+  domainVerified: Boolean(process.env.RESEND_API_KEY?.trim()),
 };
 
 function getAppBaseUrl(): string {
@@ -391,10 +391,21 @@ export async function resolveCampaignAudienceContacts(db: DbClient, sel: Audienc
 }
 
 function buildFromHeader(settings: PlatformEmailSettings): string {
-  const from = settings.senderEmail?.trim()
-    ? `${settings.senderName} <${settings.senderEmail}>`
-    : getDefaultFromAddress();
-  return from;
+  const configured = settings.senderEmail?.trim();
+  if (configured) {
+    // If Resend is active without SMTP override and the saved email still uses unverified @hospitalityos.ng,
+    // use the active verified default sender (HOSPITALITY OS <no-reply@send.gnvworldwide.com>).
+    const providerStatus = getEmailProviderConfigStatus();
+    if (
+      providerStatus.activeProvider === 'resend' &&
+      configured.toLowerCase().includes('@hospitalityos.ng') &&
+      process.env.RESEND_HOSPITALITYOS_VERIFIED !== 'true'
+    ) {
+      return getDefaultFromAddress();
+    }
+    return `${settings.senderName} <${configured}>`;
+  }
+  return getDefaultFromAddress();
 }
 
 function computeCampaignDeliveryTotalsFromDb(
@@ -472,6 +483,8 @@ export async function sendSingleLoggedEmail(
     replyTo: params.replyTo,
     headers,
     attachments: params.attachments,
+    // Batch campaign items maintain persistent DB retry_count/next_retry_at state
+    retries: 0,
   });
 
   if (sendRes.delivered && sendRes.deliveryState === 'accepted') {
@@ -1149,7 +1162,7 @@ export async function sendSubscriptionReminderEmail(
 }
 
 export async function processEmailWebhookEvent(
-  db: DbClient,
+  _db: DbClient,
   input: {
     provider: string;
     eventType: string;
@@ -1159,97 +1172,100 @@ export async function processEmailWebhookEvent(
     payload: unknown;
   }
 ) {
-  if (input.providerMessageId) {
-    const existingEvt = (await db
-      .prepare(
-        `SELECT id FROM email_webhook_events WHERE provider = ? AND event_type = ? AND provider_message_id = ? LIMIT 1`
-      )
-      .get(input.provider, input.eventType, input.providerMessageId)) as { id: string } | undefined;
-    if (existingEvt) {
-      return { evtId: existingEvt.id, updated: 0, skippedDuplicate: true };
-    }
-  }
-
-  const now = nowIso();
-  const evtId = newId('ewh');
-  await db
-    .prepare(
-      `INSERT INTO email_webhook_events (id, provider, event_type, provider_message_id, recipient_email, payload_json, processed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      evtId,
-      input.provider,
-      input.eventType,
-      input.providerMessageId || '',
-      (input.recipientEmail || '').toLowerCase(),
-      JSON.stringify(input.payload || {}),
-      now
-    );
-
-  if (!input.providerMessageId) {
-    return { evtId, updated: 0 };
-  }
-
-  const log = (await db
-    .prepare(`SELECT id, campaign_id, contact_id, category, recipient_email FROM email_delivery_logs WHERE provider_message_id = ?`)
-    .get(input.providerMessageId)) as
-    | { id: string; campaign_id: string | null; contact_id: string | null; category: string; recipient_email: string }
-    | undefined;
-
-  if (!log) {
-    return { evtId, updated: 0 };
-  }
-
-  const evt = input.eventType.toLowerCase();
-  if (evt.includes('delivered')) {
-    await db
-      .prepare(`UPDATE email_delivery_logs SET status = 'delivered', delivered_at = ?, updated_at = ? WHERE id = ?`)
-      .run(now, now, log.id);
-    if (log.contact_id) {
-      await db
-        .prepare(`UPDATE business_email_contacts SET last_delivered_at = ?, updated_at = ? WHERE id = ?`)
-        .run(now, now, log.contact_id);
-    }
-  } else if (evt.includes('bounce')) {
-    await db
-      .prepare(
-        `UPDATE email_delivery_logs SET status = 'bounced', bounced_at = ?, failure_reason = ?, updated_at = ? WHERE id = ?`
-      )
-      .run(now, input.reason || 'Recipient mailbox bounced', now, log.id);
-    if (log.contact_id) {
-      await db
+  return withTransaction(async (tx) => {
+    if (input.providerMessageId) {
+      const existingEvt = (await tx
         .prepare(
-          `UPDATE business_email_contacts SET suppressed = 1, suppression_reason = 'hard_bounce', updated_at = ? WHERE id = ?`
+          `SELECT id FROM email_webhook_events WHERE provider = ? AND event_type = ? AND provider_message_id = ? LIMIT 1`
         )
-        .run(now, log.contact_id);
+        .get(input.provider, input.eventType, input.providerMessageId)) as { id: string } | undefined;
+      if (existingEvt) {
+        return { evtId: existingEvt.id, updated: 0, skippedDuplicate: true };
+      }
     }
-  } else if (evt.includes('complain') || evt.includes('spam')) {
-    await db
+
+    const now = nowIso();
+    const evtId = newId('ewh');
+    await tx
       .prepare(
-        `UPDATE email_delivery_logs SET status = 'suppressed', failure_reason = ?, updated_at = ? WHERE id = ?`
+        `INSERT INTO email_webhook_events (id, provider, event_type, provider_message_id, recipient_email, payload_json, processed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(input.reason || 'Spam complaint received', now, log.id);
-    if (log.contact_id) {
-      await db
+      .run(
+        evtId,
+        input.provider,
+        input.eventType,
+        input.providerMessageId || '',
+        (input.recipientEmail || '').toLowerCase(),
+        JSON.stringify(input.payload || {}),
+        now
+      );
+
+    if (!input.providerMessageId) {
+      return { evtId, updated: 0 };
+    }
+
+    const log = (await tx
+      .prepare(`SELECT id, campaign_id, contact_id, category, recipient_email FROM email_delivery_logs WHERE provider_message_id = ?`)
+      .get(input.providerMessageId)) as
+      | { id: string; campaign_id: string | null; contact_id: string | null; category: string; recipient_email: string }
+      | undefined;
+
+    if (!log) {
+      return { evtId, updated: 0 };
+    }
+
+    const evt = input.eventType.toLowerCase();
+    if (evt.includes('delivered')) {
+      await tx
+        .prepare(`UPDATE email_delivery_logs SET status = 'delivered', delivered_at = ?, updated_at = ? WHERE id = ?`)
+        .run(now, now, log.id);
+      if (log.contact_id) {
+        await tx
+          .prepare(`UPDATE business_email_contacts SET last_delivered_at = ?, updated_at = ? WHERE id = ?`)
+          .run(now, now, log.contact_id);
+      }
+    } else if (evt.includes('bounce')) {
+      await tx
         .prepare(
-          `UPDATE business_email_contacts SET allow_product_updates = 0, allow_marketing = 0, suppressed = 1, suppression_reason = 'complaint', updated_at = ? WHERE id = ?`
+          `UPDATE email_delivery_logs SET status = 'bounced', bounced_at = ?, failure_reason = ?, updated_at = ? WHERE id = ?`
         )
-        .run(now, log.contact_id);
+        .run(now, input.reason || 'Recipient mailbox bounced', now, log.id);
+      if (log.contact_id) {
+        await tx
+          .prepare(
+            `UPDATE business_email_contacts SET suppressed = 1, suppression_reason = 'hard_bounce', updated_at = ? WHERE id = ?`
+          )
+          .run(now, log.contact_id);
+      }
+    } else if (evt.includes('complain') || evt.includes('spam')) {
+      await tx
+        .prepare(
+          `UPDATE email_delivery_logs SET status = 'suppressed', failure_reason = ?, updated_at = ? WHERE id = ?`
+        )
+        .run(input.reason || 'Spam complaint received', now, log.id);
+      if (log.contact_id) {
+        await tx
+          .prepare(
+            `UPDATE business_email_contacts SET allow_product_updates = 0, allow_marketing = 0, suppressed = 1, suppression_reason = 'complaint', updated_at = ? WHERE id = ?`
+          )
+          .run(now, log.contact_id);
+      }
+    } else if (evt.includes('fail') || evt.includes('delay')) {
+      await tx
+        .prepare(
+          `UPDATE email_delivery_logs SET status = 'failed', failed_at = ?, failure_reason = ?, updated_at = ?
+           WHERE id = ? AND status NOT IN ('delivered', 'bounced', 'suppressed')`
+        )
+        .run(now, input.reason || `Provider reported ${input.eventType}`, now, log.id);
     }
-  } else if (evt.includes('fail') || evt.includes('delay')) {
-    await db
-      .prepare(
-        `UPDATE email_delivery_logs SET status = 'failed', failed_at = ?, failure_reason = ?, updated_at = ? WHERE id = ?`
-      )
-      .run(now, input.reason || `Provider reported ${input.eventType}`, now, log.id);
-  }
 
-  if (log.campaign_id) {
-    await refreshCampaignCounters(db, log.campaign_id);
-  }
+    if (log.campaign_id) {
+      await refreshCampaignCounters(tx, log.campaign_id);
+    }
 
-  return { evtId, updated: 1, logId: log.id };
+    return { evtId, updated: 1, logId: log.id };
+  });
 }
 
 /**

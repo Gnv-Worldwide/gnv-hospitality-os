@@ -10,6 +10,7 @@ export const OFFICIAL_HOSPITALITY_CONTACT = {
   supportEmail: 'support@hospitalityos.ng',
   adminEmail: 'admin@hospitalityos.ng',
   noreplyEmail: 'no-reply@hospitalityos.ng',
+  verifiedResendSenderEmail: 'no-reply@send.gnvworldwide.com',
   phone: '+234 9100788490',
   whatsappHref: 'https://wa.me/2349100788490',
   telHref: 'tel:+2349100788490',
@@ -37,6 +38,7 @@ export function getBrandContactConfig() {
     adminEmail,
     replyToEmail,
     noreplyEmail: OFFICIAL_HOSPITALITY_CONTACT.noreplyEmail,
+    verifiedResendSenderEmail: OFFICIAL_HOSPITALITY_CONTACT.verifiedResendSenderEmail,
     phone,
   };
 }

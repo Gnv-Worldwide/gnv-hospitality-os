@@ -17,6 +17,7 @@ export interface ProductionReadinessReport {
     databaseRlsRoleEnforced: boolean;
     publicAppUrlHttps: boolean;
     emailDeliveryConfigured: boolean;
+    emailWebhookSecretConfigured: boolean;
     gnvSubscriptionGatewayConfigured: boolean;
     schedulerConfigPresent: boolean;
     paymentOwnershipSeparationEnforced: boolean;
@@ -86,6 +87,7 @@ export function evaluateProductionReadiness(): ProductionReadinessReport {
   }
 
   const resendOk = isRealSecret(process.env.RESEND_API_KEY, 12);
+  const emailWebhookSecretOk = isRealSecret(process.env.RESEND_WEBHOOK_SECRET, 10);
   const smtpOk = Boolean(
     (process.env.SMTP_HOST || '').trim() &&
       (process.env.SMTP_USER || '').trim() &&
@@ -94,8 +96,10 @@ export function evaluateProductionReadiness(): ProductionReadinessReport {
   const emailOk = resendOk || smtpOk;
   if (!emailOk) {
     missingRequired.push('RESEND_API_KEY or SMTP_HOST/SMTP_USER/SMTP_PASS');
-  } else if (resendOk && !isRealSecret(process.env.RESEND_WEBHOOK_SECRET, 10)) {
-    warnings.push('RESEND_WEBHOOK_SECRET is unset; email delivery/bounce tracking webhooks will reject unsigned callbacks.');
+  } else if (resendOk && !emailWebhookSecretOk) {
+    warnings.push(
+      'RESEND_WEBHOOK_SECRET is unset or placeholder; /api/webhooks/email/resend fails closed (HTTP 503), so Resend delivery/bounce/complaint tracking webhooks are disabled while outbound sending remains active.'
+    );
   }
 
   const gnvPsPub = (process.env.GNV_PAYSTACK_PUBLIC_KEY || '').trim();
@@ -173,6 +177,7 @@ export function evaluateProductionReadiness(): ProductionReadinessReport {
       databaseRlsRoleEnforced: dbOk,
       publicAppUrlHttps: appUrlHttps,
       emailDeliveryConfigured: emailOk,
+      emailWebhookSecretConfigured: emailWebhookSecretOk,
       gnvSubscriptionGatewayConfigured: gnvPaystackReady,
       schedulerConfigPresent,
       paymentOwnershipSeparationEnforced: true,

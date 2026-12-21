@@ -54,6 +54,11 @@ export async function sendBookingConfirmationEmail(params: {
       subject: rendered.subject,
       text: rendered.text,
       html: rendered.html,
+      auditContext: {
+        category: 'general',
+        recipientName: params.guestName,
+        actorName: `Booking Confirmation (${params.businessName})`,
+      },
     });
   } catch {
     return null;
@@ -101,6 +106,11 @@ export async function sendOrderConfirmationEmail(params: {
       subject: rendered.subject,
       text: rendered.text,
       html: rendered.html,
+      auditContext: {
+        category: 'general',
+        recipientName: params.customerName,
+        actorName: `Order Confirmation (${params.businessName})`,
+      },
     });
   } catch {
     return null;
@@ -150,6 +160,11 @@ export async function sendPaymentConfirmationEmail(params: {
       subject: rendered.subject,
       text: rendered.text,
       html: rendered.html,
+      auditContext: {
+        category: 'general',
+        recipientName: params.customerName,
+        actorName: `Payment Receipt (${params.businessName})`,
+      },
     });
   } catch {
     return null;
@@ -193,6 +208,11 @@ export async function sendSupportTicketEmails(params: {
       subject: teamRendered.subject,
       text: teamRendered.text,
       html: teamRendered.html,
+      auditContext: {
+        category: 'general',
+        recipientName: 'HOSPITALITY OS Support',
+        actorName: `Support Ticket (${params.ticketRef})`,
+      },
     });
   } catch {
     supportTeamResult = null;
@@ -222,6 +242,11 @@ export async function sendSupportTicketEmails(params: {
         subject: userRendered.subject,
         text: userRendered.text,
         html: userRendered.html,
+        auditContext: {
+          category: 'general',
+          recipientName: params.requesterName,
+          actorName: `Support Ticket Auto-Reply (${params.ticketRef})`,
+        },
       });
     } catch {
       userResult = null;
@@ -272,5 +297,10 @@ export async function sendPublicContactEmail(params: {
     subject: rendered.subject,
     text: rendered.text,
     html: rendered.html,
+    auditContext: {
+      category: 'general',
+      recipientName: params.senderName,
+      actorName: `Public Contact (${params.purpose})`,
+    },
   });
 }

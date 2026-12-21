@@ -4,25 +4,48 @@ import { getDb } from '@/lib/db/client';
 import { processEmailWebhookEvent } from '@/lib/email/centre';
 import { handleApiError } from '@/lib/utils/format';
 
+const PLACEHOLDER_PREFIXES = ['replace-with-', 'paste-your-', 'changeme', 'example-'];
+
+function isConfiguredSecret(secret: string | undefined): secret is string {
+  if (!secret) return false;
+  const trimmed = secret.trim();
+  if (trimmed.length < 10) return false;
+  const lower = trimmed.toLowerCase();
+  if (PLACEHOLDER_PREFIXES.some((p) => lower.startsWith(p)) || lower.includes('[your-')) {
+    return false;
+  }
+  return true;
+}
+
+function timingSafeEqualUtf8(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 function verifyResendSvixSignature(rawBody: string, req: NextRequest, secret: string): boolean {
-  const svixId = req.headers.get('svix-id');
-  const svixTs = req.headers.get('svix-timestamp');
-  const svixSig = req.headers.get('svix-signature');
-  if (!svixId || !svixTs || !svixSig) return false;
+  const svixId = req.headers.get('svix-id')?.trim();
+  const svixTs = req.headers.get('svix-timestamp')?.trim();
+  const svixSig = req.headers.get('svix-signature')?.trim();
+  if (!svixId || !svixTs || !svixSig || !/^\d+$/.test(svixTs)) {
+    return false;
+  }
 
   const cleanSecret = secret.startsWith('whsec_') ? secret.slice(6) : secret;
   const keyBuf = Buffer.from(cleanSecret, 'base64');
+  if (keyBuf.length === 0) return false;
+
   const signedPayload = `${svixId}.${svixTs}.${rawBody}`;
   const expected = crypto.createHmac('sha256', keyBuf).update(signedPayload).digest('base64');
 
-  const sigTokens = svixSig.split(' ').map((part) => part.split(',')[1]).filter(Boolean);
-  return sigTokens.some((tok) => {
-    try {
-      return crypto.timingSafeEqual(Buffer.from(tok), Buffer.from(expected));
-    } catch {
-      return false;
-    }
-  });
+  const sigTokens = svixSig
+    .split(/\s+/)
+    .filter((part) => part.startsWith('v1,'))
+    .map((part) => part.slice(3))
+    .filter(Boolean);
+
+  return sigTokens.some((tok) => timingSafeEqualUtf8(tok, expected));
 }
 
 export async function POST(
@@ -31,21 +54,40 @@ export async function POST(
 ) {
   try {
     const { provider } = await context.params;
+    const normalizedProvider = provider.trim().toLowerCase();
     const rawBody = await req.text();
 
-    const resendWebhookSecret = process.env.RESEND_WEBHOOK_SECRET?.trim();
-    if (provider === 'resend' && resendWebhookSecret) {
-      if (!verifyResendSvixSignature(rawBody, req, resendWebhookSecret)) {
-        return NextResponse.json({ error: 'Invalid Resend webhook signature' }, { status: 401 });
+    if (normalizedProvider === 'resend') {
+      const resendWebhookSecret = process.env.RESEND_WEBHOOK_SECRET;
+      if (!isConfiguredSecret(resendWebhookSecret)) {
+        return NextResponse.json(
+          { error: 'Resend webhook signing secret is not configured.' },
+          { status: 503 }
+        );
       }
-    } else if (process.env.EMAIL_WEBHOOK_SECRET?.trim()) {
-      const hdr = req.headers.get('x-gnv-email-webhook-secret') || '';
-      if (hdr !== process.env.EMAIL_WEBHOOK_SECRET.trim()) {
-        return NextResponse.json({ error: 'Invalid email webhook secret' }, { status: 401 });
+      if (!verifyResendSvixSignature(rawBody, req, resendWebhookSecret.trim())) {
+        return NextResponse.json({ error: 'Invalid Resend webhook signature.' }, { status: 401 });
+      }
+    } else {
+      const genericWebhookSecret = process.env.EMAIL_WEBHOOK_SECRET;
+      if (!isConfiguredSecret(genericWebhookSecret)) {
+        return NextResponse.json(
+          { error: 'Email webhook signing secret is not configured.' },
+          { status: 503 }
+        );
+      }
+      const hdr = (req.headers.get('x-gnv-email-webhook-secret') || '').trim();
+      if (!hdr || !timingSafeEqualUtf8(hdr, genericWebhookSecret.trim())) {
+        return NextResponse.json({ error: 'Invalid email webhook secret.' }, { status: 401 });
       }
     }
 
-    const payload = JSON.parse(rawBody || '{}') as Record<string, unknown>;
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(rawBody || '{}') as Record<string, unknown>;
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON webhook payload.' }, { status: 400 });
+    }
     const dataObj = (payload.data && typeof payload.data === 'object' ? payload.data : payload) as Record<
       string,
       unknown
@@ -66,7 +108,7 @@ export async function POST(
 
     const db = await getDb();
     const res = await processEmailWebhookEvent(db, {
-      provider,
+      provider: normalizedProvider,
       eventType,
       providerMessageId,
       recipientEmail,

@@ -62,8 +62,9 @@ describe('HOSPITALITY OS — Official Contacts, Email Routing & Timezone Date Ha
     }
   });
 
-  it('exposes official HOSPITALITY OS contact config and defaults to verified admin sender when EMAIL_FROM is unset or legacy', () => {
+  it('exposes official HOSPITALITY OS contact config and prefers verified Resend sender when configured', async () => {
     delete process.env.EMAIL_FROM;
+    delete process.env.RESEND_API_KEY;
     delete process.env.EMAIL_ADMIN;
     delete process.env.EMAIL_SUPPORT;
     delete process.env.EMAIL_GENERAL;
@@ -83,37 +84,79 @@ describe('HOSPITALITY OS — Official Contacts, Email Routing & Timezone Date Ha
     vi.stubEnv('EMAIL_FROM', 'GNV Legacy <superadmin@gnvworldwide.com>');
     expect(getDefaultFromAddress()).toBe('HOSPITALITY OS <admin@hospitalityos.ng>');
 
+    vi.stubEnv('RESEND_API_KEY', 're_test_key');
+    expect(getDefaultFromAddress()).toBe('HOSPITALITY OS <no-reply@send.gnvworldwide.com>');
+
+    vi.stubEnv('EMAIL_FROM', 'HOSPITALITY OS <no-reply@send.gnvworldwide.com>');
+    expect(getDefaultFromAddress()).toBe('HOSPITALITY OS <no-reply@send.gnvworldwide.com>');
+
     vi.stubEnv('EMAIL_FROM', 'HOSPITALITY OS <no-reply@hospitalityos.ng>');
     expect(getDefaultFromAddress()).toBe('HOSPITALITY OS <no-reply@hospitalityos.ng>');
   });
 
   it('assigns distinct reply-to and purpose emails for admin, general, support, and automated messages', () => {
-    vi.stubEnv('EMAIL_FROM', 'HOSPITALITY OS <admin@hospitalityos.ng>');
+    vi.stubEnv('RESEND_API_KEY', 're_test_key');
+    vi.stubEnv('EMAIL_FROM', 'HOSPITALITY OS <no-reply@send.gnvworldwide.com>');
     const adminId = getEmailIdentityForPurpose('admin');
     const generalId = getEmailIdentityForPurpose('general');
     const supportId = getEmailIdentityForPurpose('support');
     const autoId = getEmailIdentityForPurpose('automated');
 
+    expect(adminId.from).toBe('HOSPITALITY OS <no-reply@send.gnvworldwide.com>');
+    expect(generalId.from).toBe('HOSPITALITY OS <no-reply@send.gnvworldwide.com>');
+    expect(supportId.from).toBe('HOSPITALITY OS <no-reply@send.gnvworldwide.com>');
+    expect(autoId.from).toBe('HOSPITALITY OS <no-reply@send.gnvworldwide.com>');
     expect(adminId.replyTo).toBe('admin@hospitalityos.ng');
     expect(generalId.replyTo).toBe('info@hospitalityos.ng');
     expect(supportId.replyTo).toBe('support@hospitalityos.ng');
     expect(autoId.replyTo).toBe('support@hospitalityos.ng');
 
-    const status = getEmailProviderConfigStatus();
-    expect(status.supportEmail).toBe('support@hospitalityos.ng');
-    expect(status.adminEmail).toBe('admin@hospitalityos.ng');
-    expect(status.generalEmail).toBe('info@hospitalityos.ng');
-
-    vi.stubEnv('EMAIL_FROM', 'HOSPITALITY OS <no-reply@hospitalityos.ng>');
     vi.stubEnv('SMTP_HOST', 'smtp.zoho.com');
     vi.stubEnv('SMTP_USER', 'admin@hospitalityos.ng');
     vi.stubEnv('SMTP_PASS', 'dummy-app-pass');
-    vi.stubEnv('RESEND_API_KEY', 're_test_key');
+    // Verified send.gnvworldwide.com routes directly via Resend even when SMTP fallback exists
+    expect(getEmailProviderConfigStatus().activeProvider).toBe('resend');
+
+    vi.stubEnv('EMAIL_FROM', 'HOSPITALITY OS <no-reply@hospitalityos.ng>');
     vi.stubEnv('RESEND_HOSPITALITYOS_VERIFIED', 'false');
     expect(getEmailProviderConfigStatus().activeProvider).toBe('smtp');
 
     vi.stubEnv('RESEND_HOSPITALITYOS_VERIFIED', 'true');
     expect(getEmailProviderConfigStatus().activeProvider).toBe('resend');
+  });
+
+  it('retries transient Resend 429/5xx failures and logs accepted transactional dispatches cleanly', async () => {
+    vi.stubEnv('RESEND_API_KEY', 're_test_retry_key');
+    vi.stubEnv('EMAIL_FROM', 'HOSPITALITY OS <no-reply@send.gnvworldwide.com>');
+
+    let attempts = 0;
+    const prevFetch = globalThis.fetch;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        attempts += 1;
+        if (attempts === 1) {
+          return new Response('Rate limited', { status: 429 });
+        }
+        return prevFetch(url, init);
+      })
+    );
+
+    const res = await sendTransactionalEmail({
+      to: 'owner@venue.ng',
+      subject: 'Retry Verification',
+      text: 'Hello',
+      html: '<p>Hello</p>',
+      retries: 2,
+      auditContext: { category: 'general', recipientName: 'Owner' },
+    });
+
+    expect(attempts).toBe(2);
+    expect(res.delivered).toBe(true);
+    expect(res.channel).toBe('resend');
+
+    // Restore original beforeAll mock cleanly
+    vi.stubGlobal('fetch', prevFetch);
   });
 
   it('delivers branded OTP, password reset, booking, order, payment, support, and general enquiry emails with official details', async () => {

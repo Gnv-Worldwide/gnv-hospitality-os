@@ -167,6 +167,12 @@ export async function notifyCustomerOrderEvent(
         subject: rendered.subject,
         text: rendered.text,
         html: rendered.html,
+        auditContext: {
+          db,
+          businessId: params.businessId,
+          category: 'general',
+          actorName: 'Order Workflow Update',
+        },
       });
       await db
         .prepare(
