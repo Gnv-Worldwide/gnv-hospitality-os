@@ -337,18 +337,18 @@ export async function POST(
 
       if (orderId) {
         await tx
-          .prepare(`UPDATE orders SET gateway_ref = ?, gateway_provider = ?, updated_at = datetime('now') WHERE id = ?`)
-          .run(reference, provider, orderId);
+          .prepare(`UPDATE orders SET gateway_ref = ?, gateway_provider = ?, updated_at = datetime('now') WHERE id = ? AND business_id = ?`)
+          .run(reference, provider, orderId, businessId);
       }
       if (reservationId) {
         await tx
-          .prepare(`UPDATE reservations SET gateway_ref = ?, updated_at = datetime('now') WHERE id = ?`)
-          .run(reference, reservationId);
+          .prepare(`UPDATE reservations SET gateway_ref = ?, updated_at = datetime('now') WHERE id = ? AND business_id = ?`)
+          .run(reference, reservationId, businessId);
       }
       if (virtualAccountId) {
         await tx
-          .prepare(`UPDATE virtual_payment_accounts SET status = 'settled', settled_at = datetime('now') WHERE id = ?`)
-          .run(virtualAccountId);
+          .prepare(`UPDATE virtual_payment_accounts SET status = 'settled', settled_at = datetime('now') WHERE id = ? AND business_id = ?`)
+          .run(virtualAccountId, businessId);
       }
       if (config) {
         await tx

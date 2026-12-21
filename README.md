@@ -29,15 +29,12 @@ npm install
 ### 2. Optional: Seed Development Demo Data
 The application works immediately with zero seeded hotels — new companies can register via `/register-business`.  
 If you want sample multi-tenant venues (**Aurelia Grand Hotel** & **Velvet Ember Lounge**) for local testing:
-```bash
+```powershell
+$env:NODE_ENV = 'development'
+$env:ENABLE_DEMO_SEEDING = 'true'
 npm run db:seed
 ```
-Demo credentials created by `db:seed` (password `DemoPass123!` for all):
-- CEO: `ceo@aurelia.demo`
-- Receptionist: `reception@aurelia.demo`
-- Kitchen: `kitchen@aurelia.demo`
-- Bar: `bar@aurelia.demo`
-- Customer: `guest@hospitality.demo`
+Demo seeding requires an explicit non-production `NODE_ENV` and `ENABLE_DEMO_SEEDING=true`; it fails closed on production and Vercel Production. Demo credentials are for local testing only. Never reuse them or run demo seed data against a production database.
 
 ### 3. Run Development Server
 ```bash
@@ -99,7 +96,7 @@ SMTP_PASS=
    - Multi-region / managed cloud deployments can apply `supabase/migrations/001_initial_schema.sql` to PostgreSQL/Supabase with Row-Level Security (RLS) policies enabled per `business_id`.
 2. **Hosting**:
    - Deploy as a persistent Node.js service (Render, Railway, Fly.io, AWS ECS, or Docker) so `src/instrumentation.ts` runs the 60-second automatic shift-closing scheduler continuously without depending on open browsers.
-   - If deploying to serverless platforms (e.g. Vercel), configure a platform Cron Job calling `GET /api/health` every 5 minutes to trigger `runAutoShiftClosingSweep`.
+   - If deploying to serverless platforms (e.g. Vercel), configure a platform Cron Job calling `GET /api/cron/closing` every 5 minutes. The cron route requires the configured `CRON_SECRET`; `/api/health` is read-only and must not be used to trigger background work.
 3. **Administrator & Staff Setup**:
    - Business owners register at `/register-business` to provision their private tenant workspace and CEO account.
    - Inside `/manager`, the CEO creates Branches, Departments, Staff Accounts (each with a unique email and granular permissions), Products, Recipes, and Rooms.

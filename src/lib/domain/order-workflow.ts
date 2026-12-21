@@ -1,6 +1,8 @@
 import type { DbClient } from '@/lib/db/client';
 import { newId, nowIso, withTenantTransaction } from '@/lib/db/client';
 import { sendTransactionalEmail } from '@/lib/email/mailer';
+import { escapeHtml, renderBrandedPlatformEmail } from '@/lib/email/templates';
+import { getBrandContactConfig } from '@/lib/config/brand-contact';
 import { emitBusinessEvent } from '@/lib/events/bus';
 import { DomainError, roundMoney, safeJsonParse } from '@/lib/utils/format';
 import { createNotification, notifyManagement, recordAuditLog } from './audit';
@@ -147,11 +149,24 @@ export async function notifyCustomerOrderEvent(
     const emailDedupe = `${params.dedupeKey}:email`;
     const emailLogId = newId('cnotif');
     try {
+      const brand = getBrandContactConfig();
+      const rendered = renderBrandedPlatformEmail({
+        category: 'general',
+        subject: params.title,
+        heading: params.title,
+        bodyHtml: `<p>${escapeHtml(params.message)}</p>`,
+        ctaLabel: 'Track Order Status',
+        ctaUrl: `${brand.websiteUrl}${params.linkUrl || '/customer?tab=orders'}`,
+        tokens: {},
+        footerText: `${brand.parentCompany} • ${brand.brandName} • ${brand.websiteUrl} • ${brand.phone}`,
+        supportEmail: brand.supportEmail,
+      });
       const res = await sendTransactionalEmail({
         to: params.customerEmail,
-        subject: params.title,
-        text: params.message,
-        html: `<div style="font-family:sans-serif;line-height:1.5"><h2>${params.title}</h2><p>${params.message}</p></div>`,
+        replyTo: brand.supportEmail,
+        subject: rendered.subject,
+        text: rendered.text,
+        html: rendered.html,
       });
       await db
         .prepare(

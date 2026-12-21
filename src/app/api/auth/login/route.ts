@@ -1,14 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
 import { verifyPassword } from '@/lib/auth/crypto';
-import { createUserSession, SESSION_COOKIE_NAME } from '@/lib/auth/session';
-import { checkRateLimit } from '@/lib/utils/rate-limit';
+import { createUserSession, SESSION_COOKIE_NAME, sessionCookieOptions } from '@/lib/auth/session';
+import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get('x-forwarded-for') || 'local';
-    if (!checkRateLimit(`login:${ip}`, 30, 60_000).allowed) {
+    const ip = req.headers.get('x-forwarded-for')?.split(',').at(-1)?.trim() || 'unknown';
+    if (!(await checkRequestRateLimit(req, 'login', 30, 60_000)).allowed) {
       return NextResponse.json({ error: 'Too many login attempts. Please wait a minute.' }, { status: 429 });
     }
 
@@ -37,6 +37,9 @@ export async function POST(req: NextRequest) {
       .get(email)) as Record<string, unknown> | undefined;
 
     if (!user || !verifyPassword(password, String(user.password_hash))) {
+      if (!(await checkRequestRateLimit(req, `login-account:${email}`, 10, 15 * 60_000, 'global')).allowed) {
+        return NextResponse.json({ error: 'Too many login attempts for this account. Please try again later.' }, { status: 429 });
+      }
       return NextResponse.json({ error: 'Invalid email or password' }, { status: 401 });
     }
 
@@ -108,12 +111,7 @@ export async function POST(req: NextRequest) {
       redirectTo,
     });
 
-    res.cookies.set(SESSION_COOKIE_NAME, session.signedCookie, {
-      httpOnly: true,
-      sameSite: 'lax',
-      path: '/',
-      maxAge: 72 * 3600,
-    });
+    res.cookies.set(SESSION_COOKIE_NAME, session.signedCookie, sessionCookieOptions(req));
     return res;
   } catch (err) {
     return handleApiError(err);

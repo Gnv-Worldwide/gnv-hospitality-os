@@ -3,6 +3,7 @@ import type { DbClient } from '@/lib/db/client';
 import { newId, nowIso } from '@/lib/db/client';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { getPublicBrandBaseUrl } from '@/lib/brand/assets';
+import { getBrandContactConfig } from '@/lib/config/brand-contact';
 import { safeJsonParse } from '@/lib/utils/format';
 import {
   EmailAttachmentInput,
@@ -30,12 +31,13 @@ export interface PlatformEmailSettings {
   domainVerified: boolean;
 }
 
+const _brand = getBrandContactConfig();
 const DEFAULT_EMAIL_SETTINGS: PlatformEmailSettings = {
-  senderName: 'GNV Hospitality Management',
-  senderEmail: 'superadmin@gnvworldwide.com',
-  replyToEmail: 'support@gnvworldwide.com',
-  supportEmail: 'support@gnvworldwide.com',
-  footerText: 'GNV Worldwide • Hospitality OS Platform Communications.',
+  senderName: _brand.brandName,
+  senderEmail: _brand.noreplyEmail,
+  replyToEmail: _brand.supportEmail,
+  supportEmail: _brand.supportEmail,
+  footerText: 'GNV Worldwide • HOSPITALITY OS • https://hospitalityos.ng • +234 9100788490',
   reminderIntervals: [30, 14, 7, 3, 1, 0],
   sendPostExpiryReminder: true,
   batchSize: 25,

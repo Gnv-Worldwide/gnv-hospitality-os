@@ -7,8 +7,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const TEST_DB_PATH = path.join(os.tmpdir(), `gnv-email-centre-${Date.now()}.db`);
 process.env.HOSPITALITY_DB_PATH = TEST_DB_PATH;
-process.env.RESEND_API_KEY = 're_test_mock_key_12345';
-process.env.RESEND_WEBHOOK_SECRET = 'whsec_dGVzdF9zZWNyZXRfa2V5XzEyMzQ1Njc4OTA=';
+process.env.RESEND_API_KEY = 'test-resend-placeholder';
+process.env.RESEND_WEBHOOK_SECRET = `whsec_${crypto.randomBytes(32).toString('base64')}`;
 
 import { closeDbForTest, getDb } from '@/lib/db/client';
 import { ensureGnvPlatformBaseline } from '@/lib/db/seed';

@@ -6,6 +6,7 @@ import { calculateDeliveryQuote } from '@/lib/domain/delivery';
 import { initializePaymentWithProvider } from '@/lib/payments/providers';
 import { isBusinessPaymentMethodEnabled, PaymentMethodKey } from '@/lib/payments/business-config';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
+import { sendOrderConfirmationEmail } from '@/lib/email/transactional-notices';
 import { generateRef, handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -197,11 +198,20 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json();
-    const businessId = String(body.businessId || '');
     const branchId = String(body.branchId || '');
-    if (businessId) {
-      await assertSubscriptionAccess(await getDb(), businessId);
+    if (!branchId) {
+      return NextResponse.json({ error: 'A valid branch is required to place an order.' }, { status: 400 });
     }
+    const db = await getDb();
+    const branch = (await db
+      .prepare(`SELECT business_id FROM branches WHERE id = ? AND is_active = 1`)
+      .get(branchId)) as { business_id: string } | undefined;
+    if (!branch) return NextResponse.json({ error: 'Branch not found or inactive' }, { status: 404 });
+    const businessId = String(branch.business_id);
+    if (body.businessId && String(body.businessId) !== businessId) {
+      return NextResponse.json({ error: 'Business does not own the selected branch.' }, { status: 400 });
+    }
+    await assertSubscriptionAccess(db, businessId);
 
     // Accept both modern paymentChoice and legacy paymentMethod keys
     const rawChoice = String(body.paymentChoice || body.paymentMethod || 'online_paystack');
@@ -226,11 +236,22 @@ export async function POST(req: NextRequest) {
     const isOnlineGateway = paymentChoice === 'online_paystack';
     const gatewayRef = isOnlineGateway ? generateRef('GW') : '';
 
-    const db = await getDb();
     const biz = (await db
-      .prepare(`SELECT currency, tax_rate, service_charge_rate, allow_cash_on_delivery FROM businesses WHERE id = ?`)
+      .prepare(
+        `SELECT b.name, b.currency, b.tax_rate, b.service_charge_rate, b.allow_cash_on_delivery, bp.email AS business_email
+         FROM businesses b
+         LEFT JOIN business_profiles bp ON bp.business_id = b.id
+         WHERE b.id = ?`
+      )
       .get(businessId)) as
-      | { currency: string; tax_rate: number; service_charge_rate: number; allow_cash_on_delivery: number }
+      | {
+          name: string;
+          currency: string;
+          tax_rate: number;
+          service_charge_rate: number;
+          allow_cash_on_delivery: number;
+          business_email?: string;
+        }
       | undefined;
 
     if (!biz) {
@@ -327,6 +348,17 @@ export async function POST(req: NextRequest) {
       },
       callbackUrl: `${appBase}/customer?tab=orders&gatewayRef=${encodeURIComponent(effectiveRef)}&orderId=${encodeURIComponent(result.orderId)}`,
       requestedMode: body.requestedMode === 'live' ? 'live' : undefined,
+    });
+
+    await sendOrderConfirmationEmail({
+      to: session.email,
+      customerName: String(body.customerName || cust?.full_name || session.fullName),
+      businessName: biz.name || 'HOSPITALITY OS Partner',
+      businessEmail: biz.business_email || undefined,
+      orderRef: result.orderRef,
+      orderType,
+      totalAmount: result.totalAmount,
+      currency: biz.currency || 'NGN',
     });
 
     return NextResponse.json(

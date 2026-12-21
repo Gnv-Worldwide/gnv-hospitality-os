@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { middleware } from '@/middleware';
+import robots from '@/app/robots';
 import { authorizeCronOrSuperAdmin } from '@/lib/auth/cron';
 import { isPlaceholderPublicSignupEmail } from '@/lib/auth/identity-validation';
 import { seedDevelopmentDemoData } from '@/lib/db/seed';
@@ -88,5 +89,19 @@ describe('Production hardening guards', () => {
     expect(response.headers.get('X-Content-Type-Options')).toBe('nosniff');
     expect(response.headers.get('Referrer-Policy')).toBe('strict-origin-when-cross-origin');
     expect(response.headers.get('Strict-Transport-Security')).toContain('max-age=31536000');
+
+    const custApiRes = middleware(new NextRequest('https://hospitalityos.ng/api/customer/checkout-options'));
+    expect(custApiRes.headers.get('Cache-Control')).toContain('no-store');
+    const supportRes = middleware(new NextRequest('https://hospitalityos.ng/api/support'));
+    expect(supportRes.headers.get('Cache-Control')).toContain('no-store');
+  });
+
+  it('serves robots.txt allowing public pages and disallowing private portals & APIs', () => {
+    const config = robots();
+    const rules = Array.isArray(config.rules) ? config.rules[0] : config.rules;
+    expect(rules.allow).toContain('/explore');
+    expect(rules.disallow).toContain('/api/');
+    expect(rules.disallow).toContain('/manager');
+    expect(rules.disallow).toContain('/super-admin');
   });
 });

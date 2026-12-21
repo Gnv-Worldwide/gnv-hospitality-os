@@ -3,13 +3,12 @@ import { getDb, withTransaction } from '@/lib/db/client';
 import { getCurrentSession } from '@/lib/auth/session';
 import { createAndRouteOrder } from '@/lib/domain/orders';
 import { initializePaymentWithProvider } from '@/lib/payments/providers';
-import { checkRateLimit } from '@/lib/utils/rate-limit';
+import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
 import { generateRef, handleApiError } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get('x-forwarded-for') || 'local';
-    if (!checkRateLimit(`qrorder:${ip}`, 60, 60_000).allowed) {
+    if (!(await checkRequestRateLimit(req, 'qrorder', 60, 60_000)).allowed) {
       return NextResponse.json({ error: 'Too many order attempts. Please wait a moment.' }, { status: 429 });
     }
     const body = await req.json();

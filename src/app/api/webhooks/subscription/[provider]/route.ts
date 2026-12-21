@@ -84,6 +84,9 @@ export async function POST(
     if (!payment) {
       return NextResponse.json({ error: 'GNV subscription payment record not found' }, { status: 404 });
     }
+    if (String(payment.provider) !== provider) {
+      return NextResponse.json({ error: 'Payment provider does not match the subscription payment record.' }, { status: 400 });
+    }
 
     const businessId = String(payment.business_id);
     const state = classifySubscriptionWebhookState(eventName, String(dataObj.status || ''));
@@ -157,8 +160,12 @@ export async function POST(
       return NextResponse.json({ received: true, deduplicated: true, status: 'successful' });
     }
 
-    const rawAmount = Number(dataObj.amount || 0);
-    const paidAmount = provider === 'paystack' && rawAmount >= 100 && meta.amountInMajor !== true ? rawAmount / 100 : rawAmount;
+    const rawAmount = Number(dataObj.amount);
+    const paidCurrency = String(dataObj.currency || '').trim().toUpperCase();
+    if (!Number.isFinite(rawAmount) || rawAmount <= 0 || !paidCurrency) {
+      return NextResponse.json({ error: 'Subscription webhook amount and currency are required.' }, { status: 400 });
+    }
+    const paidAmount = rawAmount / 100;
 
     const activation = await withTransaction(async (tx) => {
       const doubleCheck = await tx
@@ -182,6 +189,7 @@ export async function POST(
         provider,
         providerRef: String(dataObj.id || dataObj.flw_ref || reference),
         paidAmount,
+        paidCurrency,
         verifiedByName: `GNV ${provider.toUpperCase()} Signed Webhook`,
       });
     });

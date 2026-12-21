@@ -2,6 +2,7 @@ import type { DbClient } from '@/lib/db/client';
 import { newId, nowIso } from '@/lib/db/client';
 import { createNotification } from '@/lib/domain/audit';
 import { getPublicBrandBaseUrl } from '@/lib/brand/assets';
+import { getBrandContactConfig } from '@/lib/config/brand-contact';
 import { sendTransactionalEmail } from '@/lib/email/mailer';
 import { renderBrandedPlatformEmail } from '@/lib/email/templates';
 
@@ -31,19 +32,21 @@ async function sendOptionalEmail(
   businessName?: string
 ): Promise<{ status: string; ref: string }> {
   if (!to) return { status: 'skipped_unconfigured', ref: '' };
+  const brand = getBrandContactConfig();
   const rendered = renderBrandedPlatformEmail({
     category: 'subscription',
     subject,
     heading: subject,
     bodyHtml: `<p>${body.replace(/\n/g, '<br/>')}</p>`,
     ctaLabel: 'Open Subscription & Billing',
-    ctaUrl: `${getPublicBrandBaseUrl() || (process.env.NODE_ENV === 'production' ? 'https://hospitalityos.ng' : '')}/manager?tab=subscription`,
+    ctaUrl: `${getPublicBrandBaseUrl() || (process.env.NODE_ENV === 'production' ? brand.websiteUrl : '')}/manager?tab=subscription`,
     tokens: { business_name: businessName || 'Hospitality Partner' },
-    footerText: 'GNV Worldwide • Hospitality OS Platform Communications.',
-    supportEmail: 'support@gnvworldwide.com',
+    footerText: `${brand.parentCompany} • ${brand.brandName} • ${brand.websiteUrl} • ${brand.phone}`,
+    supportEmail: brand.supportEmail,
   });
   const res = await sendTransactionalEmail({
     to,
+    replyTo: brand.supportEmail,
     subject: rendered.subject,
     text: rendered.text,
     html: rendered.html,

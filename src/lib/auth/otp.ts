@@ -5,6 +5,7 @@ import { getAuthSecret } from '@/lib/auth/crypto';
 import { sendTransactionalEmail } from '@/lib/email/mailer';
 import { escapeHtml } from '@/lib/email/templates';
 import { getEmailBrandLogoUrl } from '@/lib/brand/assets';
+import { getBrandContactConfig } from '@/lib/config/brand-contact';
 import { DomainError } from '@/lib/utils/format';
 
 export type OtpPurpose = 'verify_email' | 'reset_password';
@@ -42,13 +43,14 @@ export function buildOtpEmailContent(params: {
   code: string;
   purpose: OtpPurpose;
 }): { subject: string; text: string; html: string } {
+  const brand = getBrandContactConfig();
   const isVerify = params.purpose === 'verify_email';
   const subject = isVerify
-    ? 'Verify your GNV Hospitality Management business email'
-    : 'Your GNV Hospitality Management password reset code';
+    ? 'Verify your HOSPITALITY OS business email'
+    : 'Your HOSPITALITY OS password reset code';
   const intro = isVerify
-    ? 'Welcome to GNV Hospitality Management. Use the 6-digit verification code below to verify your business email address and activate dashboard access:'
-    : 'We received a request to reset your GNV Hospitality Management account password. Enter the 6-digit code below to continue:';
+    ? 'Welcome to HOSPITALITY OS (by GNV Worldwide). Use the 6-digit verification code below to verify your email address and activate your workspace:'
+    : 'We received a request to reset your HOSPITALITY OS account password. Enter the 6-digit code below to continue:';
 
   const text = [
     `Hello ${params.fullName || 'there'},`,
@@ -60,7 +62,8 @@ export function buildOtpEmailContent(params: {
     'This code expires in 10 minutes and can only be used once.',
     'If you did not request this, you can safely ignore this email.',
     '',
-    '— GNV Worldwide Security Team',
+    `Support: ${brand.supportEmail} | Tel/WhatsApp: ${brand.phone}`,
+    `${brand.websiteUrl} — HOSPITALITY OS (GNV Worldwide)`,
   ].join('\n');
 
   const brandLogoUrl = getEmailBrandLogoUrl('wide');
@@ -84,7 +87,7 @@ export function buildOtpEmailContent(params: {
         Expires in <strong>10 minutes</strong> • Single-use • Max 5 verification attempts.
       </p>
       <p style="font-size: 12px; color: #94a3b8; margin-top: 16px;">
-        If you did not initiate this request, please disregard this message.
+        If you did not initiate this request, please contact <a href="mailto:${escapeHtml(brand.supportEmail)}" style="color:#facc15;">${escapeHtml(brand.supportEmail)}</a> or ${escapeHtml(brand.phone)}.
       </p>
     </div>
   `;
@@ -182,8 +185,10 @@ export async function deliverIssuedOtpEmail(record: CreatedOtpRecord): Promise<{
     code: record.code,
     purpose: record.purpose,
   });
+  const brand = getBrandContactConfig();
   const delivery = await sendTransactionalEmail({
     to: record.email,
+    replyTo: brand.supportEmail,
     ...content,
   });
   return {

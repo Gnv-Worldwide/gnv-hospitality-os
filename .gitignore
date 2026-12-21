@@ -27,3 +27,7 @@
 .DS_Store
 *.log
 npm-debug.log*
+
+.vercel
+.env.local.backup
+.env.vercel*

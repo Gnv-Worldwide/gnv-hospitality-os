@@ -77,9 +77,19 @@ export default function RiderPortalPage() {
 
   const loadWorkspace = useCallback(async () => {
     try {
-      const res = await fetch('/api/rider/workspace', { cache: 'no-store' });
-      if (res.status === 401 || res.status === 403) {
+      const meRes = await fetch('/api/auth/me');
+      const meJson = meRes.ok ? await meRes.json() : { user: null };
+      if (!meJson.user) {
         router.push('/login?next=/rider');
+        return;
+      }
+      const res = await fetch('/api/rider/workspace', { cache: 'no-store' });
+      if (res.status === 401) {
+        router.push('/login?next=/rider');
+        return;
+      }
+      if (res.status === 403) {
+        setError('Your rider account does not have permission to access this workspace.');
         return;
       }
       if (!res.ok) return;
@@ -90,8 +100,14 @@ export default function RiderPortalPage() {
     }
   }, [router]);
 
+  const hasRiderData = Boolean(data);
+
   useEffect(() => {
     loadWorkspace();
+  }, [loadWorkspace]);
+
+  useEffect(() => {
+    if (!hasRiderData) return;
     let rtOpen = false;
     const unsub = subscribeRealtimeChannels({
       onConnectionChange: (ok) => {
@@ -112,7 +128,7 @@ export default function RiderPortalPage() {
       unsub();
       clearInterval(timer);
     };
-  }, [loadWorkspace]);
+  }, [hasRiderData, loadWorkspace]);
 
   // Active-delivery-only browser GPS tracking with explicit consent
   useEffect(() => {

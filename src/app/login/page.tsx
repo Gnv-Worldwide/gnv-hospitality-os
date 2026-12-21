@@ -6,10 +6,19 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { Lock, Mail } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
 
+function safeInternalNextPath(raw: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\') || trimmed.includes('\r') || trimmed.includes('\n')) {
+    return null;
+  }
+  return trimmed;
+}
+
 function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const nextUrl = searchParams.get('next');
+  const nextUrl = safeInternalNextPath(searchParams.get('next'));
   const resetSuccess = searchParams.get('reset') === '1';
 
   const [email, setEmail] = useState('');

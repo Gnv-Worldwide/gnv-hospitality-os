@@ -10,6 +10,7 @@ import { createReservation } from '@/lib/domain/reservations';
 import { initializePaymentWithProvider } from '@/lib/payments/providers';
 import { isBusinessPaymentMethodEnabled, PaymentMethodKey } from '@/lib/payments/business-config';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
+import { sendBookingConfirmationEmail } from '@/lib/email/transactional-notices';
 import { generateRef, handleApiError, safeJsonParse } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -59,9 +60,22 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json();
-    const businessId = String(body.businessId || '');
-    const branchId = String(body.branchId || '');
     const roomId = String(body.roomId || '');
+    if (!roomId) return NextResponse.json({ error: 'A room is required to book.' }, { status: 400 });
+    const db = await getDb();
+    const room = (await db
+      .prepare(`SELECT business_id, branch_id, price_per_night FROM rooms WHERE id = ? AND is_active = 1`)
+      .get(roomId)) as { business_id: string; branch_id: string; price_per_night: number } | undefined;
+    if (!room) return NextResponse.json({ error: 'Room not found or inactive' }, { status: 404 });
+    const businessId = String(room.business_id);
+    if (body.businessId && String(body.businessId) !== businessId) {
+      return NextResponse.json({ error: 'Business does not own the selected room.' }, { status: 400 });
+    }
+    const requestedBranchId = String(body.branchId || '');
+    if (requestedBranchId && requestedBranchId !== String(room.branch_id)) {
+      return NextResponse.json({ error: 'Branch does not own the selected room.' }, { status: 400 });
+    }
+    const branchId = String(room.branch_id);
     const checkInDate = String(body.checkInDate || '');
     const checkOutDate = String(body.checkOutDate || '');
     const rawPaymentMethod = String(body.paymentMethod || 'paystack');
@@ -79,10 +93,7 @@ export async function POST(req: NextRequest) {
       | 'online';
     const isOnlineGateway = paymentMethod === 'paystack' || paymentMethod === 'online';
 
-    const db = await getDb();
-    if (businessId) {
-      await assertSubscriptionAccess(db, businessId);
-    }
+    await assertSubscriptionAccess(db, businessId);
 
     const regConfig = await getBusinessGuestRegistrationConfig(db, businessId);
     const validation = validateGuestRegistrationInput(
@@ -132,18 +143,19 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const room = (await db
-      .prepare(`SELECT price_per_night, branch_id FROM rooms WHERE id = ? AND business_id = ?`)
-      .get(roomId, businessId)) as { price_per_night: number; branch_id: string } | undefined;
-
-    if (!room) {
-      return NextResponse.json({ error: 'Room not found' }, { status: 404 });
-    }
-
-    const biz = (await db.prepare(`SELECT currency, tax_rate, service_charge_rate FROM businesses WHERE id = ?`).get(businessId)) as {
+    const biz = (await db
+      .prepare(
+        `SELECT b.name, b.currency, b.tax_rate, b.service_charge_rate, bp.email AS business_email
+         FROM businesses b
+         LEFT JOIN business_profiles bp ON bp.business_id = b.id
+         WHERE b.id = ?`
+      )
+      .get(businessId)) as {
+      name: string;
       currency: string;
       tax_rate: number;
       service_charge_rate: number;
+      business_email?: string;
     };
 
     const guestData = validation.data;
@@ -151,7 +163,7 @@ export async function POST(req: NextRequest) {
     const { result, registration } = await withTenantTransaction(businessId, async (tx) => {
       const created = await createReservation(tx, {
         businessId,
-        branchId: branchId || room.branch_id,
+        branchId,
         roomId,
         customerId: session.customerId,
         customerUserId: session.userId,
@@ -171,7 +183,7 @@ export async function POST(req: NextRequest) {
 
       const savedReg = await saveGuestRegistrationForReservation(tx, {
         businessId,
-        branchId: branchId || room.branch_id,
+        branchId,
         reservationId: created.reservationId,
         customerId: session.customerId,
         checkOutDate,
@@ -206,6 +218,18 @@ export async function POST(req: NextRequest) {
       },
       callbackUrl: `${appBase}/customer?tab=bookings&gatewayRef=${encodeURIComponent(gatewayRef)}&reservationId=${encodeURIComponent(result.reservationId)}`,
       requestedMode: body.requestedMode === 'live' ? 'live' : undefined,
+    });
+
+    await sendBookingConfirmationEmail({
+      to: guestData.email || session.email,
+      guestName: guestData.fullName,
+      businessName: biz?.name || 'HOSPITALITY OS Partner',
+      businessEmail: biz?.business_email || undefined,
+      bookingRef: result.bookingRef,
+      checkInDate,
+      checkOutDate,
+      totalAmount: result.totalAmount,
+      currency: biz?.currency || 'NGN',
     });
 
     return NextResponse.json(

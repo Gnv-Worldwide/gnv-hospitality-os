@@ -8,6 +8,24 @@ import { isManagementRole, Permission, PERMISSIONS } from './permissions';
 export { AuthError };
 export const SESSION_COOKIE_NAME = 'hos_session';
 
+export function sessionCookieOptions(req: NextRequest, maxAge = 72 * 3600) {
+  const hostname = req.nextUrl.hostname.toLowerCase();
+  const sharedDomain =
+    process.env.NODE_ENV === 'production' &&
+    (hostname === 'hospitalityos.ng' || hostname.endsWith('.hospitalityos.ng'))
+      ? '.hospitalityos.ng'
+      : undefined;
+
+  return {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax' as const,
+    path: '/',
+    maxAge,
+    ...(sharedDomain ? { domain: sharedDomain } : {}),
+  };
+}
+
 export interface AuthSession {
   sessionId: string;
   userId: string;

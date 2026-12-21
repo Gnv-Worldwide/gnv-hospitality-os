@@ -62,8 +62,8 @@ export async function POST(req: NextRequest) {
     const shiftId = String(body.shiftId || '');
     const db = await getDb();
     const shift = (await db
-      .prepare(`SELECT business_id, department_id FROM shifts WHERE id = ?`)
-      .get(shiftId)) as { business_id: string; department_id: string } | undefined;
+      .prepare(`SELECT business_id, department_id FROM shifts WHERE id = ? AND business_id = ?`)
+      .get(shiftId, session.businessId)) as { business_id: string; department_id: string } | undefined;
 
     if (!shift) {
       return NextResponse.json({ error: 'Shift not found' }, { status: 404 });

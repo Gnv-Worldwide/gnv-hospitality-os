@@ -373,6 +373,16 @@ describe('Customer Portal Online Ordering, Cart, Checkout & Booking (19 Scenario
       reqWithCookie('http://localhost/api/manager/products', 'GET', undefined, restCeoCookie)
     );
     expect((await prodMgrCheck.json()).productCategories.length).toBeGreaterThanOrEqual(2);
+
+    const mismatchedOrder = await customerOrdersPost(
+      reqWithCookie(
+        'http://localhost/api/customer/orders',
+        'POST',
+        { businessId: hotelId, branchId: restaurantBranchId, items: [] },
+        customerCookie
+      )
+    );
+    expect(mismatchedOrder.status).toBe(400);
   });
 
   it('6-14. Mixed Food + Drinks Dine-In Table Checkout, Online Payment Verification, Departmental Split, Accountant Sync & Stock Deduction', async () => {
@@ -539,6 +549,20 @@ describe('Customer Portal Online Ordering, Cart, Checkout & Booking (19 Scenario
   });
 
   it('18. Customer books Hotel Room online, prevents double booking, & Charge-to-Room verifies active stay', async () => {
+    const mismatchedBooking = await customerBookingsPost(
+      reqWithCookie(
+        'http://localhost/api/customer/bookings',
+        'POST',
+        {
+          businessId: restaurantId,
+          branchId: hotelBranchId,
+          roomId: room201Id,
+        },
+        customerCookie
+      )
+    );
+    expect(mismatchedBooking.status).toBe(400);
+
     // 18a. Book Room 201 for Dec 28 - Dec 30 (2 nights @ 60k + 7.5% + 5% = 135,000)
     const bookRes = await customerBookingsPost(
       reqWithCookie(

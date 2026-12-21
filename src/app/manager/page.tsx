@@ -71,7 +71,7 @@ export default function ManagerPortalPage() {
       const meRes = await fetch('/api/auth/me');
       const meJson = await meRes.json();
       if (!meJson.user) {
-        router.push('/login');
+        router.push('/login?next=/manager');
         return;
       }
       if (meJson.user.portalType === 'customer') {
@@ -86,9 +86,13 @@ export default function ManagerPortalPage() {
         fetch(`/api/manager/expenses${qs}`),
         fetch('/api/manager/subscription'),
       ]);
-      if (ovRes.status === 401 || ovRes.status === 403) {
+      if (ovRes.status === 401) {
         await clearSensitiveOfflineCache();
         router.push('/staff');
+        return;
+      }
+      if (ovRes.status === 403) {
+        setMsg('Your account does not have permission to access the management overview.');
         return;
       }
       let nextOv = overview;
@@ -153,13 +157,18 @@ export default function ManagerPortalPage() {
     }
   }, [branchFilter, deptForm.branchId, employees, expenses, overview, router, subBanner]);
 
+  const hasOverview = Boolean(overview);
+
   useEffect(() => {
     if (typeof window !== 'undefined') {
       const tabParam = new URLSearchParams(window.location.search).get('tab');
       if (tabParam) setActiveTab(tabParam);
     }
     loadAll();
+  }, [loadAll]);
 
+  useEffect(() => {
+    if (!hasOverview) return;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     const unsubRealtime = subscribeRealtimeChannels({
       onEvent: () => {
@@ -183,7 +192,7 @@ export default function ManagerPortalPage() {
       if (debounceTimer) clearTimeout(debounceTimer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [loadAll]);
+  }, [hasOverview, loadAll]);
 
   if (!overview) {
     return (

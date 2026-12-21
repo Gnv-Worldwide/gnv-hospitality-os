@@ -3,13 +3,12 @@ import { getDb } from '@/lib/db/client';
 import { getCurrentSession } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { storeValidatedUpload } from '@/lib/storage/media';
-import { checkRateLimit } from '@/lib/utils/rate-limit';
+import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get('x-forwarded-for') || 'local';
-    if (!checkRateLimit(`upload:${ip}`, 30, 60_000).allowed) {
+    if (!(await checkRequestRateLimit(req, 'upload', 30, 60_000)).allowed) {
       return NextResponse.json({ error: 'Too many uploads. Please wait a minute.' }, { status: 429 });
     }
 
@@ -20,7 +19,8 @@ export async function POST(req: NextRequest) {
     const requestedPrivate =
       String(formData.get('visibility') || '') === 'private' ||
       purpose === 'transfer_proof' ||
-      purpose === 'private_document';
+      purpose === 'private_document' ||
+      purpose === 'guest_id';
 
     if (!(file instanceof File)) {
       return NextResponse.json({ error: 'No image file provided' }, { status: 400 });

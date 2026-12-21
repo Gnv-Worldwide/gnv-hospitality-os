@@ -9,6 +9,7 @@ import { OfflineSyncBar } from './OfflineSyncBar';
 import { NotificationBell } from './NotificationBell';
 import { clearSensitiveOfflineCache } from '@/lib/offline/idb';
 import { BrandLogo } from './BrandLogo';
+import { OFFICIAL_HOSPITALITY_CONTACT } from '@/lib/config/brand-contact';
 
 export interface NavItem {
   id: string;
@@ -180,7 +181,28 @@ export function PortalShell({
           </div>
         </header>
 
-        <main className="flex-1 p-3 sm:p-6 pb-24 lg:pb-8 max-w-[1440px] w-full mx-auto min-w-0">{children}</main>
+        <main className="flex-1 p-3 sm:p-6 pb-24 lg:pb-8 max-w-[1440px] w-full mx-auto min-w-0">
+          {children}
+          <footer className="no-print mt-10 pt-4 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+            <span>
+              {OFFICIAL_HOSPITALITY_CONTACT.brandName} • {OFFICIAL_HOSPITALITY_CONTACT.parentCompany} •{' '}
+              <a href={OFFICIAL_HOSPITALITY_CONTACT.officialWebsite} className="text-sky-400 hover:underline">
+                https://hospitalityos.ng
+              </a>
+            </span>
+            <span className="flex flex-wrap items-center gap-3">
+              <a href={`mailto:${OFFICIAL_HOSPITALITY_CONTACT.supportEmail}`} className="hover:text-sky-400">
+                {OFFICIAL_HOSPITALITY_CONTACT.supportEmail}
+              </a>
+              <a href={OFFICIAL_HOSPITALITY_CONTACT.telHref} className="hover:text-sky-400">
+                {OFFICIAL_HOSPITALITY_CONTACT.phone}
+              </a>
+              <Link href="/support" className="hover:text-sky-400">Support</Link>
+              <Link href="/privacy" className="hover:text-sky-400">Privacy</Link>
+              <Link href="/terms" className="hover:text-sky-400">Terms</Link>
+            </span>
+          </footer>
+        </main>
 
         {/* Mobile & Tablet One-Hand Bottom Navigation Bar */}
         {navItems.length > 0 && (

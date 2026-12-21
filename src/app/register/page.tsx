@@ -4,6 +4,7 @@ import React, { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { BrandLogo } from '@/components/ui/BrandLogo';
+import { OFFICIAL_HOSPITALITY_CONTACT } from '@/lib/config/brand-contact';
 
 export default function CustomerRegisterPage() {
   const router = useRouter();
@@ -107,11 +108,22 @@ export default function CustomerRegisterPage() {
           </button>
         </form>
 
-        <div className="text-xs text-center text-[var(--text-secondary)]">
-          Already registered?{' '}
-          <Link href="/login" className="text-sky-400 font-semibold hover:underline">
-            Sign In
-          </Link>
+        <div className="text-xs text-center text-[var(--text-secondary)] space-y-2">
+          <div>
+            Already registered?{' '}
+            <Link href="/login" className="text-sky-400 font-semibold hover:underline">
+              Sign In
+            </Link>
+          </div>
+          <div className="pt-2 border-t border-[var(--border-subtle)] text-[11px]">
+            Support:{' '}
+            <a href={`mailto:${OFFICIAL_HOSPITALITY_CONTACT.supportEmail}`} className="text-sky-400 hover:underline">
+              {OFFICIAL_HOSPITALITY_CONTACT.supportEmail}
+            </a>{' '}
+            • {OFFICIAL_HOSPITALITY_CONTACT.phone} •{' '}
+            <Link href="/privacy" className="hover:underline">Privacy</Link> •{' '}
+            <Link href="/terms" className="hover:underline">Terms</Link>
+          </div>
         </div>
       </div>
     </div>

@@ -76,7 +76,7 @@ export async function PATCH(
              preferences_json = COALESCE(?, preferences_json),
              consent_marketing = COALESCE(?, consent_marketing),
              updated_at = datetime('now')
-           WHERE id = ?`
+           WHERE id = ? AND business_id = ?`
         )
         .run(
           body.fullName ?? null,
@@ -87,7 +87,8 @@ export async function PATCH(
           body.dateOfBirth ?? null,
           body.preferences ? JSON.stringify(body.preferences) : null,
           body.consentMarketing !== undefined ? (body.consentMarketing ? 1 : 0) : null,
-          id
+          id,
+          session.businessId
         );
 
       await recordAuditLog(tx, {

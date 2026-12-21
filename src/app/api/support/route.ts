@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, nowIso } from '@/lib/db/client';
 import { getCurrentSession, requireSession } from '@/lib/auth/session';
 import { isManagementRole } from '@/lib/auth/permissions';
+import { sendSupportTicketEmails } from '@/lib/email/transactional-notices';
 import { generateRef, handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -151,6 +152,16 @@ export async function POST(req: NextRequest) {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(newId('smsg'), id, session.userId, session.fullName, origin, message, String(body.attachmentUrl || ''), now);
+
+    await sendSupportTicketEmails({
+      ticketRef: ref,
+      requesterName: session.fullName,
+      requesterEmail: session.email,
+      category: String(body.category || 'general'),
+      priority: String(body.priority || 'normal'),
+      subject,
+      message,
+    });
 
     return NextResponse.json({ ok: true, id, ticketRef: ref }, { status: 201 });
   } catch (err) {

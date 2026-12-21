@@ -345,7 +345,7 @@ describe('GNV Hospitality Management — SaaS Subscription, Licensing, Renewal &
 
     const psBody = JSON.stringify({
       event: 'charge.success',
-      data: { reference: payment.paymentRef, status: 'success', amount: 45000000 },
+      data: { reference: payment.paymentRef, status: 'success', amount: 45000000, currency: 'NGN' },
     });
     const validSig = crypto
       .createHmac('sha512', process.env.GNV_PAYSTACK_WEBHOOK_SECRET || 'wh_sec_gnv_test_key')
@@ -362,6 +362,34 @@ describe('GNV Hospitality Management — SaaS Subscription, Licensing, Renewal &
       { params: Promise.resolve({ provider: 'paystack' }) }
     );
     expect(badWh.status).toBe(401);
+
+    const missingSignatureWh = await subWebhookRoute(
+      new NextRequest('http://localhost/api/webhooks/subscription/paystack', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: psBody,
+      }),
+      { params: Promise.resolve({ provider: 'paystack' }) }
+    );
+    expect(missingSignatureWh.status).toBe(401);
+
+    const wrongAmountBody = JSON.stringify({
+      event: 'charge.success',
+      data: { reference: payment.paymentRef, status: 'success', amount: 1, currency: 'NGN' },
+    });
+    const wrongAmountSig = crypto
+      .createHmac('sha512', process.env.GNV_PAYSTACK_WEBHOOK_SECRET || 'wh_sec_gnv_test_key')
+      .update(wrongAmountBody)
+      .digest('hex');
+    const wrongAmountWh = await subWebhookRoute(
+      new NextRequest('http://localhost/api/webhooks/subscription/paystack', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-paystack-signature': wrongAmountSig },
+        body: wrongAmountBody,
+      }),
+      { params: Promise.resolve({ provider: 'paystack' }) }
+    );
+    expect(wrongAmountWh.status).toBe(400);
 
     const okWh1 = await subWebhookRoute(
       new NextRequest('http://localhost/api/webhooks/subscription/paystack', {

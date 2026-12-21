@@ -11,30 +11,33 @@ export async function ensureGnvPlatformBaseline(db: DbClient): Promise<void> {
   await ensureDefaultSubscriptionPlans(db);
   await ensureGlobalCatalogueSeeded(db);
   await ensureDefaultEmailTemplates(db);
-  const pwHash = hashPassword('GnvSuperAdmin2027!');
+  const testAdminPassword =
+    process.env.NODE_ENV === 'test' ? process.env.TEST_PLATFORM_ADMIN_PASSWORD?.trim() : undefined;
+  if (testAdminPassword) {
+    const pwHash = hashPassword(testAdminPassword);
+    const superAdmin = await db
+      .prepare(`SELECT id FROM users WHERE LOWER(email) = 'superadmin@gnvworldwide.com'`)
+      .get();
+    if (!superAdmin) {
+      await db
+        .prepare(
+          `INSERT INTO users (id, email, phone, password_hash, full_name, portal_type, platform_role)
+           VALUES ('usr_gnv_superadmin', 'superadmin@gnvworldwide.com', '+2348000000001', ?, 'GNV Platform Super Admin', 'platform_admin', 'super_admin')`
+        )
+        .run(pwHash);
+    }
 
-  const superAdmin = await db
-    .prepare(`SELECT id FROM users WHERE LOWER(email) = 'superadmin@gnvworldwide.com'`)
-    .get();
-  if (!superAdmin) {
-    await db
-      .prepare(
-        `INSERT INTO users (id, email, phone, password_hash, full_name, portal_type, platform_role)
-         VALUES ('usr_gnv_superadmin', 'superadmin@gnvworldwide.com', '+2348000000001', ?, 'GNV Platform Super Admin', 'platform_admin', 'super_admin')`
-      )
-      .run(pwHash);
-  }
-
-  const supportAdmin = await db
-    .prepare(`SELECT id FROM users WHERE LOWER(email) = 'supportadmin@gnvworldwide.com'`)
-    .get();
-  if (!supportAdmin) {
-    await db
-      .prepare(
-        `INSERT INTO users (id, email, phone, password_hash, full_name, portal_type, platform_role)
-         VALUES ('usr_gnv_support', 'supportadmin@gnvworldwide.com', '+2348000000002', ?, 'GNV Support Administrator', 'platform_admin', 'support_admin')`
-      )
-      .run(pwHash);
+    const supportAdmin = await db
+      .prepare(`SELECT id FROM users WHERE LOWER(email) = 'supportadmin@gnvworldwide.com'`)
+      .get();
+    if (!supportAdmin) {
+      await db
+        .prepare(
+          `INSERT INTO users (id, email, phone, password_hash, full_name, portal_type, platform_role)
+           VALUES ('usr_gnv_support', 'supportadmin@gnvworldwide.com', '+2348000000002', ?, 'GNV Support Administrator', 'platform_admin', 'support_admin')`
+        )
+        .run(pwHash);
+    }
   }
 
   const billingCfg = await db
@@ -44,7 +47,7 @@ export async function ensureGnvPlatformBaseline(db: DbClient): Promise<void> {
     await db
       .prepare(
         `INSERT INTO platform_settings (key, value_json, updated_by_user_id)
-         VALUES ('gnv_billing_config', ?, 'usr_gnv_superadmin')`
+         VALUES ('gnv_billing_config', ?, NULL)`
       )
       .run(
         JSON.stringify({
@@ -55,8 +58,8 @@ export async function ensureGnvPlatformBaseline(db: DbClient): Promise<void> {
           swiftCode: 'UNAFNGLA',
           instructions:
             'Transfer the exact annual invoice total to GNV WORLDWIDE LIMITED (UBA: 1032106454 • SWIFT: UNAFNGLA) and include your Payment Reference. Submit your transfer details below for Super Admin verification.',
-          supportEmail: 'billing@gnvworldwide.com',
-          supportPhone: '+234 800 GNV CARE',
+          supportEmail: 'support@hospitalityos.ng',
+          supportPhone: '+234 9100788490',
           defaultGraceDays: 7,
         })
       );
@@ -115,6 +118,18 @@ export async function ensureGnvPlatformBaseline(db: DbClient): Promise<void> {
 }
 
 export async function seedDevelopmentDemoData(): Promise<{ seeded: boolean; message: string }> {
+  const explicitNonProduction =
+    process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test';
+  if (
+    !explicitNonProduction ||
+    process.env.VERCEL_ENV === 'production' ||
+    process.env.ENABLE_DEMO_SEEDING !== 'true'
+  ) {
+    throw new Error(
+      'Demo seeding is disabled. Set NODE_ENV to development or test and ENABLE_DEMO_SEEDING=true outside production.'
+    );
+  }
+
   const db = await getDb();
   const existing = (await db.prepare(`SELECT COUNT(*) AS cnt FROM businesses`).get()) as { cnt: number };
   if (existing.cnt > 0) {

@@ -39,12 +39,18 @@ export async function POST(req: NextRequest) {
           .prepare(
             `UPDATE bank_transfer_submissions
              SET status = 'rejected', reviewed_by_user_id = ?, reviewed_by_name = ?, review_notes = ?, reviewed_at = datetime('now')
-             WHERE id = ?`
+             WHERE id = ? AND business_id = ? AND status = 'awaiting_verification'`
           )
-          .run(session.userId, session.fullName, reviewNotes || 'Transfer could not be verified on bank statement.', submissionId);
+          .run(
+            session.userId,
+            session.fullName,
+            reviewNotes || 'Transfer could not be verified on bank statement.',
+            submissionId,
+            session.businessId
+          );
 
         if (sub.customer_id) {
-          const cust = (await tx.prepare(`SELECT user_id FROM customers WHERE id = ?`).get(String(sub.customer_id))) as
+          const cust = (await tx.prepare(`SELECT user_id FROM customers WHERE id = ? AND business_id = ?`).get(String(sub.customer_id), session.businessId)) as
             | { user_id: string | null }
             | undefined;
           if (cust?.user_id) {
@@ -100,12 +106,18 @@ export async function POST(req: NextRequest) {
         .prepare(
           `UPDATE bank_transfer_submissions
            SET status = 'verified_paid', reviewed_by_user_id = ?, reviewed_by_name = ?, review_notes = ?, reviewed_at = datetime('now')
-           WHERE id = ?`
+           WHERE id = ? AND business_id = ? AND status = 'awaiting_verification'`
         )
-        .run(session.userId, session.fullName, reviewNotes || 'Verified against business bank statement.', submissionId);
+        .run(
+          session.userId,
+          session.fullName,
+          reviewNotes || 'Verified against business bank statement.',
+          submissionId,
+          session.businessId
+        );
 
       if (sub.customer_id) {
-        const cust = (await tx.prepare(`SELECT user_id FROM customers WHERE id = ?`).get(String(sub.customer_id))) as
+        const cust = (await tx.prepare(`SELECT user_id FROM customers WHERE id = ? AND business_id = ?`).get(String(sub.customer_id), session.businessId)) as
           | { user_id: string | null }
           | undefined;
         if (cust?.user_id) {

@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Award, Building2, Upload } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
+import { OFFICIAL_HOSPITALITY_CONTACT } from '@/lib/config/brand-contact';
 import { formatMoney } from '@/lib/utils/format';
 
 const BUSINESS_CATEGORIES = [
@@ -378,6 +379,24 @@ export default function RegisterBusinessPage() {
           >
             {loading ? 'Provisioning Multi-Tenant Workspace...' : 'Create Business & Proceed to Subscription Activation'}
           </button>
+
+          <div className="pt-3 border-t border-[var(--border-subtle)] text-center text-[11px] text-[var(--text-secondary)] space-y-1">
+            <div>
+              Onboarding assistance:{' '}
+              <a href={`mailto:${OFFICIAL_HOSPITALITY_CONTACT.supportEmail}`} className="text-sky-400 hover:underline">
+                {OFFICIAL_HOSPITALITY_CONTACT.supportEmail}
+              </a>{' '}
+              • {OFFICIAL_HOSPITALITY_CONTACT.phone} •{' '}
+              <a href={`mailto:${OFFICIAL_HOSPITALITY_CONTACT.generalEmail}`} className="text-sky-400 hover:underline">
+                {OFFICIAL_HOSPITALITY_CONTACT.generalEmail}
+              </a>
+            </div>
+            <div>
+              By registering, you agree to our{' '}
+              <Link href="/terms" className="text-sky-400 hover:underline">Terms of Service</Link> and{' '}
+              <Link href="/privacy" className="text-sky-400 hover:underline">Privacy Policy</Link>.
+            </div>
+          </div>
         </form>
       </div>
     </div>

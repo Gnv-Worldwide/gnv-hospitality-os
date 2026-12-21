@@ -26,6 +26,7 @@ import { PATCH as deptOrderStatusPatch } from '@/app/api/staff/orders/[id]/statu
 import { POST as staffInvPost } from '@/app/api/staff/inventory/route';
 import { POST as uploadPost } from '@/app/api/upload/route';
 import { GET as healthGet } from '@/app/api/health/route';
+import * as shiftDomain from '@/lib/domain/shifts';
 
 function makeJsonReq(url: string, method: string, body?: unknown, cookie?: string) {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
@@ -400,6 +401,7 @@ describe('HOSPITALITY OS — Final Security Hardening & Production Readiness', (
     ];
     const backup: Record<string, string | undefined> = {};
     for (const k of savedKeys) backup[k] = env[k];
+    const sweepSpy = vi.spyOn(shiftDomain, 'runAutoShiftClosingSweep');
 
     try {
       delete env.NEXT_PUBLIC_SUPABASE_URL;
@@ -415,10 +417,12 @@ describe('HOSPITALITY OS — Final Security Hardening & Production Readiness', (
       expect(noGo.checks.paymentOwnershipSeparationEnforced).toBe(true);
       expect(noGo.missingRequired.some((m) => m.includes('SUPABASE_SERVICE_ROLE_KEY'))).toBe(true);
 
-      const hRes = await healthGet(new NextRequest('http://localhost/api/health'));
+      const hRes = await healthGet(new NextRequest('http://localhost/api/health?sweep=1'));
       expect(hRes.status).toBe(200);
       const hJson = await hRes.json();
       expect(hJson.productionReadiness.verdict).toBe('NO_GO');
+      expect(hJson.autoClosedShifts).toBe(0);
+      expect(sweepSpy).not.toHaveBeenCalled();
       expect(JSON.stringify(hJson)).not.toContain(backup.AUTH_SECRET || 'nonexistent');
 
       // Populate full production keys -> flips cleanly to GO
@@ -438,7 +442,13 @@ describe('HOSPITALITY OS — Final Security Hardening & Production Readiness', (
       expect(go.readyForProductionLaunch).toBe(true);
       expect(go.readyForRealCustomerPayments).toBe(true);
       expect(go.checks.governmentIdentityApiConnected).toBe(false);
+
+      const goHealth = await healthGet(new NextRequest('http://localhost/api/health'));
+      const goHealthJson = await goHealth.json();
+      expect(goHealthJson.productionReadiness.verdict).toBe('GO');
+      expect(goHealthJson.productionReadiness.missingCount).toBe(0);
     } finally {
+      sweepSpy.mockRestore();
       for (const k of savedKeys) {
         if (backup[k] === undefined) delete env[k];
         else env[k] = backup[k];

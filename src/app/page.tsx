@@ -2,6 +2,7 @@ import React from 'react';
 import Link from 'next/link';
 import { ShieldCheck, Layers, WifiOff, ArrowRight, Building2, UserCheck, Users } from 'lucide-react';
 import { BusinessDirectory } from '@/components/public/BusinessDirectory';
+import { SiteFooter } from '@/components/public/SiteFooter';
 import { BrandLogo } from '@/components/ui/BrandLogo';
 import { ThemeToggleButton } from '@/components/ui/ThemeToggleButton';
 import { queryPublicBusinesses, type PublicBusinessListing } from '@/lib/domain/public-directory';
@@ -27,6 +28,12 @@ export default async function HomePage() {
           <nav className="flex items-center gap-2 sm:gap-3 text-xs sm:text-sm">
             <Link href="/explore" className="px-3 py-1.5 rounded-lg hover:bg-[var(--bg-elevated)] font-medium">
               Directory
+            </Link>
+            <Link href="/about" className="hidden md:inline-block px-3 py-1.5 rounded-lg hover:bg-[var(--bg-elevated)] font-medium">
+              About
+            </Link>
+            <Link href="/contact" className="hidden md:inline-block px-3 py-1.5 rounded-lg hover:bg-[var(--bg-elevated)] font-medium">
+              Contact
             </Link>
             <Link href="/staff/login" className="px-3 py-1.5 rounded-lg hover:bg-[var(--bg-elevated)] font-medium">
               Staff Portal
@@ -137,6 +144,7 @@ export default async function HomePage() {
           <BusinessDirectory compact initialBusinesses={initialBusinesses} />
         </div>
       </section>
+      <SiteFooter />
     </div>
   );
 }

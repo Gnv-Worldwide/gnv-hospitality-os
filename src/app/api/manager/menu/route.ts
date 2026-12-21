@@ -230,8 +230,8 @@ export async function POST(req: NextRequest) {
               .run(newId('msch'), session.businessId, branchId, productId, day, mealPeriodKey, dailyQtyCap, nowIso(), nowIso());
           } else {
             await tx
-              .prepare(`UPDATE menu_schedules SET daily_qty_cap = ?, is_active = 1, updated_at = ? WHERE id = ?`)
-              .run(dailyQtyCap, nowIso(), existing.id);
+              .prepare(`UPDATE menu_schedules SET daily_qty_cap = ?, is_active = 1, updated_at = ? WHERE id = ? AND business_id = ?`)
+              .run(dailyQtyCap, nowIso(), existing.id, session.businessId);
           }
         }
       });

@@ -3,20 +3,21 @@ import { getDb, newId, nowIso, withTransaction } from '@/lib/db/client';
 import { hashPassword, verifyPassword } from '@/lib/auth/crypto';
 import { createEmailOtpRecord, deliverIssuedOtpEmail, type CreatedOtpRecord } from '@/lib/auth/otp';
 import { ROLE_DEFAULT_PERMISSIONS } from '@/lib/auth/permissions';
-import { createUserSession, SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { createUserSession, SESSION_COOKIE_NAME, sessionCookieOptions } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { deliverDeferredSubscriptionNotice, type DeferredSubscriptionNotice } from '@/lib/saas/notifications';
 import { setupSubscriptionOnBusinessRegistration } from '@/lib/saas/subscriptions';
 import { syncBusinessEmailDirectory } from '@/lib/email/centre';
-import { checkRateLimit } from '@/lib/utils/rate-limit';
+import { isPlaceholderPublicSignupEmail } from '@/lib/auth/identity-validation';
+import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
 import { DomainError, handleApiError, slugify } from '@/lib/utils/format';
 
 export const maxDuration = 30;
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get('x-forwarded-for') || 'local';
-    if (!checkRateLimit(`bizreg:${ip}`, 30, 60_000).allowed) {
+    const ip = req.headers.get('x-forwarded-for')?.split(',').at(-1)?.trim() || 'unknown';
+    if (!(await checkRequestRateLimit(req, 'business-register', 30, 60_000)).allowed) {
       return NextResponse.json({ error: 'Too many registration requests. Please wait a minute.' }, { status: 429 });
     }
     const body = await req.json();
@@ -46,7 +47,7 @@ export async function POST(req: NextRequest) {
     const planCode = body.planCode ? String(body.planCode).trim() : '';
     const promoCode = body.promoCode ? String(body.promoCode).trim() : '';
     const activateTrial = body.activateTrial === true || !planCode;
-    const enforceEmailOtp = process.env.VITEST !== 'true' || body.requireEmailVerification === true;
+    const enforceEmailOtp = process.env.NODE_ENV !== 'test' || body.requireEmailVerification === true;
     const idempotencyKey = String(
       body.idempotencyKey || req.headers.get('x-idempotency-key') || ''
     )
@@ -61,6 +62,12 @@ export async function POST(req: NextRequest) {
         },
         { status: 400 }
       );
+    }
+    if (
+      (process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production') &&
+      isPlaceholderPublicSignupEmail(ownerEmail)
+    ) {
+      return NextResponse.json({ error: 'Please use a valid business owner email address.' }, { status: 400 });
     }
 
     const db = await getDb();
@@ -460,12 +467,7 @@ export async function POST(req: NextRequest) {
     });
 
     const res = NextResponse.json(txOutcome.responsePayload, { status: 201 });
-    res.cookies.set(SESSION_COOKIE_NAME, session.signedCookie, {
-      httpOnly: true,
-      sameSite: 'lax',
-      path: '/',
-      maxAge: 72 * 3600,
-    });
+    res.cookies.set(SESSION_COOKIE_NAME, session.signedCookie, sessionCookieOptions(req));
     return res;
   } catch (err) {
     return handleApiError(err);

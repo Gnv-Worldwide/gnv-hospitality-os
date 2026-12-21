@@ -174,8 +174,12 @@ export default function GnvSuperAdminPage() {
 
   useEffect(() => {
     loadAll();
+  }, [loadAll]);
+
+  useEffect(() => {
+    if (!adminUser) return;
     loadCatalogueAdmin(catSearch);
-  }, [loadAll, loadCatalogueAdmin, catSearch]);
+  }, [adminUser, loadCatalogueAdmin, catSearch]);
 
   const loadBizDetail = async (id: string) => {
     setSelectedBizId(id);

@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from 'next';
+import { headers } from 'next/headers';
 import './globals.css';
 import { ThemeProvider } from '@/components/ui/ThemeProvider';
 import { CustomerCartProvider } from '@/components/customer/CartContext';
@@ -34,9 +35,12 @@ export const viewport: Viewport = {
   themeColor: BRAND_ASSETS.colors.navyPrimary,
 };
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  // Reading request headers triggers dynamic SSR so Next.js injects the middleware CSP nonce onto script tags.
+  const requestHeaders = await headers();
+  const nonce = requestHeaders.get('x-nonce') || undefined;
   return (
-    <html lang="en" className="dark" suppressHydrationWarning>
+    <html lang="en" className="dark" data-csp-nonce={nonce ? 'active' : undefined} suppressHydrationWarning>
       <body>
         <ThemeProvider>
           <CustomerCartProvider>

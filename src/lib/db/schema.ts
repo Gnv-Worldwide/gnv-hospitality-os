@@ -133,6 +133,13 @@ CREATE TABLE IF NOT EXISTS email_otp_codes (
   last_sent_at TEXT NOT NULL DEFAULT (datetime('now')),
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE TABLE IF NOT EXISTS auth_rate_limit_buckets (
+  key_hash TEXT NOT NULL,
+  window_start_ms INTEGER NOT NULL,
+  request_count INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (key_hash, window_start_ms)
+);
+CREATE INDEX IF NOT EXISTS idx_auth_rate_limit_window ON auth_rate_limit_buckets(window_start_ms);
 CREATE INDEX IF NOT EXISTS idx_email_otp_lookup ON email_otp_codes(email, purpose, created_at);
 CREATE INDEX IF NOT EXISTS idx_email_otp_user ON email_otp_codes(user_id, purpose, created_at);
 

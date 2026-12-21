@@ -74,9 +74,10 @@ export async function POST(req: NextRequest) {
     if (body.action === 'toggle_availability') {
       requirePermission(session, PERMISSIONS.POS_ORDERS_MANAGE);
       const isAvail = body.isAvailable ? 1 : 0;
-      await db.prepare(`UPDATE products SET is_available = ?, updated_at = datetime('now') WHERE id = ?`).run(
+      await db.prepare(`UPDATE products SET is_available = ?, updated_at = datetime('now') WHERE id = ? AND business_id = ?`).run(
         isAvail,
-        product.id
+        product.id,
+        session.businessId
       );
       return NextResponse.json({ ok: true, isAvailable: Boolean(isAvail) });
     }

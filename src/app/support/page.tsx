@@ -4,6 +4,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { BookOpen, LifeBuoy, Megaphone, Send } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
+import { SiteFooter } from '@/components/public/SiteFooter';
+import { OFFICIAL_HOSPITALITY_CONTACT } from '@/lib/config/brand-contact';
 
 export default function SupportPortalPage() {
   const [data, setData] = useState<{
@@ -45,7 +47,7 @@ export default function SupportPortalPage() {
               <LifeBuoy className="w-5 h-5 text-sky-400" /> HOSPITALITY OS Support &amp; Knowledge Base
             </h1>
             <p className="text-xs text-[var(--text-secondary)]">
-              Guides, platform announcements &amp; direct GNV Worldwide support tickets
+              Guides, platform announcements &amp; direct {OFFICIAL_HOSPITALITY_CONTACT.parentCompany} support ({OFFICIAL_HOSPITALITY_CONTACT.supportEmail} • {OFFICIAL_HOSPITALITY_CONTACT.phone})
             </p>
           </div>
         </div>
@@ -219,6 +221,7 @@ export default function SupportPortalPage() {
           </section>
         </div>
       </div>
+      <SiteFooter />
     </div>
   );
 }

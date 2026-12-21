@@ -12,7 +12,7 @@ import { registerPropertyCustomer } from '@/lib/domain/customers';
 import { createAndRouteOrder } from '@/lib/domain/orders';
 import { LocationType } from '@/lib/domain/folios';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError } from '@/lib/utils/format';
+import { DomainError, handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
@@ -104,13 +104,12 @@ export async function POST(req: NextRequest) {
         customerName = String(reg.customer.full_name);
         customerPhone = String(reg.customer.phone || customerPhone);
       } else if (customerId) {
-        const cRow = (await tx.prepare(`SELECT full_name, phone FROM customers WHERE id = ?`).get(customerId)) as
+        const cRow = (await tx.prepare(`SELECT full_name, phone FROM customers WHERE id = ? AND business_id = ?`).get(customerId, session.businessId)) as
           | { full_name: string; phone: string }
           | undefined;
-        if (cRow) {
-          customerName = cRow.full_name;
-          customerPhone = cRow.phone || customerPhone;
-        }
+        if (!cRow) throw new DomainError('Customer not found for this business.', 404);
+        customerName = cRow.full_name;
+        customerPhone = cRow.phone || customerPhone;
       }
 
       let tableOrRoomLabel = String(body.tableOrRoomLabel || '').trim();

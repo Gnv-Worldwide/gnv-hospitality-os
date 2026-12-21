@@ -6,6 +6,19 @@ import { recordPhysicalStockCount } from './inventory';
 import { createLossPreventionAlert } from './loss-prevention';
 import { emitBusinessEvent } from '@/lib/events/bus';
 
+export function formatLocalDateInTimezone(timezone: string, date: Date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone || 'Africa/Lagos',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
 export function computeNextScheduledCloseUtc(closingTimeHHMM: string, timezone: string): string {
   const [hourStr, minStr] = (closingTimeHHMM || '00:00').split(':');
   const closeHour = Math.min(23, Math.max(0, Number(hourStr) || 0));
@@ -92,7 +105,7 @@ export async function getOrCreateOpenShift(
   const tz = branch?.timezone || 'Africa/Lagos';
   const closingTime = branch?.closing_time || '00:00';
   const scheduledCloseAt = computeNextScheduledCloseUtc(closingTime, tz);
-  const businessDate = new Date().toISOString().slice(0, 10);
+  const businessDate = formatLocalDateInTimezone(tz);
   const id = newId('shf');
 
   await db

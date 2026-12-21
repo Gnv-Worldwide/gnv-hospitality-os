@@ -29,6 +29,7 @@ import {
   Wine,
 } from 'lucide-react';
 import { PortalShell, NavItem } from '@/components/ui/PortalShell';
+import { BrandLoadingScreen } from '@/components/ui/BrandLoadingScreen';
 import { PanelSkeleton } from '@/components/ui/PanelSkeleton';
 import { subscribeRealtimeChannels } from '@/lib/events/realtime-client';
 import {
@@ -419,6 +420,10 @@ function CustomerPortalContent() {
 
   useEffect(() => {
     loadAll();
+  }, [loadAll]);
+
+  useEffect(() => {
+    if (!user) return;
     let rtOpen = false;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     const unsubRealtime = subscribeRealtimeChannels({
@@ -451,7 +456,7 @@ function CustomerPortalContent() {
       if (debounceTimer) clearTimeout(debounceTimer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [loadAll, refreshLiveStatus]);
+  }, [user, refreshLiveStatus]);
 
   const navItems: NavItem[] = [
     { id: 'home', label: 'Home', icon: <Home className="w-4 h-4" /> },
@@ -678,6 +683,15 @@ function CustomerPortalContent() {
       </div>
     );
   };
+
+  if (!user) {
+    return (
+      <BrandLoadingScreen
+        label="Loading Hospitality Marketplace..."
+        sublabel="Powered by HOSPITALITY OS"
+      />
+    );
+  }
 
   return (
     <PortalShell

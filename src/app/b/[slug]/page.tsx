@@ -185,8 +185,12 @@ function PublicBusinessContent() {
   }, [loadBusiness]);
 
   useEffect(() => {
-    fetch('/api/customer/profile')
+    fetch('/api/auth/me')
       .then((r) => (r.ok ? r.json() : null))
+      .then((meJson) => {
+        if (!meJson?.user || meJson.user.portalType !== 'customer') return null;
+        return fetch('/api/customer/profile').then((r) => (r.ok ? r.json() : null));
+      })
       .then((pJson) => {
         if (!pJson?.user) return;
         const c = pJson.customer || {};
@@ -305,7 +309,7 @@ function PublicBusinessContent() {
         }),
       });
       const json = await res.json();
-      if (res.status === 401 || res.status === 403) {
+      if (res.status === 401) {
         router.push(`/login?next=/b/${slug}`);
         return;
       }

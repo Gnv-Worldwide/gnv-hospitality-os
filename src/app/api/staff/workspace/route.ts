@@ -72,8 +72,8 @@ export async function GET(req: NextRequest) {
         )
         .get(session.businessId),
       db
-        .prepare(`SELECT id, name, code, closing_time, timezone FROM branches WHERE id = ?`)
-        .get(branchId),
+        .prepare(`SELECT id, name, code, closing_time, timezone FROM branches WHERE id = ? AND business_id = ?`)
+        .get(branchId, session.businessId),
       db
         .prepare(
           `SELECT * FROM products WHERE business_id = ? AND department_id = ? AND is_active = 1 ORDER BY product_type ASC, name ASC`

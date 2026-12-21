@@ -4,6 +4,7 @@ import { requireSession } from '@/lib/auth/session';
 import { verifyPaymentWithProvider } from '@/lib/payments/providers';
 import { applyPaymentToFolio } from '@/lib/domain/folios';
 import { createNotification, recordAuditLog } from '@/lib/domain/audit';
+import { sendPaymentConfirmationEmail } from '@/lib/email/transactional-notices';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
@@ -86,9 +87,14 @@ export async function POST(req: NextRequest) {
       folioChargeId = resCharge?.id || null;
     }
 
-    const biz = (await db.prepare(`SELECT currency FROM businesses WHERE id = ?`).get(businessId)) as
-      | { currency?: string }
-      | undefined;
+    const biz = (await db
+      .prepare(
+        `SELECT b.name, b.currency, bp.email AS business_email
+         FROM businesses b
+         LEFT JOIN business_profiles bp ON bp.business_id = b.id
+         WHERE b.id = ?`
+      )
+      .get(businessId)) as { name?: string; currency?: string; business_email?: string } | undefined;
 
     const verification = await verifyPaymentWithProvider(db, {
       businessId,
@@ -158,13 +164,13 @@ export async function POST(req: NextRequest) {
 
       if (orderId) {
         await tx
-          .prepare(`UPDATE orders SET gateway_ref = ?, gateway_provider = ?, updated_at = datetime('now') WHERE id = ?`)
-          .run(verification.providerRef, paymentMethod, orderId);
+          .prepare(`UPDATE orders SET gateway_ref = ?, gateway_provider = ?, updated_at = datetime('now') WHERE id = ? AND business_id = ?`)
+          .run(verification.providerRef, paymentMethod, orderId, businessId);
       }
       if (reservationId) {
         await tx
-          .prepare(`UPDATE reservations SET gateway_ref = ?, updated_at = datetime('now') WHERE id = ?`)
-          .run(verification.providerRef, reservationId);
+          .prepare(`UPDATE reservations SET gateway_ref = ?, updated_at = datetime('now') WHERE id = ? AND business_id = ?`)
+          .run(verification.providerRef, reservationId, businessId);
       }
 
       await createNotification(tx, {
@@ -178,6 +184,18 @@ export async function POST(req: NextRequest) {
       });
 
       return applied;
+    });
+
+    await sendPaymentConfirmationEmail({
+      to: session.email,
+      customerName: session.fullName,
+      businessName: biz?.name || 'HOSPITALITY OS Partner',
+      businessEmail: biz?.business_email || undefined,
+      entityRef,
+      receiptNumber: settled.receiptNumber,
+      amountPaid: expectedAmount,
+      currency: biz?.currency || 'NGN',
+      paymentMethod,
     });
 
     return NextResponse.json({

@@ -1,16 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, nowIso } from '@/lib/db/client';
 import { issueEmailOtp, verifyEmailOtp } from '@/lib/auth/otp';
-import { createUserSession, SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { createUserSession, SESSION_COOKIE_NAME, sessionCookieOptions } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { syncBusinessEmailDirectory } from '@/lib/email/centre';
-import { checkRateLimit } from '@/lib/utils/rate-limit';
+import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get('x-forwarded-for') || 'local';
-    if (!checkRateLimit(`verify-email:${ip}`, 25, 60_000).allowed) {
+    const ip = req.headers.get('x-forwarded-for')?.split(',').at(-1)?.trim() || 'unknown';
+    if (!(await checkRequestRateLimit(req, 'verify-email', 25, 60_000)).allowed) {
       return NextResponse.json({ error: 'Too many requests. Please try again in a minute.' }, { status: 429 });
     }
 
@@ -119,7 +119,17 @@ export async function POST(req: NextRequest) {
         : '/manager';
 
     const requestedNext = body.next ? String(body.next) : '';
-    const safeNext = requestedNext.startsWith('/') ? requestedNext : defaultRedirect;
+    let safeNext = defaultRedirect;
+    if (requestedNext.startsWith('/') && !requestedNext.startsWith('//')) {
+      try {
+        const destination = new URL(requestedNext, req.nextUrl.origin);
+        if (destination.origin === req.nextUrl.origin) {
+          safeNext = `${destination.pathname}${destination.search}${destination.hash}`;
+        }
+      } catch {
+        safeNext = defaultRedirect;
+      }
+    }
 
     const res = NextResponse.json({
       ok: true,
@@ -127,12 +137,7 @@ export async function POST(req: NextRequest) {
       emailVerified: true,
       redirectTo: safeNext,
     });
-    res.cookies.set(SESSION_COOKIE_NAME, session.signedCookie, {
-      httpOnly: true,
-      sameSite: 'lax',
-      path: '/',
-      maxAge: 72 * 3600,
-    });
+    res.cookies.set(SESSION_COOKIE_NAME, session.signedCookie, sessionCookieOptions(req));
     return res;
   } catch (err) {
     return handleApiError(err);

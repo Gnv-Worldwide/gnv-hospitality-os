@@ -389,10 +389,11 @@ async function ensurePgReady(pool: Pool): Promise<void> {
            (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_orders_biz_client_tx_unique') AS integrity_cnt,
            (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_sync_receipts_client_tx_entity') AS reg_stage_cnt,
            (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_deliveries_biz_status') AS deliv_cnt,
-           (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_hr_payroll_runs_biz') AS ent_013_cnt`
+           (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_hr_payroll_runs_biz') AS ent_013_cnt,
+           (SELECT COUNT(*) FROM pg_policies WHERE schemaname = 'public' AND tablename = 'folio_charges' AND policyname = 'tenant_isolation_folio_charges') AS rls_014_cnt`
       );
-      const row = meta.rows[0] as { table_cnt: number; col_cnt: number; rls_cnt: number; perf_idx_cnt: number; integrity_cnt: number; reg_stage_cnt: number; deliv_cnt: number; ent_013_cnt: number };
-      if (row && Number(row.table_cnt) >= 6 && Number(row.col_cnt) >= 1 && Number(row.rls_cnt) >= 1 && Number(row.perf_idx_cnt) >= 1 && Number(row.integrity_cnt) >= 1 && Number(row.reg_stage_cnt) >= 1 && Number(row.deliv_cnt) >= 1 && Number(row.ent_013_cnt) >= 1) {
+      const row = meta.rows[0] as { table_cnt: number; col_cnt: number; rls_cnt: number; perf_idx_cnt: number; integrity_cnt: number; reg_stage_cnt: number; deliv_cnt: number; ent_013_cnt: number; rls_014_cnt: number };
+      if (row && Number(row.table_cnt) >= 6 && Number(row.col_cnt) >= 1 && Number(row.rls_cnt) >= 1 && Number(row.perf_idx_cnt) >= 1 && Number(row.integrity_cnt) >= 1 && Number(row.reg_stage_cnt) >= 1 && Number(row.deliv_cnt) >= 1 && Number(row.ent_013_cnt) >= 1 && Number(row.rls_014_cnt) >= 1) {
         return;
       }
 
@@ -436,6 +437,7 @@ async function ensurePgReady(pool: Pool): Promise<void> {
         if (!row || Number(row.reg_stage_cnt) === 0) await runPgMigrationFile(ddlPool, '011_registration_idempotency_and_status.sql');
         if (!row || Number(row.deliv_cnt) === 0) await runPgMigrationFile(ddlPool, '012_delivery_riders_eta_tracking.sql');
         if (!row || Number(row.ent_013_cnt) === 0) await runPgMigrationFile(ddlPool, '013_enterprise_hr_housekeeping_procurement_support.sql');
+        if (!row || Number(row.rls_014_cnt) === 0) await runPgMigrationFile(ddlPool, '015_rls_complete_and_folio_charges_fix.sql');
       } finally {
         if (useDirectForDdl) {
           await ddlPool.end().catch(() => {});

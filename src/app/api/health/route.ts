@@ -1,13 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
 import { evaluateProductionReadiness } from '@/lib/config/production-readiness';
-import { runAutoShiftClosingSweep } from '@/lib/domain/shifts';
 
-export async function GET(req: NextRequest) {
+export async function GET(_req: NextRequest) {
   const db = await getDb();
   await db.prepare('SELECT 1 AS ok').get();
-  const runSweep = req.nextUrl.searchParams.get('sweep') === '1';
-  const autoClosed = runSweep ? await runAutoShiftClosingSweep(db) : 0;
   const readiness = evaluateProductionReadiness();
 
   return NextResponse.json(
@@ -16,7 +13,7 @@ export async function GET(req: NextRequest) {
       dialect: db.dialect,
       service: 'HOSPITALITY OS',
       timestamp: new Date().toISOString(),
-      autoClosedShifts: autoClosed,
+      autoClosedShifts: 0,
       productionReadiness: {
         verdict: readiness.verdict,
         readyForProductionLaunch: readiness.readyForProductionLaunch,

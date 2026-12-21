@@ -1,15 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, withTransaction } from '@/lib/db/client';
 import { hashPassword } from '@/lib/auth/crypto';
-import { createUserSession, SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { createUserSession, SESSION_COOKIE_NAME, sessionCookieOptions } from '@/lib/auth/session';
 import { normalizePhone } from '@/lib/domain/customers';
-import { checkRateLimit } from '@/lib/utils/rate-limit';
+import { isPlaceholderPublicSignupEmail } from '@/lib/auth/identity-validation';
+import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get('x-forwarded-for') || 'local';
-    if (!checkRateLimit(`reg:${ip}`, 20, 60_000).allowed) {
+    const ip = req.headers.get('x-forwarded-for')?.split(',').at(-1)?.trim() || 'unknown';
+    if (!(await checkRequestRateLimit(req, 'customer-register', 20, 60_000)).allowed) {
       return NextResponse.json({ error: 'Too many requests' }, { status: 429 });
     }
 
@@ -24,6 +25,12 @@ export async function POST(req: NextRequest) {
         { error: 'Full name, valid email, and password (min 6 characters) are required.' },
         { status: 400 }
       );
+    }
+    if (
+      (process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production') &&
+      isPlaceholderPublicSignupEmail(email)
+    ) {
+      return NextResponse.json({ error: 'Please use a valid email address.' }, { status: 400 });
     }
 
     const db = await getDb();
@@ -59,12 +66,7 @@ export async function POST(req: NextRequest) {
       },
       { status: 201 }
     );
-    res.cookies.set(SESSION_COOKIE_NAME, session.signedCookie, {
-      httpOnly: true,
-      sameSite: 'lax',
-      path: '/',
-      maxAge: 72 * 3600,
-    });
+    res.cookies.set(SESSION_COOKIE_NAME, session.signedCookie, sessionCookieOptions(req));
     return res;
   } catch (err) {
     return handleApiError(err);

@@ -323,11 +323,7 @@ export function CustomerCheckoutPanel({
         }),
       });
       const json = await res.json();
-      if (res.status === 401 || res.status === 403) {
-        if (res.status === 403 && json.error?.toLowerCase().includes('room')) {
-          setError(json.error);
-          return;
-        }
+      if (res.status === 401) {
         router.push(`/login?next=/customer?tab=cart`);
         return;
       }

@@ -92,7 +92,6 @@ END $$;
 DROP POLICY IF EXISTS tenant_isolation_payment_configs ON payment_provider_configs;
 DROP POLICY IF EXISTS tenant_isolation_bank_accounts ON business_bank_accounts;
 DROP POLICY IF EXISTS tenant_isolation_folios ON customer_folios;
-DROP POLICY IF EXISTS tenant_isolation_folio_charges ON folio_charges;
 
 -- Customers table: tenant-scoped walk-ins (business_id IS NOT NULL) stay isolated to that business,
 -- while global registered customer accounts (business_id IS NULL) remain resolvable.

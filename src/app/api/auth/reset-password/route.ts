@@ -3,13 +3,13 @@ import { getDb, nowIso } from '@/lib/db/client';
 import { hashPassword } from '@/lib/auth/crypto';
 import { issueEmailOtp, verifyEmailOtp } from '@/lib/auth/otp';
 import { recordAuditLog } from '@/lib/domain/audit';
-import { checkRateLimit } from '@/lib/utils/rate-limit';
+import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get('x-forwarded-for') || 'local';
-    if (!checkRateLimit(`reset:${ip}`, 20, 60_000).allowed) {
+    const ip = req.headers.get('x-forwarded-for')?.split(',').at(-1)?.trim() || 'unknown';
+    if (!(await checkRequestRateLimit(req, 'password-reset', 20, 60_000)).allowed) {
       return NextResponse.json({ error: 'Too many requests. Please wait a minute.' }, { status: 429 });
     }
 

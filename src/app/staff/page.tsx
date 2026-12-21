@@ -175,14 +175,25 @@ export default function StaffPortalPage() {
 
   const loadWorkspace = useCallback(async () => {
     try {
+      const meRes = await fetch('/api/auth/me');
+      const meJson = meRes.ok ? await meRes.json() : { user: null };
+      if (!meJson.user) {
+        await clearSensitiveOfflineCache();
+        router.push('/staff/login?next=/staff');
+        return;
+      }
       const qs = selectedDeptId ? `?departmentId=${encodeURIComponent(selectedDeptId)}` : '';
       const [res, menuRes] = await Promise.all([
         fetch(`/api/staff/workspace${qs}`),
         fetch(`/api/staff/menu${qs}`),
       ]);
-      if (res.status === 401 || res.status === 403) {
+      if (res.status === 401) {
         await clearSensitiveOfflineCache();
-        router.push('/staff/login');
+        router.push('/staff/login?next=/staff');
+        return;
+      }
+      if (res.status === 403) {
+        setFeedback('Your account does not have permission to access this staff workspace.');
         return;
       }
       if (!res.ok) return;
@@ -208,8 +219,14 @@ export default function StaffPortalPage() {
     }
   }, [router, selectedDeptId, stockForm.productId]);
 
+  const hasWorkspace = Boolean(workspace);
+
   useEffect(() => {
     loadWorkspace();
+  }, [loadWorkspace]);
+
+  useEffect(() => {
+    if (!hasWorkspace) return;
     let sseOpen = false;
     let rtOpen = false;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -265,7 +282,7 @@ export default function StaffPortalPage() {
       if (debounceTimer) clearTimeout(debounceTimer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [loadWorkspace, selectedDeptId]);
+  }, [hasWorkspace, loadWorkspace, selectedDeptId]);
 
   if (!workspace) {
     return (

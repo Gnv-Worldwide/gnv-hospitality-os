@@ -320,7 +320,7 @@ export async function PATCH(
                date_of_birth = COALESCE(?, date_of_birth),
                gender = COALESCE(?, gender),
                updated_at = datetime('now')
-             WHERE id = ?`
+             WHERE id = ? AND business_id = ?`
           )
           .run(
             body.fullName !== undefined ? String(body.fullName).trim() : null,
@@ -334,7 +334,8 @@ export async function PATCH(
             body.nationality !== undefined ? String(body.nationality).trim() : null,
             body.dateOfBirth !== undefined ? String(body.dateOfBirth).trim() : null,
             body.gender !== undefined ? String(body.gender).trim() : null,
-            String(existing.customer_id)
+            String(existing.customer_id),
+            session.businessId
           );
       }
 

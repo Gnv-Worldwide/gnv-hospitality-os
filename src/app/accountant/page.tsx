@@ -95,14 +95,25 @@ export default function AccountantPortalPage() {
 
   const loadDashboard = useCallback(async () => {
     try {
+      const meRes = await fetch('/api/auth/me');
+      const meJson = meRes.ok ? await meRes.json() : { user: null };
+      if (!meJson.user) {
+        await clearSensitiveOfflineCache();
+        router.push('/staff/login?next=/accountant');
+        return;
+      }
       const qs = new URLSearchParams();
       Object.entries(filters).forEach(([k, v]) => {
         if (v) qs.set(k, v);
       });
       const res = await fetch(`/api/accountant/dashboard?${qs.toString()}`);
-      if (res.status === 401 || res.status === 403) {
+      if (res.status === 401) {
         await clearSensitiveOfflineCache();
-        router.push('/staff/login');
+        router.push('/staff/login?next=/accountant');
+        return;
+      }
+      if (res.status === 403) {
+        setLiveBanner('Your account does not have permission to access the accountant workspace.');
         return;
       }
       if (res.ok) {
@@ -116,12 +127,15 @@ export default function AccountantPortalPage() {
     }
   }, [filters, router]);
 
+  const hasDashboardData = Boolean(data);
+
   useEffect(() => {
     loadDashboard();
   }, [loadDashboard]);
 
-  // Real-Time Supabase Broadcast + local SSE fallback + visibility-aware polling ONLY when disconnected
+  // Real-Time Supabase Broadcast + local SSE fallback + visibility-aware polling ONLY once authenticated
   useEffect(() => {
+    if (!hasDashboardData) return;
     let sseOpen = false;
     let rtOpen = false;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -187,7 +201,7 @@ export default function AccountantPortalPage() {
       if (debounceTimer) clearTimeout(debounceTimer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [loadDashboard]);
+  }, [hasDashboardData, loadDashboard]);
 
   const openFolioCollector = async (folioId: string) => {
     setSelectedFolioId(folioId);

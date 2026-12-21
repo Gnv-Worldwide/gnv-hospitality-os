@@ -45,8 +45,8 @@ const DEFAULT_PLATFORM_SETTINGS: PlatformBankConfig = {
   swiftCode: process.env.GNV_BANK_SWIFT_CODE || 'UNAFNGLA',
   instructions:
     'Transfer the exact annual invoice total to GNV WORLDWIDE LIMITED (UBA: 1032106454 • SWIFT: UNAFNGLA) and include your Payment Reference. Submit your transfer details below for Super Admin verification.',
-  supportEmail: process.env.GNV_SUPPORT_EMAIL || 'billing@gnvworldwide.com',
-  supportPhone: process.env.GNV_SUPPORT_PHONE || '+234 800 GNV CARE',
+  supportEmail: process.env.EMAIL_SUPPORT || process.env.GNV_SUPPORT_EMAIL || 'support@hospitalityos.ng',
+  supportPhone: process.env.GNV_SUPPORT_PHONE || '+234 9100788490',
   defaultGraceDays: 7,
 };
 
@@ -714,6 +714,7 @@ export async function activateOrRenewSubscriptionFromVerifiedPayment(
     provider: 'paystack' | 'bank_transfer' | 'manual_comp';
     providerRef: string;
     paidAmount: number;
+    paidCurrency?: string;
     verifiedByUserId?: string | null;
     verifiedByName: string;
   }
@@ -731,10 +732,29 @@ export async function activateOrRenewSubscriptionFromVerifiedPayment(
     };
   }
 
+  const payment = (await tx
+    .prepare(`SELECT * FROM subscription_payments WHERE id = ?`)
+    .get(params.paymentId)) as Record<string, unknown> | undefined;
+  if (
+    !payment ||
+    String(payment.invoice_id) !== String(invoice.id) ||
+    String(payment.business_id) !== String(invoice.business_id) ||
+    String(payment.payment_ref) !== params.paymentRef ||
+    String(payment.provider) !== params.provider
+  ) {
+    throw new DomainError('Subscription payment ownership or reference mismatch.', 400, 'PAYMENT_OWNERSHIP_MISMATCH');
+  }
+
   const expectedAmount = Number(invoice.total_amount || 0);
-  if (params.paidAmount + 0.01 < expectedAmount) {
+  if (
+    !Number.isFinite(expectedAmount) ||
+    expectedAmount <= 0 ||
+    !Number.isFinite(params.paidAmount) ||
+    Math.abs(params.paidAmount - expectedAmount) > 0.01 ||
+    Math.abs(Number(payment.amount) - expectedAmount) > 0.01
+  ) {
     throw new DomainError(
-      `Verified amount (${params.paidAmount}) is below invoice total (${expectedAmount}).`,
+      `Verified amount does not match the subscription invoice total (${expectedAmount}).`,
       400,
       'AMOUNT_MISMATCH'
     );
@@ -743,6 +763,17 @@ export async function activateOrRenewSubscriptionFromVerifiedPayment(
   const businessId = String(invoice.business_id);
   const plan = await getSubscriptionPlanByCodeOrId(tx, String(invoice.plan_id));
   if (!plan) throw new DomainError('Subscription plan record not found.', 404);
+  const invoiceCurrency = String(invoice.currency || '').trim().toUpperCase();
+  const paymentCurrency = String(payment.currency || '').trim().toUpperCase();
+  const planCurrency = String(plan.currency || '').trim().toUpperCase();
+  if (
+    !invoiceCurrency ||
+    invoiceCurrency !== paymentCurrency ||
+    invoiceCurrency !== planCurrency ||
+    (params.paidCurrency && invoiceCurrency !== params.paidCurrency.trim().toUpperCase())
+  ) {
+    throw new DomainError('Subscription payment currency does not match its invoice and plan.', 400, 'CURRENCY_MISMATCH');
+  }
 
   const sub = (await tx
     .prepare(`SELECT * FROM subscriptions WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`)
@@ -1012,7 +1043,7 @@ export async function initiateGnvSubscriptionGatewayPayment(
           mode,
           connection_status: 'verified',
           merchant_name: 'GNV Worldwide',
-          merchant_email: 'billing@gnvworldwide.com',
+          merchant_email: process.env.EMAIL_ADMIN || 'admin@hospitalityos.ng',
           merchant_id: 'GNV-PLATFORM',
           supports_virtual_accounts: 0,
         }
@@ -1102,7 +1133,7 @@ export async function verifyGnvSubscriptionGatewayPayment(
           mode,
           connection_status: 'verified',
           merchant_name: 'GNV Worldwide',
-          merchant_email: 'billing@gnvworldwide.com',
+          merchant_email: process.env.EMAIL_ADMIN || 'admin@hospitalityos.ng',
           merchant_id: 'GNV-PLATFORM',
           supports_virtual_accounts: 0,
         }

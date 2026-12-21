@@ -1,13 +1,24 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { Suspense, useState } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { ShieldCheck, Lock, Mail } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
 
-export default function StaffLoginPage() {
+function safeInternalNextPath(raw: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\') || trimmed.includes('\r') || trimmed.includes('\n')) {
+    return null;
+  }
+  return trimmed;
+}
+
+function StaffLoginForm() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const nextUrl = safeInternalNextPath(searchParams.get('next'));
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
@@ -33,7 +44,7 @@ export default function StaffLoginPage() {
         setError(data.error || 'Authentication failed');
         return;
       }
-      router.push(data.redirectTo || '/staff');
+      router.push(nextUrl || data.redirectTo || '/staff');
     } finally {
       setLoading(false);
     }
@@ -127,5 +138,13 @@ export default function StaffLoginPage() {
         </div>
       </div>
     </div>
+  );
+}
+
+export default function StaffLoginPage() {
+  return (
+    <Suspense fallback={<div className="min-h-screen bg-[var(--bg-app)]" />}>
+      <StaffLoginForm />
+    </Suspense>
   );
 }

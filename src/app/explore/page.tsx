@@ -1,6 +1,7 @@
 import React from 'react';
 import Link from 'next/link';
 import { BusinessDirectory } from '@/components/public/BusinessDirectory';
+import { SiteFooter } from '@/components/public/SiteFooter';
 import { BrandLogo } from '@/components/ui/BrandLogo';
 import { queryPublicBusinesses, type PublicBusinessListing } from '@/lib/domain/public-directory';
 
@@ -38,6 +39,7 @@ export default async function ExplorePage() {
         </div>
         <BusinessDirectory initialBusinesses={initialBusinesses} />
       </main>
+      <SiteFooter />
     </div>
   );
 }
