@@ -1,10 +1,11 @@
 'use client';
 
-import React, { Suspense, useState } from 'react';
+import React, { Suspense, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Lock, Mail } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
+import { PasswordInput } from '@/components/ui/PasswordInput';
 
 function safeInternalNextPath(raw: string | null): string | null {
   if (!raw) return null;
@@ -20,16 +21,27 @@ function LoginForm() {
   const searchParams = useSearchParams();
   const nextUrl = safeInternalNextPath(searchParams.get('next'));
   const resetSuccess = searchParams.get('reset') === '1';
+  const resetEmailParam = (searchParams.get('email') || '').trim().toLowerCase();
 
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(resetEmailParam);
+  const [emailLockedToReset, setEmailLockedToReset] = useState(Boolean(resetSuccess && resetEmailParam));
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [unverifiedEmail, setUnverifiedEmail] = useState('');
   const [resendingOtp, setResendingOtp] = useState(false);
   const [loading, setLoading] = useState(false);
 
+  useEffect(() => {
+    if (resetSuccess && resetEmailParam) {
+      setEmail(resetEmailParam);
+      setEmailLockedToReset(true);
+    }
+  }, [resetSuccess, resetEmailParam]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanEmail = email.trim().toLowerCase();
+    setEmail(cleanEmail);
     setError('');
     setUnverifiedEmail('');
     setLoading(true);
@@ -37,7 +49,7 @@ function LoginForm() {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password }),
+        body: JSON.stringify({ email: cleanEmail, password }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -87,7 +99,9 @@ function LoginForm() {
 
         {resetSuccess && (
           <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-400">
-            Password updated successfully. Please sign in with your new password.
+            {resetEmailParam
+              ? `Password updated successfully for ${resetEmailParam}. Please sign in with your new password.`
+              : 'Password updated successfully. Please sign in with your new password.'}
           </div>
         )}
 
@@ -109,16 +123,34 @@ function LoginForm() {
 
         <form onSubmit={handleSubmit} className="space-y-4 text-sm">
           <div>
-            <label className="block text-xs text-[var(--text-secondary)] mb-1">Email Address</label>
+            <div className="flex justify-between items-center mb-1">
+              <label className="text-xs text-[var(--text-secondary)]">Email Address</label>
+              {emailLockedToReset && (
+                <button
+                  type="button"
+                  onClick={() => setEmailLockedToReset(false)}
+                  className="text-xs text-sky-400 hover:underline"
+                >
+                  Use another email
+                </button>
+              )}
+            </div>
             <div className="relative">
               <Mail className="w-4 h-4 text-[var(--text-secondary)] absolute left-3 top-3" />
               <input
                 type="email"
+                name="email"
                 required
+                readOnly={emailLockedToReset}
+                autoComplete={emailLockedToReset ? 'off' : 'username'}
+                autoCapitalize="none"
+                spellCheck={false}
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@example.com"
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] pl-9 pr-3 py-2.5"
+                className={`w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] pl-9 pr-3 py-2.5 ${
+                  emailLockedToReset ? 'opacity-90 cursor-not-allowed' : ''
+                }`}
               />
             </div>
           </div>
@@ -130,17 +162,15 @@ function LoginForm() {
                 Forgot password?
               </Link>
             </div>
-            <div className="relative">
-              <Lock className="w-4 h-4 text-[var(--text-secondary)] absolute left-3 top-3" />
-              <input
-                type="password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••"
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] pl-9 pr-3 py-2.5"
-              />
-            </div>
+            <PasswordInput
+              name="password"
+              required
+              autoComplete={resetSuccess ? 'new-password' : 'current-password'}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="••••••••"
+              leadingIcon={<Lock className="w-4 h-4 text-[var(--text-secondary)]" />}
+            />
           </div>
 
           <button

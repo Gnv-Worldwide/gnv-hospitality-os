@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { KeyRound, RefreshCw } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
+import { PasswordInput } from '@/components/ui/PasswordInput';
 
 export default function ForgotPasswordPage() {
   const router = useRouter();
@@ -28,6 +29,8 @@ export default function ForgotPasswordPage() {
 
   const handleRequest = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanEmail = email.trim().toLowerCase();
+    setEmail(cleanEmail);
     setError('');
     setMessage('');
     setLoading(true);
@@ -35,7 +38,7 @@ export default function ForgotPasswordPage() {
       const res = await fetch('/api/auth/reset-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'request', email }),
+        body: JSON.stringify({ action: 'request', email: cleanEmail }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -51,7 +54,8 @@ export default function ForgotPasswordPage() {
   };
 
   const handleResend = async () => {
-    if (!email || cooldown > 0 || loading) return;
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || cooldown > 0 || loading) return;
     setError('');
     setMessage('');
     setLoading(true);
@@ -59,7 +63,7 @@ export default function ForgotPasswordPage() {
       const res = await fetch('/api/auth/reset-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'resend', email }),
+        body: JSON.stringify({ action: 'resend', email: cleanEmail }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -75,6 +79,8 @@ export default function ForgotPasswordPage() {
 
   const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanEmail = email.trim().toLowerCase();
+    setEmail(cleanEmail);
     setError('');
     setMessage('');
     if (newPassword !== confirmPassword) {
@@ -86,14 +92,20 @@ export default function ForgotPasswordPage() {
       const res = await fetch('/api/auth/reset-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'confirm', email, code, newPassword, confirmPassword }),
+        body: JSON.stringify({
+          action: 'confirm',
+          email: cleanEmail,
+          code: code.trim(),
+          newPassword,
+          confirmPassword,
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || 'Password reset failed');
         return;
       }
-      router.push('/login?reset=1');
+      router.push(`/login?reset=1&email=${encodeURIComponent(cleanEmail)}`);
     } finally {
       setLoading(false);
     }
@@ -137,7 +149,11 @@ export default function ForgotPasswordPage() {
               <label className="block text-xs text-[var(--text-secondary)] mb-1">Registered Email</label>
               <input
                 type="email"
+                name="email"
                 required
+                autoComplete="username"
+                autoCapitalize="none"
+                spellCheck={false}
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@hotel.com"
@@ -170,24 +186,24 @@ export default function ForgotPasswordPage() {
             </div>
             <div>
               <label className="block text-xs text-[var(--text-secondary)] mb-1">New Password (min 6 chars)</label>
-              <input
-                type="password"
+              <PasswordInput
+                name="newPassword"
                 required
                 minLength={6}
+                autoComplete="new-password"
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2.5"
               />
             </div>
             <div>
               <label className="block text-xs text-[var(--text-secondary)] mb-1">Confirm New Password</label>
-              <input
-                type="password"
+              <PasswordInput
+                name="confirmPassword"
                 required
                 minLength={6}
+                autoComplete="new-password"
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2.5"
               />
             </div>
             <button

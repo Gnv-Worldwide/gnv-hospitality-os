@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { ShieldCheck, Lock, Mail } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
+import { PasswordInput } from '@/components/ui/PasswordInput';
 
 function safeInternalNextPath(raw: string | null): string | null {
   if (!raw) return null;
@@ -27,6 +28,8 @@ function StaffLoginForm() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanEmail = email.trim().toLowerCase();
+    setEmail(cleanEmail);
     setError('');
     setUnverifiedEmail('');
     setLoading(true);
@@ -34,7 +37,7 @@ function StaffLoginForm() {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password, portal: 'staff' }),
+        body: JSON.stringify({ email: cleanEmail, password, portal: 'staff' }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -95,7 +98,11 @@ function StaffLoginForm() {
               <Mail className="w-4 h-4 text-[var(--text-secondary)] absolute left-3 top-3" />
               <input
                 type="email"
+                name="email"
                 required
+                autoComplete="username"
+                autoCapitalize="none"
+                spellCheck={false}
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="employee@property.com"
@@ -106,17 +113,15 @@ function StaffLoginForm() {
 
           <div>
             <label className="block text-xs text-[var(--text-secondary)] mb-1">Password</label>
-            <div className="relative">
-              <Lock className="w-4 h-4 text-[var(--text-secondary)] absolute left-3 top-3" />
-              <input
-                type="password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••"
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] pl-9 pr-3 py-2.5"
-              />
-            </div>
+            <PasswordInput
+              name="password"
+              required
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="••••••••"
+              leadingIcon={<Lock className="w-4 h-4 text-[var(--text-secondary)]" />}
+            />
           </div>
 
           <button

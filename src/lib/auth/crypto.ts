@@ -141,26 +141,34 @@ export function maskSecret(plaintext: string | null | undefined): string {
   return `${plaintext.slice(0, 6)}••••••${plaintext.slice(-4)}`;
 }
 
-export function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
+function deriveScryptHash(password: string, salt: string): Buffer {
   try {
-    const derived = crypto.scryptSync(password, salt, 64, { maxmem: 64 * 1024 * 1024 }).toString('hex');
-    return `${salt}:${derived}`;
+    return crypto.scryptSync(password, salt, 64, { maxmem: 64 * 1024 * 1024 });
   } catch {
-    const derived = crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1, maxmem: 128 * 1024 * 1024 }).toString('hex');
-    return `${salt}:${derived}`;
+    return crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1, maxmem: 128 * 1024 * 1024 });
   }
 }
 
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = deriveScryptHash(password, salt).toString('hex');
+  return `${salt}:${derived}`;
+}
+
 export function verifyPassword(password: string, storedHash: string): boolean {
+  if (!storedHash || typeof storedHash !== 'string') return false;
   const parts = storedHash.split(':');
   if (parts.length !== 2) return false;
   const [salt, expectedHex] = parts;
   if (!salt || !expectedHex) return false;
-  const derived = crypto.scryptSync(password, salt, 64, { maxmem: 64 * 1024 * 1024 });
-  const expectedBuf = Buffer.from(expectedHex, 'hex');
-  if (derived.length !== expectedBuf.length) return false;
-  return crypto.timingSafeEqual(derived, expectedBuf);
+  try {
+    const derived = deriveScryptHash(password, salt);
+    const expectedBuf = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(derived, expectedBuf);
+  } catch {
+    return false;
+  }
 }
 
 export function generateToken(bytes = 32): string {

@@ -7,15 +7,22 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 const TEST_DB_PATH = path.join(os.tmpdir(), `gnv-email-otp-${Date.now()}.db`);
 process.env.HOSPITALITY_DB_PATH = TEST_DB_PATH;
 
-import { closeDbForTest, getDb } from '@/lib/db/client';
+import { closeDbForTest, getDb, newId } from '@/lib/db/client';
+import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
+import { hashPassword, verifyPassword } from '@/lib/auth/crypto';
 import { setOtpTestObserver, hashOtpCode } from '@/lib/auth/otp';
 import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
+import { POST as authRegisterRoute } from '@/app/api/auth/register/route';
 import { POST as verifyEmailRoute } from '@/app/api/auth/verify-email/route';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
 import { GET as authMeRoute } from '@/app/api/auth/me/route';
 import { POST as resetPasswordRoute } from '@/app/api/auth/reset-password/route';
 import { GET as managerOverviewRoute } from '@/app/api/manager/overview/route';
+import { POST as managerEmpPost } from '@/app/api/manager/employees/route';
+import { GET as superAdminOverviewRoute } from '@/app/api/super-admin/overview/route';
+import { GET as superAdminHealthRoute } from '@/app/api/super-admin/health/route';
+import { GET as staffWorkspaceRoute } from '@/app/api/staff/workspace/route';
 
 function makeJsonReq(url: string, method: string, body?: unknown, cookie?: string) {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
@@ -254,5 +261,174 @@ describe('Email 6-Digit OTP Verification (Business Registration & Forgot Passwor
     );
     expect(expRes.status).toBe(400);
     expect((await expRes.json()).code).toBe('OTP_EXPIRED');
+  });
+
+  it('3. Super Admin password reset via OTP updates hash cleanly and allows immediate sign-in and dashboard access', async () => {
+    const db = await getDb();
+    await ensureGnvPlatformBaseline(db);
+
+    const saEmail = 'superadmin@gnvworldwide.com';
+    const nextSaPassword = 'ResetSuperAdmin#2027!';
+
+    // Verify verifyPassword safely handles malformed hashes without throwing
+    expect(verifyPassword('anything', 'invalid-hash')).toBe(false);
+    expect(verifyPassword('anything', '')).toBe(false);
+
+    // Step 1: Request reset OTP with whitespace/mixed-case input to verify trimming & normalization
+    const reqRes = await resetPasswordRoute(
+      makeJsonReq('http://localhost/api/auth/reset-password', 'POST', {
+        action: 'request',
+        email: '  SuperAdmin@gnvworldwide.com  ',
+      })
+    );
+    expect(reqRes.status).toBe(200);
+    const saOtp = capturedOtps[capturedOtps.length - 1]!;
+    expect(saOtp.email).toBe(saEmail);
+    expect(saOtp.purpose).toBe('reset_password');
+
+    // Step 2: Confirm OTP + set new Super Admin password
+    const confirmRes = await resetPasswordRoute(
+      makeJsonReq('http://localhost/api/auth/reset-password', 'POST', {
+        action: 'confirm',
+        email: '  SuperAdmin@gnvworldwide.com  ',
+        code: saOtp.code,
+        newPassword: nextSaPassword,
+        confirmPassword: nextSaPassword,
+      })
+    );
+    expect(confirmRes.status).toBe(200);
+
+    // Step 3: Old seeded password must fail immediately after reset
+    const oldLoginRes = await loginRoute(
+      makeJsonReq('http://localhost/api/auth/login', 'POST', {
+        email: saEmail,
+        password: process.env.TEST_PLATFORM_ADMIN_PASSWORD || 'GnvSuperAdmin2027!',
+      })
+    );
+    expect(oldLoginRes.status).toBe(401);
+
+    // Step 4: Immediate login with new password + padded/mixed-case email succeeds cleanly
+    const newLoginRes = await loginRoute(
+      makeJsonReq('http://localhost/api/auth/login', 'POST', {
+        email: '  SuperAdmin@gnvworldwide.com ',
+        password: nextSaPassword,
+      })
+    );
+    expect(newLoginRes.status).toBe(200);
+    const loginJson = await newLoginRes.json();
+    expect(loginJson.redirectTo).toBe('/super-admin');
+    expect(loginJson.user.portalType).toBe('platform_admin');
+    expect(loginJson.user.platformRole).toBe('super_admin');
+
+    const saCookie = newLoginRes.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    expect(saCookie).toBeTruthy();
+
+    // Step 5: Super Admin overview & health endpoints authorize cleanly with new session
+    const [ovRes, healthRes] = await Promise.all([
+      superAdminOverviewRoute(makeJsonReq('http://localhost/api/super-admin/overview', 'GET', undefined, saCookie)),
+      superAdminHealthRoute(makeJsonReq('http://localhost/api/super-admin/health', 'GET', undefined, saCookie)),
+    ]);
+    expect(ovRes.status).toBe(200);
+    expect(healthRes.status).toBe(200);
+  });
+
+  it('4. Staff portal login and ordinary customer login preserve existing permissions and isolation', async () => {
+    const db = await getDb();
+    // Re-authenticate CEO after Test 2 revoked the earlier session during password reset
+    const ceoRelogin = await loginRoute(
+      makeJsonReq('http://localhost/api/auth/login', 'POST', {
+        email: ownerEmail,
+        password: 'NewSecurePassword99!',
+      })
+    );
+    expect(ceoRelogin.status).toBe(200);
+    const ceoCookie = ceoRelogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    expect(ceoCookie).toBeTruthy();
+
+    const ownerEmp = (await db
+      .prepare(`SELECT business_id, branch_id FROM employees WHERE user_id = ? LIMIT 1`)
+      .get(ownerUserId)) as { business_id: string; branch_id: string };
+
+    // Activate business subscription in test DB so CEO can invite a staff member
+    await db
+      .prepare(`UPDATE subscriptions SET status = 'active', expires_at = ? WHERE business_id = ?`)
+      .run(new Date(Date.now() + 30 * 86_400_000).toISOString(), ownerEmp.business_id);
+    await db
+      .prepare(`UPDATE licences SET status = 'active', expires_at = ? WHERE business_id = ?`)
+      .run(new Date(Date.now() + 30 * 86_400_000).toISOString(), ownerEmp.business_id);
+
+    const dept = (await db
+      .prepare(`SELECT id FROM departments WHERE business_id = ? LIMIT 1`)
+      .get(ownerEmp.business_id)) as { id: string };
+
+    const staffEmail = 'waiter.horizon@royalhorizon.test';
+    const staffPassword = 'StaffPassword123!';
+    const createStaffRes = await managerEmpPost(
+      makeJsonReq(
+        'http://localhost/api/manager/employees',
+        'POST',
+        {
+          fullName: 'Tunde Waiter',
+          email: staffEmail,
+          password: staffPassword,
+          role: 'waiter',
+          departmentId: dept.id,
+          branchId: ownerEmp.branch_id,
+        },
+        ceoCookie
+      )
+    );
+    expect(createStaffRes.status).toBe(201);
+
+    // Staff sign-in via staff portal succeeds and grants staff workspace access, not super-admin
+    const staffLoginRes = await loginRoute(
+      makeJsonReq('http://localhost/api/auth/login', 'POST', {
+        email: ` ${staffEmail} `,
+        password: staffPassword,
+        portal: 'staff',
+      })
+    );
+    expect(staffLoginRes.status).toBe(200);
+    const staffJson = await staffLoginRes.json();
+    expect(staffJson.redirectTo).toBe('/staff');
+    const staffCookie = staffLoginRes.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    expect(
+      (await staffWorkspaceRoute(makeJsonReq('http://localhost/api/staff/workspace', 'GET', undefined, staffCookie))).status
+    ).toBe(200);
+    expect(
+      (await superAdminHealthRoute(makeJsonReq('http://localhost/api/super-admin/health', 'GET', undefined, staffCookie))).status
+    ).toBe(403);
+
+    // Customer sign-up + standard login works, and customer is blocked from portal='staff' & super-admin
+    const custEmail = `cust_${newId('u')}@example.com`;
+    const custPassword = 'CustomerPass123!';
+    const custRegRes = await authRegisterRoute(
+      makeJsonReq('http://localhost/api/auth/register', 'POST', {
+        fullName: 'Ada Customer',
+        email: custEmail,
+        phone: '+2348011122233',
+        password: custPassword,
+      })
+    );
+    expect(custRegRes.status).toBe(201);
+
+    const staffBlockedRes = await loginRoute(
+      makeJsonReq('http://localhost/api/auth/login', 'POST', {
+        email: custEmail,
+        password: custPassword,
+        portal: 'staff',
+      })
+    );
+    expect(staffBlockedRes.status).toBe(403);
+
+    const custLoginRes = await loginRoute(
+      makeJsonReq('http://localhost/api/auth/login', 'POST', {
+        email: ` ${custEmail} `,
+        password: custPassword,
+      })
+    );
+    expect(custLoginRes.status).toBe(200);
+    expect((await custLoginRes.json()).redirectTo).toBe('/customer');
+    expect(hashPassword(custPassword).split(':').length).toBe(2);
   });
 });

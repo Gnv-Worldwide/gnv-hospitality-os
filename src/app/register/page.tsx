@@ -4,6 +4,7 @@ import React, { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { BrandLogo } from '@/components/ui/BrandLogo';
+import { PasswordInput } from '@/components/ui/PasswordInput';
 import { OFFICIAL_HOSPITALITY_CONTACT } from '@/lib/config/brand-contact';
 
 export default function CustomerRegisterPage() {
@@ -20,10 +21,11 @@ export default function CustomerRegisterPage() {
     setError('');
     setLoading(true);
     try {
+      const cleanEmail = email.trim().toLowerCase();
       const res = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ fullName, email, phone, password }),
+        body: JSON.stringify({ fullName: fullName.trim(), email: cleanEmail, phone: phone.trim(), password }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -73,7 +75,11 @@ export default function CustomerRegisterPage() {
             <label className="block text-xs text-[var(--text-secondary)] mb-1">Email</label>
             <input
               type="email"
+              name="email"
               required
+              autoComplete="email"
+              autoCapitalize="none"
+              spellCheck={false}
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2.5"
@@ -90,13 +96,13 @@ export default function CustomerRegisterPage() {
           </div>
           <div>
             <label className="block text-xs text-[var(--text-secondary)] mb-1">Password (min 6 chars)</label>
-            <input
-              type="password"
+            <PasswordInput
+              name="password"
               required
               minLength={6}
+              autoComplete="new-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2.5"
             />
           </div>
           <button

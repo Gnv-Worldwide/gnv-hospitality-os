@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Award, Building2, Upload } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
+import { PasswordInput } from '@/components/ui/PasswordInput';
 import { OFFICIAL_HOSPITALITY_CONTACT } from '@/lib/config/brand-contact';
 import { formatMoney } from '@/lib/utils/format';
 
@@ -307,7 +308,16 @@ export default function RegisterBusinessPage() {
               </div>
               <div>
                 <label className="block text-xs text-[var(--text-secondary)] mb-1">Owner Email *</label>
-                <input type="email" required value={form.ownerEmail} onChange={setField('ownerEmail')} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+                <input
+                  type="email"
+                  required
+                  autoComplete="email"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={form.ownerEmail}
+                  onChange={setField('ownerEmail')}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                />
               </div>
               <div>
                 <label className="block text-xs text-[var(--text-secondary)] mb-1">Owner Phone</label>
@@ -315,7 +325,14 @@ export default function RegisterBusinessPage() {
               </div>
               <div>
                 <label className="block text-xs text-[var(--text-secondary)] mb-1">CEO Password (min 6 chars) *</label>
-                <input type="password" required minLength={6} value={form.ownerPassword} onChange={setField('ownerPassword')} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+                <PasswordInput
+                  required
+                  minLength={6}
+                  autoComplete="new-password"
+                  value={form.ownerPassword}
+                  onChange={setField('ownerPassword')}
+                  className="!py-2"
+                />
               </div>
             </div>
           </div>
