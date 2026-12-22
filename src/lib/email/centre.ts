@@ -1166,6 +1166,7 @@ export async function processEmailWebhookEvent(
   input: {
     provider: string;
     eventType: string;
+    externalEventId?: string;
     providerMessageId?: string;
     recipientEmail?: string;
     reason?: string;
@@ -1173,6 +1174,20 @@ export async function processEmailWebhookEvent(
   }
 ) {
   return withTransaction(async (tx) => {
+    const cleanExternalId = input.externalEventId?.trim() || '';
+    const evtId = cleanExternalId
+      ? `ewh_svix_${crypto.createHash('sha256').update(`${input.provider}:${cleanExternalId}`).digest('hex').slice(0, 24)}`
+      : newId('ewh');
+
+    if (cleanExternalId) {
+      const existingBySvix = (await tx
+        .prepare(`SELECT id FROM email_webhook_events WHERE id = ? LIMIT 1`)
+        .get(evtId)) as { id: string } | undefined;
+      if (existingBySvix) {
+        return { evtId: existingBySvix.id, updated: 0, skippedDuplicate: true };
+      }
+    }
+
     if (input.providerMessageId) {
       const existingEvt = (await tx
         .prepare(
@@ -1185,11 +1200,11 @@ export async function processEmailWebhookEvent(
     }
 
     const now = nowIso();
-    const evtId = newId('ewh');
-    await tx
+    const insertRes = await tx
       .prepare(
         `INSERT INTO email_webhook_events (id, provider, event_type, provider_message_id, recipient_email, payload_json, processed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT DO NOTHING`
       )
       .run(
         evtId,
@@ -1200,6 +1215,10 @@ export async function processEmailWebhookEvent(
         JSON.stringify(input.payload || {}),
         now
       );
+
+    if (insertRes.changes === 0) {
+      return { evtId, updated: 0, skippedDuplicate: true };
+    }
 
     if (!input.providerMessageId) {
       return { evtId, updated: 0 };

@@ -324,7 +324,27 @@ describe('HOSPITALITY OS — Final Hardening Verification Suite', () => {
       );
       expect(genericMissing.status).toBe(503);
 
-      // E. Configure real RESEND_WEBHOOK_SECRET -> missing headers, invalid Svix sig, or fallback header bypass all return 401
+      // E. Configure real RESEND_WEBHOOK_SECRET -> missing headers, invalid Svix sig, stale/future replay timestamps, or fallback bypass all return 401
+      const freshTs = String(Math.floor(Date.now() / 1000));
+      const staleTs = String(Math.floor(Date.now() / 1000) - 600);
+      const futureTs = String(Math.floor(Date.now() / 1000) + 600);
+
+      // Malformed / short key (< 16 decoded bytes) fails closed with 503
+      process.env.RESEND_WEBHOOK_SECRET = `whsec_${Buffer.from('too-short').toString('base64')}`;
+      const shortKeyRes = await emailWebhookPost(
+        new NextRequest('http://localhost/api/webhooks/email/resend', {
+          method: 'POST',
+          headers: {
+            'svix-id': 'msg_short',
+            'svix-timestamp': freshTs,
+            'svix-signature': buildSvixSigHeader(process.env.RESEND_WEBHOOK_SECRET, 'msg_short', freshTs, payloadStr),
+          },
+          body: payloadStr,
+        }),
+        { params: Promise.resolve({ provider: 'resend' }) }
+      );
+      expect(shortKeyRes.status).toBe(503);
+
       const rawKey = Buffer.from('super-secret-resend-webhook-key-32bytes').toString('base64');
       process.env.RESEND_WEBHOOK_SECRET = `whsec_${rawKey}`;
       process.env.EMAIL_WEBHOOK_SECRET = 'fallback-shared-secret-value-12345';
@@ -344,7 +364,7 @@ describe('HOSPITALITY OS — Final Hardening Verification Suite', () => {
           method: 'POST',
           headers: {
             'svix-id': 'msg_1',
-            'svix-timestamp': '1700000000',
+            'svix-timestamp': freshTs,
             'svix-signature': 'v1,invalid_hmac_signature',
           },
           body: payloadStr,
@@ -353,6 +373,35 @@ describe('HOSPITALITY OS — Final Hardening Verification Suite', () => {
       );
       expect(badRes.status).toBe(401);
 
+      // Replay protection: validly signed event with expired (>5m) or far-future timestamp MUST return 401
+      const staleRes = await emailWebhookPost(
+        new NextRequest('http://localhost/api/webhooks/email/resend', {
+          method: 'POST',
+          headers: {
+            'svix-id': 'msg_stale',
+            'svix-timestamp': staleTs,
+            'svix-signature': buildSvixSigHeader(process.env.RESEND_WEBHOOK_SECRET, 'msg_stale', staleTs, payloadStr),
+          },
+          body: payloadStr,
+        }),
+        { params: Promise.resolve({ provider: 'resend' }) }
+      );
+      expect(staleRes.status).toBe(401);
+
+      const futureRes = await emailWebhookPost(
+        new NextRequest('http://localhost/api/webhooks/email/resend', {
+          method: 'POST',
+          headers: {
+            'svix-id': 'msg_future',
+            'svix-timestamp': futureTs,
+            'svix-signature': buildSvixSigHeader(process.env.RESEND_WEBHOOK_SECRET, 'msg_future', futureTs, payloadStr),
+          },
+          body: payloadStr,
+        }),
+        { params: Promise.resolve({ provider: 'resend' }) }
+      );
+      expect(futureRes.status).toBe(401);
+
       // Ensure zero events were stored from any rejected requests
       const preEvents = (await db
         .prepare(`SELECT COUNT(*) AS cnt FROM email_webhook_events WHERE provider_message_id = ?`)
@@ -360,13 +409,13 @@ describe('HOSPITALITY OS — Final Hardening Verification Suite', () => {
       expect(preEvents.cnt).toBe(0);
 
       // F. Valid Svix signature processes delivery event and updates log + campaign counters
-      const validSig = buildSvixSigHeader(process.env.RESEND_WEBHOOK_SECRET, 'msg_1', '1700000000', payloadStr);
+      const validSig = buildSvixSigHeader(process.env.RESEND_WEBHOOK_SECRET, 'msg_1', freshTs, payloadStr);
       const firstRes = await emailWebhookPost(
         new NextRequest('http://localhost/api/webhooks/email/resend', {
           method: 'POST',
           headers: {
             'svix-id': 'msg_1',
-            'svix-timestamp': '1700000000',
+            'svix-timestamp': freshTs,
             'svix-signature': validSig,
           },
           body: payloadStr,
@@ -393,7 +442,7 @@ describe('HOSPITALITY OS — Final Hardening Verification Suite', () => {
           method: 'POST',
           headers: {
             'svix-id': 'msg_1',
-            'svix-timestamp': '1700000000',
+            'svix-timestamp': freshTs,
             'svix-signature': validSig,
           },
           body: payloadStr,
@@ -405,6 +454,29 @@ describe('HOSPITALITY OS — Final Hardening Verification Suite', () => {
       expect(dupBody.ok).toBe(true);
       expect(dupBody.skippedDuplicate).toBe(true);
 
+      // Replay of same svix-id even WITHOUT provider_message_id deduplicates by deterministic Svix ID
+      const noMsgIdPayload = JSON.stringify({ type: 'email.sent', data: { to: ['webhook-guest@hotel.test'] } });
+      const noMsgSig = buildSvixSigHeader(process.env.RESEND_WEBHOOK_SECRET, 'msg_svix_only_1', freshTs, noMsgIdPayload);
+      const svixOnly1 = await emailWebhookPost(
+        new NextRequest('http://localhost/api/webhooks/email/resend', {
+          method: 'POST',
+          headers: { 'svix-id': 'msg_svix_only_1', 'svix-timestamp': freshTs, 'svix-signature': noMsgSig },
+          body: noMsgIdPayload,
+        }),
+        { params: Promise.resolve({ provider: 'resend' }) }
+      );
+      expect(svixOnly1.status).toBe(200);
+      const svixOnly2 = await emailWebhookPost(
+        new NextRequest('http://localhost/api/webhooks/email/resend', {
+          method: 'POST',
+          headers: { 'svix-id': 'msg_svix_only_1', 'svix-timestamp': freshTs, 'svix-signature': noMsgSig },
+          body: noMsgIdPayload,
+        }),
+        { params: Promise.resolve({ provider: 'resend' }) }
+      );
+      expect(svixOnly2.status).toBe(200);
+      expect(((await svixOnly2.json()) as { skippedDuplicate?: boolean }).skippedDuplicate).toBe(true);
+
       const eventCount = (await db
         .prepare(`SELECT COUNT(*) AS cnt FROM email_webhook_events WHERE provider_message_id = ?`)
         .get(msgId)) as { cnt: number };
@@ -415,11 +487,11 @@ describe('HOSPITALITY OS — Final Hardening Verification Suite', () => {
         type: 'email.complained',
         data: { email_id: msgId, to: ['webhook-guest@hotel.test'], reason: 'Marked as spam' },
       });
-      const complaintSig = buildSvixSigHeader(process.env.RESEND_WEBHOOK_SECRET, 'msg_2', '1700000001', complaintPayload);
+      const complaintSig = buildSvixSigHeader(process.env.RESEND_WEBHOOK_SECRET, 'msg_2', freshTs, complaintPayload);
       const complaintRes = await emailWebhookPost(
         new NextRequest('http://localhost/api/webhooks/email/resend', {
           method: 'POST',
-          headers: { 'svix-id': 'msg_2', 'svix-timestamp': '1700000001', 'svix-signature': complaintSig },
+          headers: { 'svix-id': 'msg_2', 'svix-timestamp': freshTs, 'svix-signature': complaintSig },
           body: complaintPayload,
         }),
         { params: Promise.resolve({ provider: 'resend' }) }
@@ -436,7 +508,7 @@ describe('HOSPITALITY OS — Final Hardening Verification Suite', () => {
       const dupComplaintRes = await emailWebhookPost(
         new NextRequest('http://localhost/api/webhooks/email/resend', {
           method: 'POST',
-          headers: { 'svix-id': 'msg_2', 'svix-timestamp': '1700000001', 'svix-signature': complaintSig },
+          headers: { 'svix-id': 'msg_2', 'svix-timestamp': freshTs, 'svix-signature': complaintSig },
           body: complaintPayload,
         }),
         { params: Promise.resolve({ provider: 'resend' }) }

@@ -5,6 +5,7 @@ import { processEmailWebhookEvent } from '@/lib/email/centre';
 import { handleApiError } from '@/lib/utils/format';
 
 const PLACEHOLDER_PREFIXES = ['replace-with-', 'paste-your-', 'changeme', 'example-'];
+const SVIX_TOLERANCE_SECONDS = 300; // 5-minute replay window per Svix standard
 
 function isConfiguredSecret(secret: string | undefined): secret is string {
   if (!secret) return false;
@@ -17,6 +18,16 @@ function isConfiguredSecret(secret: string | undefined): secret is string {
   return true;
 }
 
+function decodeResendSigningKey(secret: string): Buffer | null {
+  if (!isConfiguredSecret(secret)) return null;
+  const trimmed = secret.trim();
+  const cleanSecret = trimmed.startsWith('whsec_') ? trimmed.slice(6) : trimmed;
+  if (!cleanSecret) return null;
+  const keyBuf = Buffer.from(cleanSecret, 'base64');
+  if (keyBuf.length < 16) return null;
+  return keyBuf;
+}
+
 function timingSafeEqualUtf8(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
   const bufB = Buffer.from(b, 'utf8');
@@ -24,7 +35,7 @@ function timingSafeEqualUtf8(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function verifyResendSvixSignature(rawBody: string, req: NextRequest, secret: string): boolean {
+function verifyResendSvixSignature(rawBody: string, req: NextRequest, keyBuf: Buffer): boolean {
   const svixId = req.headers.get('svix-id')?.trim();
   const svixTs = req.headers.get('svix-timestamp')?.trim();
   const svixSig = req.headers.get('svix-signature')?.trim();
@@ -32,9 +43,14 @@ function verifyResendSvixSignature(rawBody: string, req: NextRequest, secret: st
     return false;
   }
 
-  const cleanSecret = secret.startsWith('whsec_') ? secret.slice(6) : secret;
-  const keyBuf = Buffer.from(cleanSecret, 'base64');
-  if (keyBuf.length === 0) return false;
+  const tsSec = Number(svixTs);
+  if (!Number.isSafeInteger(tsSec)) {
+    return false;
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (Math.abs(nowSec - tsSec) > SVIX_TOLERANCE_SECONDS) {
+    return false;
+  }
 
   const signedPayload = `${svixId}.${svixTs}.${rawBody}`;
   const expected = crypto.createHmac('sha256', keyBuf).update(signedPayload).digest('base64');
@@ -56,18 +72,20 @@ export async function POST(
     const { provider } = await context.params;
     const normalizedProvider = provider.trim().toLowerCase();
     const rawBody = await req.text();
+    let externalEventId: string | undefined;
 
     if (normalizedProvider === 'resend') {
-      const resendWebhookSecret = process.env.RESEND_WEBHOOK_SECRET;
-      if (!isConfiguredSecret(resendWebhookSecret)) {
+      const keyBuf = decodeResendSigningKey(process.env.RESEND_WEBHOOK_SECRET || '');
+      if (!keyBuf) {
         return NextResponse.json(
           { error: 'Resend webhook signing secret is not configured.' },
           { status: 503 }
         );
       }
-      if (!verifyResendSvixSignature(rawBody, req, resendWebhookSecret.trim())) {
-        return NextResponse.json({ error: 'Invalid Resend webhook signature.' }, { status: 401 });
+      if (!verifyResendSvixSignature(rawBody, req, keyBuf)) {
+        return NextResponse.json({ error: 'Invalid or expired Resend webhook signature.' }, { status: 401 });
       }
+      externalEventId = req.headers.get('svix-id')?.trim() || undefined;
     } else {
       const genericWebhookSecret = process.env.EMAIL_WEBHOOK_SECRET;
       if (!isConfiguredSecret(genericWebhookSecret)) {
@@ -93,10 +111,13 @@ export async function POST(
       unknown
     >;
 
-    const eventType = String(payload.type || payload.event || dataObj.event || '');
+    const eventType = String(payload.type || payload.event || dataObj.event || '').trim();
+    if (!eventType) {
+      return NextResponse.json({ error: 'Webhook event type is required.' }, { status: 400 });
+    }
     const providerMessageId = String(
       dataObj.email_id || dataObj.messageId || dataObj.id || payload.messageId || ''
-    );
+    ).trim();
     const toVal = Array.isArray(dataObj.to) ? dataObj.to[0] : dataObj.to || dataObj.recipient || '';
     const recipientEmail = String(toVal || '');
     const reason = String(
@@ -110,6 +131,7 @@ export async function POST(
     const res = await processEmailWebhookEvent(db, {
       provider: normalizedProvider,
       eventType,
+      externalEventId,
       providerMessageId,
       recipientEmail,
       reason,

@@ -1,31 +1,44 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
-import { evaluateProductionReadiness } from '@/lib/config/production-readiness';
 
+/**
+ * Public service availability & liveness endpoint.
+ * Intentionally excludes internal database dialects, security flags, and infrastructure diagnostics.
+ * Authorized platform diagnostics live at `/api/super-admin/health`.
+ */
 export async function GET(_req: NextRequest) {
-  const db = await getDb();
-  await db.prepare('SELECT 1 AS ok').get();
-  const readiness = evaluateProductionReadiness();
+  try {
+    const db = await getDb();
+    await db.prepare('SELECT 1 AS ok').get();
 
-  return NextResponse.json(
-    {
-      ok: true,
-      dialect: db.dialect,
-      service: 'HOSPITALITY OS',
-      timestamp: new Date().toISOString(),
-      autoClosedShifts: 0,
-      productionReadiness: {
-        verdict: readiness.verdict,
-        readyForProductionLaunch: readiness.readyForProductionLaunch,
-        readyForRealCustomerPayments: readiness.readyForRealCustomerPayments,
-        missingCount: readiness.missingRequired.length,
-        checks: readiness.checks,
+    return NextResponse.json(
+      {
+        ok: true,
+        status: 'healthy',
+        service: 'HOSPITALITY OS',
+        timestamp: new Date().toISOString(),
       },
-    },
-    {
-      headers: {
-        'Cache-Control': 'no-store',
+      {
+        status: 200,
+        headers: {
+          'Cache-Control': 'no-store',
+        },
+      }
+    );
+  } catch {
+    return NextResponse.json(
+      {
+        ok: false,
+        status: 'unhealthy',
+        service: 'HOSPITALITY OS',
+        timestamp: new Date().toISOString(),
       },
-    }
-  );
+      {
+        status: 503,
+        headers: {
+          'Cache-Control': 'no-store',
+        },
+      }
+    );
+  }
 }

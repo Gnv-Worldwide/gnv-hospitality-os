@@ -26,6 +26,7 @@ import { PATCH as deptOrderStatusPatch } from '@/app/api/staff/orders/[id]/statu
 import { POST as staffInvPost } from '@/app/api/staff/inventory/route';
 import { POST as uploadPost } from '@/app/api/upload/route';
 import { GET as healthGet } from '@/app/api/health/route';
+import { GET as superAdminHealthGet } from '@/app/api/super-admin/health/route';
 import * as shiftDomain from '@/lib/domain/shifts';
 
 function makeJsonReq(url: string, method: string, body?: unknown, cookie?: string) {
@@ -385,7 +386,7 @@ describe('HOSPITALITY OS — Final Security Hardening & Production Readiness', (
     expect(crossDeptInvTry.status).toBe(403);
   });
 
-  it('4. Production readiness diagnostic identifies missing env vars cleanly & surfaces in /api/health without leaking secrets', async () => {
+  it('4. Public /api/health returns minimal availability only while /api/super-admin/health gates readiness diagnostics without leaking secrets', async () => {
     const env = process.env as Record<string, string | undefined>;
     const savedKeys = [
       'AUTH_SECRET',
@@ -417,16 +418,37 @@ describe('HOSPITALITY OS — Final Security Hardening & Production Readiness', (
       expect(noGo.checks.paymentOwnershipSeparationEnforced).toBe(true);
       expect(noGo.missingRequired.some((m) => m.includes('SUPABASE_SERVICE_ROLE_KEY'))).toBe(true);
 
+      // Public /api/health must NEVER expose readiness flags, DB dialect, missing counts, or secrets
       const hRes = await healthGet(new NextRequest('http://localhost/api/health?sweep=1'));
       expect(hRes.status).toBe(200);
-      const hJson = await hRes.json();
-      expect(hJson.productionReadiness.verdict).toBe('NO_GO');
-      expect(hJson.autoClosedShifts).toBe(0);
+      const hJson = (await hRes.json()) as Record<string, unknown>;
+      expect(Object.keys(hJson).sort()).toEqual(['ok', 'service', 'status', 'timestamp']);
+      expect(hJson.ok).toBe(true);
+      expect(hJson.status).toBe('healthy');
+      expect(hJson.productionReadiness).toBeUndefined();
+      expect(hJson.dialect).toBeUndefined();
+      expect(hJson.autoClosedShifts).toBeUndefined();
       expect(sweepSpy).not.toHaveBeenCalled();
       expect(JSON.stringify(hJson)).not.toContain(backup.AUTH_SECRET || 'nonexistent');
 
-      // Populate full production keys -> flips cleanly to GO
-      env.AUTH_SECRET = 'prod_auth_secret_64chars_abcdef0123456789abcdef';
+      // Detailed diagnostics are strictly restricted to authenticated Platform Super Admin
+      const unauthAdminHealth = await superAdminHealthGet(makeJsonReq('http://localhost/api/super-admin/health', 'GET'));
+      expect(unauthAdminHealth.status).toBe(401);
+
+      const nonAdminHealth = await superAdminHealthGet(
+        makeJsonReq('http://localhost/api/super-admin/health', 'GET', undefined, bizACeoCookie)
+      );
+      expect(nonAdminHealth.status).toBe(403);
+
+      const noGoAdminRes = await superAdminHealthGet(
+        makeJsonReq('http://localhost/api/super-admin/health', 'GET', undefined, superAdminCookie)
+      );
+      expect(noGoAdminRes.status).toBe(200);
+      const noGoAdminJson = await noGoAdminRes.json();
+      expect(noGoAdminJson.productionReadiness.verdict).toBe('NO_GO');
+      expect(JSON.stringify(noGoAdminJson)).not.toContain(backup.AUTH_SECRET || 'nonexistent');
+
+      // Populate full production keys (preserving active test AUTH_SECRET so existing signed session remains valid) -> admin diagnostics flip cleanly to GO, public /api/health stays minimal
       env.PAYMENT_ENCRYPTION_KEY = 'prod_enc_secret_64chars_abcdef0123456789abcdef';
       env.CRON_SECRET = 'prod_cron_secret_64chars_abcdef0123456789abcdef';
       env.DATABASE_URL = 'postgresql://hospitality_app:pw@db.supabase.co:5432/postgres';
@@ -444,9 +466,24 @@ describe('HOSPITALITY OS — Final Security Hardening & Production Readiness', (
       expect(go.checks.governmentIdentityApiConnected).toBe(false);
 
       const goHealth = await healthGet(new NextRequest('http://localhost/api/health'));
-      const goHealthJson = await goHealth.json();
-      expect(goHealthJson.productionReadiness.verdict).toBe('GO');
-      expect(goHealthJson.productionReadiness.missingCount).toBe(0);
+      const goHealthJson = (await goHealth.json()) as Record<string, unknown>;
+      expect(Object.keys(goHealthJson).sort()).toEqual(['ok', 'service', 'status', 'timestamp']);
+      expect(goHealthJson.productionReadiness).toBeUndefined();
+
+      const goAdminRes = await superAdminHealthGet(
+        makeJsonReq('http://localhost/api/super-admin/health', 'GET', undefined, superAdminCookie)
+      );
+      expect(goAdminRes.status).toBe(200);
+      const goAdminJson = await goAdminRes.json();
+      expect(goAdminJson.productionReadiness.verdict).toBe('GO');
+      expect(goAdminJson.productionReadiness.missingCount).toBe(0);
+
+      // Rotating AUTH_SECRET invalidates previously signed session cookies on /api/super-admin/health
+      env.AUTH_SECRET = 'prod_auth_secret_rotated_64chars_abcdef0123456789';
+      const rotatedRes = await superAdminHealthGet(
+        makeJsonReq('http://localhost/api/super-admin/health', 'GET', undefined, superAdminCookie)
+      );
+      expect(rotatedRes.status).toBe(401);
     } finally {
       sweepSpy.mockRestore();
       for (const k of savedKeys) {
