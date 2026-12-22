@@ -11,6 +11,7 @@ import {
   openCashierSession,
   recordCashierDrawerExpense,
 } from '@/lib/domain/cashier';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -65,6 +66,7 @@ export async function POST(req: NextRequest) {
     await assertDepartmentAccessOrAlert(session, departmentId, `cashier drawer ${action}`);
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const dept = (await db
       .prepare(`SELECT id, branch_id FROM departments WHERE id = ? AND business_id = ?`)
       .get(departmentId, session.businessId)) as { id: string; branch_id: string } | undefined;

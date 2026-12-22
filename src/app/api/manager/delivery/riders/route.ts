@@ -7,6 +7,7 @@ import {
   registerRider,
   updateRiderAdminStatus,
 } from '@/lib/domain/delivery';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -15,6 +16,7 @@ export async function GET(req: NextRequest) {
     const session = requireTenantStaffSession(rawSession);
     requirePermission(session, PERMISSIONS.DELIVERY_MANAGE);
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const riders = await listBusinessRiders(db, session.businessId, true);
     return NextResponse.json(riders);
   } catch (err) {
@@ -29,6 +31,7 @@ export async function POST(req: NextRequest) {
     requirePermission(session, PERMISSIONS.DELIVERY_MANAGE);
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     // Managers may ONLY register business_owned riders for their own business
     const rider = await registerRider(db, {
@@ -64,6 +67,7 @@ export async function PATCH(req: NextRequest) {
     requirePermission(session, PERMISSIONS.DELIVERY_MANAGE);
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     if (!body.riderId) {
       return NextResponse.json({ error: 'riderId is required' }, { status: 400 });

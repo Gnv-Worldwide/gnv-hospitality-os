@@ -22,6 +22,7 @@ import {
 } from '@/lib/domain/guest-registration-types';
 import { validateAndNormalizePhone } from '@/lib/domain/customers';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(
@@ -62,6 +63,7 @@ export async function GET(
       return NextResponse.json({ error: 'Guest registration not found' }, { status: 404 });
     }
     await assertSameBusinessOrAlert(session, row.business_id, 'view guest identification');
+    await assertSubscriptionAccess(db, session.businessId);
 
     if (downloadDoc) {
       // If a short-lived signed URL token was attached, strictly validate its HMAC signature & expiry.
@@ -160,6 +162,7 @@ export async function PATCH(
       return NextResponse.json({ error: 'Guest registration not found' }, { status: 404 });
     }
     await assertSameBusinessOrAlert(session, String(existing.business_id), 'update guest registration');
+    await assertSubscriptionAccess(db, session.businessId);
 
     const updatesId =
       body.idType !== undefined ||

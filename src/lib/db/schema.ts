@@ -31,6 +31,15 @@ CREATE TABLE IF NOT EXISTS businesses (
   registration_stage TEXT NOT NULL DEFAULT 'completed',
   verification_status TEXT NOT NULL DEFAULT 'verified' CHECK(verification_status IN ('unverified','pending','verified','rejected')),
   is_marketplace_published INTEGER NOT NULL DEFAULT 1,
+  trial_eligible INTEGER NOT NULL DEFAULT 1,
+  trial_started_at TEXT,
+  trial_ends_at TEXT,
+  trial_consumed_at TEXT,
+  trial_converted_at TEXT,
+  trial_review_status TEXT NOT NULL DEFAULT 'none',
+  trial_review_reason TEXT NOT NULL DEFAULT '',
+  owner_email_canonical TEXT NOT NULL DEFAULT '',
+  owner_phone_normalized TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -970,6 +979,10 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   plan_name TEXT NOT NULL,
   status TEXT NOT NULL CHECK(status IN ('pending_payment', 'active', 'expiring_soon', 'grace_period', 'expired', 'suspended', 'cancelled')),
   is_trial INTEGER NOT NULL DEFAULT 0,
+  trial_duration_days INTEGER NOT NULL DEFAULT 7,
+  trial_started_at TEXT,
+  trial_ends_at TEXT,
+  trial_converted_at TEXT,
   annual_price REAL NOT NULL DEFAULT 0,
   currency TEXT NOT NULL DEFAULT 'NGN',
   max_staff INTEGER NOT NULL DEFAULT 3,
@@ -1863,4 +1876,22 @@ VALUES
   ('kb_order_eta_faq', 'managing-department-orders-and-eta', 'Managing Incoming Orders, Preparation ETAs & Escalations', 'Operations', 'How Kitchen and Bar staff accept, reject or request more time cleanly without losing sales.', 'Every incoming customer or QR order starts in RECEIVED state.\n- Click ACCEPT ORDER and confirm your preparation minutes.\n- Need extra time? Click + More Time with a brief reason to automatically update the customer timeline and notification log.\n- Only reject orders with a clear reason so inventory and folios stay reconciled.', 'business', 1),
   ('kb_rider_gps_privacy', 'rider-dispatch-and-live-gps-privacy', 'Hybrid Rider Dispatch & Live GPS Tracking Privacy Rules', 'Delivery', 'Understanding in-house vs external pool riders, browser GPS limits, and customer contact masking.', 'Live GPS runs strictly while you have an active delivery accepted and the browser/PWA tab remains active. Tracking halts automatically once marked Delivered or Cancelled, and customer phone numbers and full street addresses are masked in completed history.', 'rider', 1),
   ('kb_customer_tracking_faq', 'tracking-orders-and-room-bookings', 'Tracking Your Food Orders, Deliveries & Hotel Bookings', 'Customers', 'How to check live kitchen status, delivery ETA, and hotel check-in details.', 'Open My Orders in the Customer Portal for real-time stage progress, prep estimates, and live map links when a rider is on the way. For Room Service, select an active confirmed or checked-in room reservation.', 'customer', 1);
+
+CREATE TABLE IF NOT EXISTS trial_claims (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL UNIQUE REFERENCES businesses(id) ON DELETE CASCADE,
+  owner_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  owner_email_canonical TEXT NOT NULL DEFAULT '',
+  owner_phone_normalized TEXT NOT NULL DEFAULT '',
+  business_fingerprint TEXT NOT NULL DEFAULT '',
+  review_status TEXT NOT NULL DEFAULT 'clear' CHECK(review_status IN ('clear', 'flagged_duplicate', 'approved', 'rejected')),
+  review_notes TEXT NOT NULL DEFAULT '',
+  claimed_at TEXT NOT NULL DEFAULT (datetime('now')),
+  reviewed_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  reviewed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_trial_claims_email ON trial_claims(owner_email_canonical);
+CREATE INDEX IF NOT EXISTS idx_trial_claims_phone ON trial_claims(owner_phone_normalized);
+CREATE INDEX IF NOT EXISTS idx_trial_claims_fp ON trial_claims(business_fingerprint);
+CREATE INDEX IF NOT EXISTS idx_businesses_trial_review ON businesses(trial_review_status, trial_ends_at);
 `;

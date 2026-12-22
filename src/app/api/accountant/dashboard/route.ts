@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
 import { requireAccountantSession, requireSession } from '@/lib/auth/session';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError, roundMoney } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -21,6 +22,7 @@ export async function GET(req: NextRequest) {
     const listLimit = Math.max(20, Math.min(200, Number(searchParams.get('limit') || 100)));
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const baseArgs = branchId ? [session.businessId, branchId] : [session.businessId];
     const brPayClause = branchId ? 'AND p.branch_id = ?' : '';
     const brChgClause = branchId ? 'AND fc.branch_id = ?' : '';

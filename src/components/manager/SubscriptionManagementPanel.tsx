@@ -28,6 +28,12 @@ interface SubSummary {
     planName: string;
     status: string;
     isTrial: boolean;
+    trialDurationDays?: number;
+    trialStartedAt?: string | null;
+    trialEndsAt?: string | null;
+    trialConvertedAt?: string | null;
+    trialReviewStatus?: string;
+    businessTimezone?: string;
     annualPrice: number;
     currency: string;
     maxStaff: number;
@@ -36,6 +42,10 @@ interface SubSummary {
     startsAt: string | null;
     expiresAt: string | null;
     remainingDays: number;
+    remainingHours?: number;
+    remainingMinutes?: number;
+    remainingMs?: number;
+    remainingLabel?: string;
     gracePeriodDays: number;
     graceEndsAt: string | null;
     suspensionReason: string;
@@ -385,6 +395,68 @@ export function SubscriptionManagementPanel({
         </div>
       )}
 
+      {/* 7-DAY FREE TRIAL BANNER */}
+      {sub.isTrial && (
+        <div
+          className={`rounded-2xl border p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4 ${
+            sub.status === 'expired'
+              ? 'border-rose-500/40 bg-rose-500/10'
+              : sub.status === 'expiring_soon'
+              ? 'border-amber-500/40 bg-amber-500/10'
+              : 'border-emerald-500/40 bg-emerald-500/10'
+          }`}
+        >
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-black/20 border border-white/15">
+                {sub.status === 'expired'
+                  ? '7-Day Free Trial Expired'
+                  : sub.status === 'pending_payment'
+                  ? 'Trial Pending Email Verification'
+                  : '7-Day Enterprise Free Trial Active'}
+              </span>
+              <span className="text-xs font-bold tabular-nums">
+                {sub.remainingLabel || `${sub.remainingDays} day(s) remaining`}
+              </span>
+            </div>
+            <div className="text-xs text-[var(--text-secondary)]">
+              Started:{' '}
+              <span className="font-medium text-[var(--text-primary)]">
+                {sub.trialStartedAt || sub.startsAt
+                  ? new Intl.DateTimeFormat('en-NG', {
+                      dateStyle: 'medium',
+                      timeStyle: 'short',
+                      timeZone: sub.businessTimezone || 'Africa/Lagos',
+                    }).format(new Date(sub.trialStartedAt || sub.startsAt || ''))
+                  : 'Pending Email OTP'}
+              </span>{' '}
+              • Expires ({sub.businessTimezone || 'Africa/Lagos'}):{' '}
+              <span className="font-medium text-[var(--text-primary)]">
+                {sub.trialEndsAt || sub.expiresAt
+                  ? new Intl.DateTimeFormat('en-NG', {
+                      dateStyle: 'medium',
+                      timeStyle: 'short',
+                      timeZone: sub.businessTimezone || 'Africa/Lagos',
+                    }).format(new Date(sub.trialEndsAt || sub.expiresAt || ''))
+                  : '—'}
+              </span>
+            </div>
+            <p className="text-[11px] text-[var(--text-secondary)]">
+              {sub.status === 'expired'
+                ? 'All your business data, guest profiles, inventory, orders, and reports remain safely preserved. Select an annual plan to resume immediately.'
+                : 'You have full Enterprise access during your 7-day trial. Choose Essential, Professional, or Enterprise anytime before expiry.'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => document.getElementById('gnv-plan-upgrade-panel')?.scrollIntoView({ behavior: 'smooth' })}
+            className="rounded-xl bg-sky-600 hover:bg-sky-500 text-white px-4 py-2 text-xs font-bold shrink-0"
+          >
+            Upgrade Subscription
+          </button>
+        </div>
+      )}
+
       {/* SUBSCRIPTION & LICENCE OVERVIEW */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <div className="lg:col-span-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4">
@@ -430,17 +502,32 @@ export function SubscriptionManagementPanel({
               <div className="font-mono font-bold text-sky-400 mt-1">{licence?.licenceNumber || 'Pending'}</div>
             </div>
             <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
-              <div className="text-[var(--text-secondary)]">Activation Date</div>
-              <div className="font-semibold mt-1">{sub.startsAt ? sub.startsAt.slice(0, 10) : 'Awaiting Payment'}</div>
+              <div className="text-[var(--text-secondary)]">{sub.isTrial ? 'Trial Start Date' : 'Activation Date'}</div>
+              <div className="font-semibold mt-1">
+                {sub.trialStartedAt || sub.startsAt
+                  ? new Intl.DateTimeFormat('en-NG', {
+                      dateStyle: 'medium',
+                      timeZone: sub.businessTimezone || 'Africa/Lagos',
+                    }).format(new Date(sub.trialStartedAt || sub.startsAt || ''))
+                  : 'Awaiting Verification'}
+              </div>
             </div>
             <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
-              <div className="text-[var(--text-secondary)]">Expiry Date</div>
-              <div className="font-semibold mt-1">{sub.expiresAt ? sub.expiresAt.slice(0, 10) : '—'}</div>
+              <div className="text-[var(--text-secondary)]">{sub.isTrial ? 'Trial Expiry Date' : 'Expiry Date'}</div>
+              <div className="font-semibold mt-1">
+                {sub.trialEndsAt || sub.expiresAt
+                  ? new Intl.DateTimeFormat('en-NG', {
+                      dateStyle: 'medium',
+                      timeStyle: sub.isTrial ? 'short' : undefined,
+                      timeZone: sub.businessTimezone || 'Africa/Lagos',
+                    }).format(new Date(sub.trialEndsAt || sub.expiresAt || ''))
+                  : '—'}
+              </div>
             </div>
             <div className="rounded-xl bg-[var(--bg-elevated)] p-3">
-              <div className="text-[var(--text-secondary)]">Remaining Days</div>
-              <div className="font-bold text-emerald-400 mt-1">
-                {sub.remainingDays} day(s)
+              <div className="text-[var(--text-secondary)]">Remaining Time</div>
+              <div className={`font-bold mt-1 ${sub.status === 'expired' ? 'text-rose-400' : 'text-emerald-400'}`}>
+                {sub.isTrial ? sub.remainingLabel || `${sub.remainingDays} day(s)` : `${sub.remainingDays} day(s)`}
               </div>
             </div>
           </div>
@@ -501,7 +588,7 @@ export function SubscriptionManagementPanel({
         </div>
 
         {/* RENEW OR CHANGE PLAN */}
-        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4">
+        <div id="gnv-plan-upgrade-panel" className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4">
           <h3 className="text-sm font-bold flex items-center gap-2">
             <RefreshCw className="w-4 h-4 text-sky-400" />
             Renew or Upgrade Subscription

@@ -4,6 +4,7 @@ import { AuthError, hasPermission, requireSession, requireTenantStaffSession } f
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { listHotelOps } from '@/lib/domain/enterprise';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { generateRef, handleApiError } from '@/lib/utils/format';
 
 function assertHotelOpsAccess(session: ReturnType<typeof requireTenantStaffSession>) {
@@ -36,6 +37,7 @@ export async function POST(req: NextRequest) {
     assertHotelOpsAccess(session);
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const now = nowIso();
     const kind = String(body.kind || '');
 
@@ -156,6 +158,7 @@ export async function PATCH(req: NextRequest) {
     assertHotelOpsAccess(session);
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const now = nowIso();
     const kind = String(body.kind || '');
 

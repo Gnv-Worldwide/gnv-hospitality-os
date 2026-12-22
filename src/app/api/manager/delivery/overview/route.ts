@@ -8,6 +8,7 @@ import {
   updateBusinessDeliverySettings,
 } from '@/lib/domain/delivery';
 import { runDepartmentOrderEscalationSweep } from '@/lib/domain/order-workflow';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -16,6 +17,7 @@ export async function GET(req: NextRequest) {
     const session = requireTenantStaffSession(rawSession);
     requirePermission(session, PERMISSIONS.DELIVERY_MANAGE);
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     // Opportunistically escalate overdue unaccepted department orders
     await runDepartmentOrderEscalationSweep(db, session.businessId).catch(() => 0);
@@ -154,6 +156,7 @@ export async function PATCH(req: NextRequest) {
     requirePermission(session, PERMISSIONS.DELIVERY_MANAGE);
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     const updated = await updateBusinessDeliverySettings(db, session.businessId, {
       supportsDelivery: body.supportsDelivery !== undefined ? Boolean(body.supportsDelivery) : undefined,

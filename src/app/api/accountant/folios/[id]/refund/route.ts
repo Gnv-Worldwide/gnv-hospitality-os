@@ -9,6 +9,7 @@ import {
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { refundFolioPayment } from '@/lib/domain/folios';
 import { refundPaymentWithProvider } from '@/lib/payments/providers';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function POST(
@@ -23,6 +24,7 @@ export async function POST(
     const { id } = await context.params;
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     const folio = (await db
       .prepare(`SELECT id, business_id, total_paid FROM customer_folios WHERE id = ?`)

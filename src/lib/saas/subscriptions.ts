@@ -76,6 +76,189 @@ export function addDays(baseDate: Date | string, days: number): Date {
   return new Date(d.getTime() + days * 86_400_000);
 }
 
+export const TRIAL_DURATION_DAYS = 7;
+export const MAX_AUTO_DUPLICATE_TRIALS = 2;
+const SEEDED_DEMO_BUSINESS_IDS = new Set(['biz_aurelia', 'biz_velvet', 'biz_lagos_spice']);
+
+export function canonicalizeTrialEmail(email: string): string {
+  const trimmed = email.trim().toLowerCase();
+  const atIdx = trimmed.indexOf('@');
+  if (atIdx <= 0) return trimmed;
+  let local = trimmed.slice(0, atIdx);
+  let domain = trimmed.slice(atIdx + 1);
+  if (domain === 'googlemail.com') domain = 'gmail.com';
+  if (domain === 'gmail.com') {
+    const plusIdx = local.indexOf('+');
+    if (plusIdx > 0) local = local.slice(0, plusIdx);
+    local = local.replace(/\./g, '');
+  } else {
+    const plusIdx = local.indexOf('+');
+    if (plusIdx > 0) local = local.slice(0, plusIdx);
+  }
+  return `${local}@${domain}`;
+}
+
+export function normalizeTrialPhone(phone: string): string {
+  const digits = phone.replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('2340') && digits.length === 14) return `0${digits.slice(4)}`;
+  if (digits.startsWith('234') && digits.length === 13) return `0${digits.slice(3)}`;
+  return digits;
+}
+
+export function buildTrialBusinessFingerprint(businessName: string, city?: string): string {
+  const cleanName = businessName.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const cleanCity = (city || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  return `${cleanName}:${cleanCity}`;
+}
+
+export function formatRemainingTrialTime(expiresAt: string | null): {
+  remainingMs: number;
+  remainingDays: number;
+  remainingHours: number;
+  remainingMinutes: number;
+  remainingLabel: string;
+} {
+  if (!expiresAt) {
+    return {
+      remainingMs: 0,
+      remainingDays: 0,
+      remainingHours: 0,
+      remainingMinutes: 0,
+      remainingLabel: 'Pending verification',
+    };
+  }
+  const diffMs = new Date(expiresAt).getTime() - Date.now();
+  if (!Number.isFinite(diffMs) || diffMs <= 0) {
+    return {
+      remainingMs: 0,
+      remainingDays: 0,
+      remainingHours: 0,
+      remainingMinutes: 0,
+      remainingLabel: 'Expired',
+    };
+  }
+  const totalMinutes = Math.floor(diffMs / 60_000);
+  const remainingDays = Math.ceil(diffMs / 86_400_000);
+  const wholeDays = Math.floor(diffMs / 86_400_000);
+  const remainingHours = Math.floor((diffMs % 86_400_000) / 3_600_000);
+  const remainingMinutes = Math.max(0, totalMinutes % 60);
+  const remainingLabel =
+    wholeDays >= 1
+      ? `${wholeDays}d ${remainingHours}h remaining`
+      : remainingHours >= 1
+      ? `${remainingHours}h ${remainingMinutes}m remaining`
+      : `${Math.max(1, remainingMinutes)}m remaining`;
+  return {
+    remainingMs: diffMs,
+    remainingDays,
+    remainingHours,
+    remainingMinutes,
+    remainingLabel,
+  };
+}
+
+export interface TrialAbuseAssessment {
+  priorClaimsCount: number;
+  matchedBy: string[];
+  reviewStatus: 'clear' | 'flagged_duplicate' | 'rejected';
+  allowAutoTrial: boolean;
+  reason: string;
+}
+
+export async function assessTrialEligibilityForRegistration(
+  db: DbClient,
+  params: {
+    businessId: string;
+    ownerEmail: string;
+    ownerPhone?: string;
+    businessName: string;
+    city?: string;
+  }
+): Promise<TrialAbuseAssessment> {
+  const emailCanon = canonicalizeTrialEmail(params.ownerEmail);
+  const phoneNorm = normalizeTrialPhone(params.ownerPhone || '');
+  const fp = buildTrialBusinessFingerprint(params.businessName, params.city);
+
+  const conditions: string[] = [];
+  const args: unknown[] = [params.businessId];
+  if (emailCanon) {
+    conditions.push('owner_email_canonical = ?');
+    args.push(emailCanon);
+  }
+  if (phoneNorm && phoneNorm.length >= 7) {
+    conditions.push('owner_phone_normalized = ?');
+    args.push(phoneNorm);
+  }
+  if (fp && fp !== ':') {
+    conditions.push('business_fingerprint = ?');
+    args.push(fp);
+  }
+
+  if (conditions.length === 0) {
+    return {
+      priorClaimsCount: 0,
+      matchedBy: [],
+      reviewStatus: 'clear',
+      allowAutoTrial: true,
+      reason: '',
+    };
+  }
+
+  const matches = (await db
+    .prepare(
+      `SELECT id, business_id, owner_email_canonical, owner_phone_normalized, business_fingerprint
+       FROM trial_claims
+       WHERE business_id <> ? AND (${conditions.join(' OR ')})`
+    )
+    .all(...args)) as Array<Record<string, unknown>>;
+
+  const priorClaimsCount = matches.length;
+  if (priorClaimsCount === 0) {
+    return {
+      priorClaimsCount: 0,
+      matchedBy: [],
+      reviewStatus: 'clear',
+      allowAutoTrial: true,
+      reason: '',
+    };
+  }
+
+  const matchedBy = new Set<string>();
+  let sameBusinessIdentityCount = 0;
+  for (const m of matches) {
+    if (emailCanon && String(m.owner_email_canonical) === emailCanon) matchedBy.add('email');
+    if (phoneNorm && String(m.owner_phone_normalized) === phoneNorm) matchedBy.add('phone');
+    if (fp && String(m.business_fingerprint) === fp) {
+      matchedBy.add('business_identity');
+      sameBusinessIdentityCount += 1;
+    }
+  }
+  const matchList = Array.from(matchedBy);
+
+  // Never allow the exact same property name+city to claim a second trial
+  if (sameBusinessIdentityCount >= 1 || priorClaimsCount >= MAX_AUTO_DUPLICATE_TRIALS) {
+    return {
+      priorClaimsCount,
+      matchedBy: matchList,
+      reviewStatus: 'rejected',
+      allowAutoTrial: false,
+      reason:
+        sameBusinessIdentityCount >= 1
+          ? `Automatic free trial paused: this business identity (${matchList.join(', ')}) has already claimed a trial.`
+          : `Automatic free trial paused: ${priorClaimsCount} prior trial claims matched (${matchList.join(', ')}). Super Admin review or annual plan payment is required.`,
+    };
+  }
+
+  return {
+    priorClaimsCount,
+    matchedBy: matchList,
+    reviewStatus: 'flagged_duplicate',
+    allowAutoTrial: true,
+    reason: `Matching owner/property signal detected (${priorClaimsCount} prior claim(s) via ${matchList.join(', ')}). Allowed for multi-property onboarding and flagged for GNV review.`,
+  };
+}
+
 export async function getPlatformBankConfig(db: DbClient): Promise<PlatformBankConfig> {
   const row = (await db
     .prepare(`SELECT value_json FROM platform_settings WHERE key = 'gnv_billing_config'`)
@@ -369,7 +552,8 @@ export async function computeOnboardingProgress(db: DbClient, businessId: string
 }
 
 /**
- * Backfills legacy or pre-migration businesses safely so existing accounts and tests remain operational.
+ * Backfills seeded demo businesses cleanly while ensuring any unprovisioned real tenant
+ * fails closed to `pending_payment` rather than silently receiving a free subscription or trial.
  */
 export async function ensureBusinessSubscriptionInitialized(
   db: DbClient,
@@ -381,11 +565,13 @@ export async function ensureBusinessSubscriptionInitialized(
     .get(businessId)) as Record<string, unknown> | undefined;
   if (existing) return existing;
 
-  const plan = (await getSubscriptionPlanByCodeOrId(db, 'enterprise'))!;
+  const isSeededDemo = SEEDED_DEMO_BUSINESS_IDS.has(businessId);
+  const plan = (await getSubscriptionPlanByCodeOrId(db, isSeededDemo ? 'enterprise' : 'essential'))!;
   const now = new Date();
   const startsAt = now.toISOString();
-  const expiresAt = addCalendarYears(now, 1).toISOString();
-  const graceEndsAt = addDays(expiresAt, 7).toISOString();
+  const expiresAt = isSeededDemo ? addCalendarYears(now, 1).toISOString() : null;
+  const graceEndsAt = expiresAt ? addDays(expiresAt, 7).toISOString() : null;
+  const initialStatus: SubscriptionStatus = isSeededDemo ? 'active' : 'pending_payment';
   const subId = newId('sub');
 
   await db
@@ -393,7 +579,7 @@ export async function ensureBusinessSubscriptionInitialized(
       `INSERT INTO subscriptions
        (id, business_id, plan_id, plan_code, plan_name, status, is_trial, annual_price, currency,
         max_staff, max_branches, features_json, starts_at, expires_at, grace_period_days, grace_ends_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?, ?, ?, 7, ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 7, ?, ?, ?)`
     )
     .run(
       subId,
@@ -401,12 +587,13 @@ export async function ensureBusinessSubscriptionInitialized(
       plan.id,
       plan.code,
       plan.name,
+      initialStatus,
       plan.annualPrice,
       plan.currency,
       plan.maxStaff,
       plan.maxBranches,
       JSON.stringify(plan.features),
-      startsAt,
+      isSeededDemo ? startsAt : null,
       expiresAt,
       graceEndsAt,
       startsAt,
@@ -418,11 +605,13 @@ export async function ensureBusinessSubscriptionInitialized(
     subscriptionId: subId,
     planName: plan.name,
     expiresAt,
-    status: 'active',
+    status: isSeededDemo ? 'active' : 'pending',
     authorizedStaff: plan.maxStaff,
     authorizedBranches: plan.maxBranches,
     features: plan.features,
-    notes: 'Provisioned during platform SaaS migration baseline',
+    notes: isSeededDemo
+      ? 'Provisioned during platform SaaS demo baseline'
+      : 'Fail-closed pending_payment initialization for unprovisioned subscription',
   });
 
   await initializeOnboardingChecklist(db, businessId);
@@ -430,9 +619,391 @@ export async function ensureBusinessSubscriptionInitialized(
 }
 
 /**
- * Creates initial subscription + invoice upon business registration.
- * If planCode is supplied, creates a pending_payment subscription + annual invoice requiring payment verification.
- * If activateTrial is true (legacy headless registration / GNV trial), grants a 14-day Enterprise trial.
+ * Atomically activates a business's single 7-day Enterprise free trial using server-side UTC time.
+ * Safe against double invocation, concurrent requests, repeat resets, and never converts paid plans.
+ */
+export async function activateEligibleSevenDayTrial(
+  db: DbClient,
+  params: {
+    businessId: string;
+    ownerUserId?: string | null;
+    actorName?: string;
+    ownerEmail?: string;
+    ownerPhone?: string;
+    businessName?: string;
+    city?: string;
+    deferExternalDispatch?: boolean;
+  }
+): Promise<{
+  activated: boolean;
+  alreadyConsumed: boolean;
+  blockedForAbuse?: boolean;
+  reviewStatus: string;
+  subscriptionId: string | null;
+  licenceNumber: string | null;
+  trialStartedAt: string | null;
+  trialEndsAt: string | null;
+  deferredNotice: DeferredSubscriptionNotice | null;
+}> {
+  await ensureDefaultSubscriptionPlans(db);
+
+  const biz = (await db
+    .prepare(
+      `SELECT b.id, b.name, b.trial_eligible, b.trial_started_at, b.trial_ends_at, b.trial_consumed_at,
+              b.trial_review_status, b.owner_email_canonical, b.owner_phone_normalized,
+              bp.email AS profile_email, bp.phone AS profile_phone, br.city AS primary_city
+       FROM businesses b
+       LEFT JOIN business_profiles bp ON bp.business_id = b.id
+       LEFT JOIN branches br ON br.business_id = b.id AND br.is_primary = 1
+       WHERE b.id = ?`
+    )
+    .get(params.businessId)) as Record<string, unknown> | undefined;
+
+  if (!biz) {
+    return {
+      activated: false,
+      alreadyConsumed: false,
+      reviewStatus: 'none',
+      subscriptionId: null,
+      licenceNumber: null,
+      trialStartedAt: null,
+      trialEndsAt: null,
+      deferredNotice: null,
+    };
+  }
+
+  const sub = (await db
+    .prepare(`SELECT * FROM subscriptions WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`)
+    .get(params.businessId)) as Record<string, unknown> | undefined;
+
+  // Never overwrite an active/expired paid non-trial subscription with a trial
+  if (sub && Number(sub.is_trial || 0) === 0) {
+    return {
+      activated: false,
+      alreadyConsumed: true,
+      reviewStatus: String(biz.trial_review_status || 'none'),
+      subscriptionId: String(sub.id),
+      licenceNumber: null,
+      trialStartedAt: biz.trial_started_at ? String(biz.trial_started_at) : null,
+      trialEndsAt: biz.trial_ends_at ? String(biz.trial_ends_at) : null,
+      deferredNotice: null,
+    };
+  }
+
+  if (biz.trial_consumed_at || Number(biz.trial_eligible ?? 1) !== 1) {
+    return {
+      activated: false,
+      alreadyConsumed: true,
+      reviewStatus: String(biz.trial_review_status || 'none'),
+      subscriptionId: sub ? String(sub.id) : null,
+      licenceNumber: null,
+      trialStartedAt: biz.trial_started_at ? String(biz.trial_started_at) : null,
+      trialEndsAt: biz.trial_ends_at ? String(biz.trial_ends_at) : null,
+      deferredNotice: null,
+    };
+  }
+
+  const ownerEmail = params.ownerEmail || String(biz.profile_email || '');
+  const ownerPhone = params.ownerPhone || String(biz.profile_phone || '');
+  const businessName = params.businessName || String(biz.name || '');
+  const city = params.city || String(biz.primary_city || '');
+  const emailCanon = String(biz.owner_email_canonical || '') || canonicalizeTrialEmail(ownerEmail);
+  const phoneNorm = String(biz.owner_phone_normalized || '') || normalizeTrialPhone(ownerPhone);
+  const fp = buildTrialBusinessFingerprint(businessName, city);
+
+  const assessment = await assessTrialEligibilityForRegistration(db, {
+    businessId: params.businessId,
+    ownerEmail,
+    ownerPhone,
+    businessName,
+    city,
+  });
+
+  const now = new Date();
+  const nowStr = now.toISOString();
+
+  if (!assessment.allowAutoTrial) {
+    await db
+      .prepare(
+        `UPDATE businesses
+         SET trial_eligible = 0, trial_review_status = 'flagged_duplicate', trial_review_reason = ?,
+             owner_email_canonical = ?, owner_phone_normalized = ?, updated_at = ?
+         WHERE id = ? AND trial_consumed_at IS NULL`
+      )
+      .run(assessment.reason, emailCanon, phoneNorm, nowStr, params.businessId);
+
+    const essentialPlan = (await getSubscriptionPlanByCodeOrId(db, 'essential'))!;
+    if (sub) {
+      await db
+        .prepare(
+          `UPDATE subscriptions
+           SET plan_id = ?, plan_code = ?, plan_name = ?, status = 'pending_payment', is_trial = 0,
+               annual_price = ?, max_staff = ?, max_branches = ?, features_json = ?,
+               starts_at = NULL, expires_at = NULL, grace_period_days = 7, grace_ends_at = NULL, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          essentialPlan.id,
+          essentialPlan.code,
+          essentialPlan.name,
+          essentialPlan.effectiveAnnualPrice,
+          essentialPlan.maxStaff,
+          essentialPlan.maxBranches,
+          JSON.stringify(essentialPlan.features),
+          nowStr,
+          String(sub.id)
+        );
+    }
+
+    await recordAuditLog(db, {
+      businessId: params.businessId,
+      actorUserId: params.ownerUserId ?? null,
+      actorName: params.actorName || businessName || 'Registration System',
+      action: 'trial_duplicate_blocked_excessive',
+      entityType: 'business',
+      entityId: params.businessId,
+      newValue: {
+        priorClaimsCount: assessment.priorClaimsCount,
+        matchedBy: assessment.matchedBy,
+        reason: assessment.reason,
+      },
+    });
+
+    const deferredNotice = await dispatchSubscriptionNotification(db, {
+      businessId: params.businessId,
+      subscriptionId: sub ? String(sub.id) : null,
+      milestone: 'trial_duplicate_flagged',
+      title: `Action Required: Select an Annual Plan for ${businessName}`,
+      message: `${assessment.reason} Please select Essential, Professional, or Enterprise in Manager -> Subscription & Billing.`,
+      notifyPlatformAdmins: true,
+      adminTitle: `Duplicate Trial Blocked Pending Review: ${businessName}`,
+      adminMessage: `${businessName} exceeded automatic free-trial matches (${assessment.priorClaimsCount} prior claim(s) via ${assessment.matchedBy.join(', ')}). Moved to pending_payment.`,
+      deferExternalDispatch: params.deferExternalDispatch,
+    });
+
+    return {
+      activated: false,
+      alreadyConsumed: false,
+      blockedForAbuse: true,
+      reviewStatus: 'flagged_duplicate',
+      subscriptionId: sub ? String(sub.id) : null,
+      licenceNumber: null,
+      trialStartedAt: null,
+      trialEndsAt: null,
+      deferredNotice,
+    };
+  }
+
+  const trialEndsAt = addDays(now, TRIAL_DURATION_DAYS).toISOString();
+  const claimReviewStatus = assessment.reviewStatus === 'flagged_duplicate' ? 'flagged_duplicate' : 'clear';
+  const bizReviewStatus = assessment.reviewStatus === 'flagged_duplicate' ? 'flagged_duplicate' : 'clear';
+
+  // Atomic lock: only succeeds if trial_consumed_at IS NULL and trial_eligible = 1
+  const lockRes = await db
+    .prepare(
+      `UPDATE businesses
+       SET trial_started_at = ?, trial_ends_at = ?, trial_consumed_at = ?,
+           trial_review_status = ?, trial_review_reason = ?,
+           owner_email_canonical = ?, owner_phone_normalized = ?, updated_at = ?
+       WHERE id = ? AND trial_consumed_at IS NULL AND trial_eligible = 1`
+    )
+    .run(
+      nowStr,
+      trialEndsAt,
+      nowStr,
+      bizReviewStatus,
+      assessment.reason,
+      emailCanon,
+      phoneNorm,
+      nowStr,
+      params.businessId
+    );
+
+  if (Number(lockRes.changes || 0) === 0) {
+    return {
+      activated: false,
+      alreadyConsumed: true,
+      reviewStatus: String(biz.trial_review_status || 'none'),
+      subscriptionId: sub ? String(sub.id) : null,
+      licenceNumber: null,
+      trialStartedAt: biz.trial_started_at ? String(biz.trial_started_at) : null,
+      trialEndsAt: biz.trial_ends_at ? String(biz.trial_ends_at) : null,
+      deferredNotice: null,
+    };
+  }
+
+  try {
+    await db
+      .prepare(
+        `INSERT INTO trial_claims
+         (id, business_id, owner_user_id, owner_email_canonical, owner_phone_normalized, business_fingerprint, review_status, review_notes, claimed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        newId('trc'),
+        params.businessId,
+        params.ownerUserId ?? null,
+        emailCanon,
+        phoneNorm,
+        fp,
+        claimReviewStatus,
+        assessment.reason,
+        nowStr
+      );
+  } catch {
+    return {
+      activated: false,
+      alreadyConsumed: true,
+      reviewStatus: bizReviewStatus,
+      subscriptionId: sub ? String(sub.id) : null,
+      licenceNumber: null,
+      trialStartedAt: nowStr,
+      trialEndsAt,
+      deferredNotice: null,
+    };
+  }
+
+  const enterprisePlan = (await getSubscriptionPlanByCodeOrId(db, 'enterprise'))!;
+  const trialPlanName = `${enterprisePlan.name} (7-Day Free Trial)`;
+  const subId = sub ? String(sub.id) : newId('sub');
+
+  if (sub) {
+    await db
+      .prepare(
+        `UPDATE subscriptions
+         SET plan_id = ?, plan_code = ?, plan_name = ?, status = 'active', is_trial = 1,
+             trial_duration_days = ?, trial_started_at = ?, trial_ends_at = ?,
+             annual_price = ?, currency = ?, max_staff = ?, max_branches = ?, features_json = ?,
+             starts_at = ?, expires_at = ?, grace_period_days = 0, grace_ends_at = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        enterprisePlan.id,
+        enterprisePlan.code,
+        trialPlanName,
+        TRIAL_DURATION_DAYS,
+        nowStr,
+        trialEndsAt,
+        enterprisePlan.effectiveAnnualPrice,
+        enterprisePlan.currency,
+        enterprisePlan.maxStaff,
+        enterprisePlan.maxBranches,
+        JSON.stringify(enterprisePlan.features),
+        nowStr,
+        trialEndsAt,
+        trialEndsAt,
+        nowStr,
+        subId
+      );
+  } else {
+    await db
+      .prepare(
+        `INSERT INTO subscriptions
+         (id, business_id, plan_id, plan_code, plan_name, status, is_trial, trial_duration_days,
+          trial_started_at, trial_ends_at, annual_price, currency, max_staff, max_branches, features_json,
+          starts_at, expires_at, grace_period_days, grace_ends_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+      )
+      .run(
+        subId,
+        params.businessId,
+        enterprisePlan.id,
+        enterprisePlan.code,
+        trialPlanName,
+        TRIAL_DURATION_DAYS,
+        nowStr,
+        trialEndsAt,
+        enterprisePlan.effectiveAnnualPrice,
+        enterprisePlan.currency,
+        enterprisePlan.maxStaff,
+        enterprisePlan.maxBranches,
+        JSON.stringify(enterprisePlan.features),
+        nowStr,
+        trialEndsAt,
+        trialEndsAt,
+        nowStr,
+        nowStr
+      );
+  }
+
+  const lic = await issueOrUpdateLicenceForSubscription(db, {
+    businessId: params.businessId,
+    subscriptionId: subId,
+    planName: trialPlanName,
+    expiresAt: trialEndsAt,
+    status: 'active',
+    authorizedStaff: enterprisePlan.maxStaff,
+    authorizedBranches: enterprisePlan.maxBranches,
+    features: enterprisePlan.features,
+    issuedByUserId: params.ownerUserId ?? null,
+    notes: 'Complimentary 7-day Enterprise free trial licence (activated on email verification)',
+  });
+
+  await recordAuditLog(db, {
+    businessId: params.businessId,
+    actorUserId: params.ownerUserId ?? null,
+    actorName: params.actorName || businessName || 'System',
+    action: 'trial_activated',
+    entityType: 'subscription',
+    entityId: subId,
+    newValue: {
+      planCode: enterprisePlan.code,
+      trialDurationDays: TRIAL_DURATION_DAYS,
+      trialStartedAt: nowStr,
+      trialEndsAt,
+      reviewStatus: bizReviewStatus,
+      licenceNumber: lic.licenceNumber,
+    },
+  });
+
+  if (assessment.reviewStatus === 'flagged_duplicate') {
+    await recordAuditLog(db, {
+      businessId: params.businessId,
+      actorUserId: params.ownerUserId ?? null,
+      actorName: params.actorName || businessName || 'System',
+      action: 'trial_duplicate_suspected',
+      entityType: 'trial_claim',
+      entityId: params.businessId,
+      newValue: {
+        priorClaimsCount: assessment.priorClaimsCount,
+        matchedBy: assessment.matchedBy,
+        reason: assessment.reason,
+      },
+    });
+  }
+
+  const adminFlagNote =
+    assessment.reviewStatus === 'flagged_duplicate'
+      ? ` [FLAGGED MULTI-PROPERTY/DUPLICATE: ${assessment.matchedBy.join(', ')}]`
+      : '';
+
+  const deferredNotice = await dispatchSubscriptionNotification(db, {
+    businessId: params.businessId,
+    subscriptionId: subId,
+    milestone: 'trial_activated',
+    title: `Your 7-Day Enterprise Free Trial Is Active — ${businessName}`,
+    message: `Your 7-day Enterprise trial (${lic.licenceNumber}) is active until ${trialEndsAt.slice(0, 10)} UTC. Enjoy full POS, Inventory, Hotel, Accounting, and QR Ordering access, and upgrade anytime before expiry.`,
+    notifyPlatformAdmins: true,
+    adminTitle: `7-Day Free Trial Activated: ${businessName}${adminFlagNote}`,
+    adminMessage: `${businessName} activated its 7-day Enterprise trial (ends ${trialEndsAt.slice(0, 10)} UTC).${assessment.reason ? ` Review note: ${assessment.reason}` : ''}`,
+    deferExternalDispatch: params.deferExternalDispatch,
+  });
+
+  return {
+    activated: true,
+    alreadyConsumed: false,
+    reviewStatus: bizReviewStatus,
+    subscriptionId: subId,
+    licenceNumber: lic.licenceNumber,
+    trialStartedAt: nowStr,
+    trialEndsAt,
+    deferredNotice,
+  };
+}
+
+/**
+ * Creates initial subscription + invoice (for direct annual payment) or 7-day Enterprise trial upon business registration.
+ * When email verification is required, trial activation stays pending_payment until OTP verification succeeds.
  */
 export async function setupSubscriptionOnBusinessRegistration(
   db: DbClient,
@@ -442,14 +1013,24 @@ export async function setupSubscriptionOnBusinessRegistration(
     planCode?: string;
     promoCode?: string;
     activateTrial?: boolean;
+    startMode?: 'trial' | 'pay_now';
+    deferTrialActivation?: boolean;
+    ownerEmail?: string;
+    ownerPhone?: string;
+    city?: string;
     actorUserId: string;
+    actorName?: string;
     deferExternalDispatch?: boolean;
   }
 ) {
   await ensureDefaultSubscriptionPlans(db);
   await initializeOnboardingChecklist(db, params.businessId);
 
-  const chosenCode = params.planCode?.trim() || (params.activateTrial ? 'enterprise' : 'essential');
+  const wantsTrial =
+    params.startMode === 'trial' ||
+    (params.startMode !== 'pay_now' && (params.activateTrial === true || !params.planCode?.trim()));
+
+  const chosenCode = wantsTrial ? 'enterprise' : params.planCode?.trim() || 'essential';
   const plan = await getSubscriptionPlanByCodeOrId(db, chosenCode);
   if (!plan) {
     throw new DomainError(`Subscription plan "${chosenCode}" not found.`, 404);
@@ -459,68 +1040,142 @@ export async function setupSubscriptionOnBusinessRegistration(
   const nowStr = now.toISOString();
   const subId = newId('sub');
 
-  if (params.activateTrial) {
-    const trialExpires = addDays(now, 14).toISOString();
-    const graceEnds = addDays(trialExpires, 7).toISOString();
-
-    await db
-      .prepare(
-        `INSERT INTO subscriptions
-         (id, business_id, plan_id, plan_code, plan_name, status, is_trial, annual_price, currency,
-          max_staff, max_branches, features_json, starts_at, expires_at, grace_period_days, grace_ends_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?, ?, 7, ?, ?, ?)`
-      )
-      .run(
-        subId,
-        params.businessId,
-        plan.id,
-        plan.code,
-        `${plan.name} (14-Day Trial)`,
-        plan.effectiveAnnualPrice,
-        plan.currency,
-        plan.maxStaff,
-        plan.maxBranches,
-        JSON.stringify(plan.features),
-        nowStr,
-        trialExpires,
-        graceEnds,
-        nowStr,
-        nowStr
-      );
-
-    const lic = await issueOrUpdateLicenceForSubscription(db, {
+  if (wantsTrial) {
+    const emailCanon = canonicalizeTrialEmail(params.ownerEmail || '');
+    const phoneNorm = normalizeTrialPhone(params.ownerPhone || '');
+    const assessment = await assessTrialEligibilityForRegistration(db, {
       businessId: params.businessId,
-      subscriptionId: subId,
-      planName: `${plan.name} (14-Day Trial)`,
-      expiresAt: trialExpires,
-      status: 'active',
-      authorizedStaff: plan.maxStaff,
-      authorizedBranches: plan.maxBranches,
-      features: plan.features,
-      issuedByUserId: params.actorUserId,
-      notes: 'Complimentary 14-day onboarding trial licence',
+      ownerEmail: params.ownerEmail || '',
+      ownerPhone: params.ownerPhone || '',
+      businessName: params.businessName,
+      city: params.city || '',
     });
 
-    const deferredNotice: DeferredSubscriptionNotice | null = await dispatchSubscriptionNotification(db, {
-      businessId: params.businessId,
-      subscriptionId: subId,
-      milestone: 'registration',
-      title: `Welcome to GNV Hospitality Management — ${params.businessName}`,
-      message: `Your 14-day onboarding trial (${lic.licenceNumber}) is active. Complete your subscription plan activation before ${trialExpires.slice(0, 10)}.`,
-      notifyPlatformAdmins: true,
-      adminTitle: `New Hospitality Business Registered: ${params.businessName}`,
-      adminMessage: `${params.businessName} registered on a 14-day onboarding trial (${plan.name}).`,
-      deferExternalDispatch: params.deferExternalDispatch,
-    });
+    if (!assessment.allowAutoTrial) {
+      await db
+        .prepare(
+          `UPDATE businesses
+           SET trial_eligible = 0, trial_review_status = 'flagged_duplicate', trial_review_reason = ?,
+               owner_email_canonical = ?, owner_phone_normalized = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(assessment.reason, emailCanon, phoneNorm, nowStr, params.businessId);
 
-    return {
-      subscriptionId: subId,
-      status: 'active' as SubscriptionStatus,
-      licenceNumber: lic.licenceNumber,
-      invoice: null,
-      requiresPayment: false,
-      deferredNotice,
-    };
+      await recordAuditLog(db, {
+        businessId: params.businessId,
+        actorUserId: params.actorUserId,
+        actorName: params.actorName || params.businessName,
+        action: 'trial_duplicate_blocked_excessive',
+        entityType: 'business',
+        entityId: params.businessId,
+        newValue: {
+          priorClaimsCount: assessment.priorClaimsCount,
+          matchedBy: assessment.matchedBy,
+          reason: assessment.reason,
+        },
+      });
+    } else {
+      await db
+        .prepare(
+          `UPDATE businesses
+           SET trial_eligible = 1, trial_review_status = ?, trial_review_reason = ?,
+               owner_email_canonical = ?, owner_phone_normalized = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          assessment.reviewStatus === 'flagged_duplicate' ? 'flagged_duplicate' : 'pending_verification',
+          assessment.reason,
+          emailCanon,
+          phoneNorm,
+          nowStr,
+          params.businessId
+        );
+
+      const trialPlanName = `${plan.name} (7-Day Free Trial)`;
+      await db
+        .prepare(
+          `INSERT INTO subscriptions
+           (id, business_id, plan_id, plan_code, plan_name, status, is_trial, trial_duration_days,
+            annual_price, currency, max_staff, max_branches, features_json, starts_at, expires_at,
+            grace_period_days, grace_ends_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'pending_payment', 1, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?, ?)`
+        )
+        .run(
+          subId,
+          params.businessId,
+          plan.id,
+          plan.code,
+          trialPlanName,
+          TRIAL_DURATION_DAYS,
+          plan.effectiveAnnualPrice,
+          plan.currency,
+          plan.maxStaff,
+          plan.maxBranches,
+          JSON.stringify(plan.features),
+          nowStr,
+          nowStr
+        );
+
+      const pendingLic = await issueOrUpdateLicenceForSubscription(db, {
+        businessId: params.businessId,
+        subscriptionId: subId,
+        planName: trialPlanName,
+        expiresAt: null,
+        status: 'pending',
+        authorizedStaff: plan.maxStaff,
+        authorizedBranches: plan.maxBranches,
+        features: plan.features,
+        issuedByUserId: params.actorUserId,
+        notes: '7-day Enterprise free trial awaiting email verification',
+      });
+
+      if (params.deferTrialActivation) {
+        const deferredNotice: DeferredSubscriptionNotice | null = await dispatchSubscriptionNotification(db, {
+          businessId: params.businessId,
+          subscriptionId: subId,
+          milestone: 'registration',
+          title: `Verify Email to Start Your 7-Day Free Trial — ${params.businessName}`,
+          message: `Verify your registered email using the 6-digit OTP to activate your 7-day Enterprise free trial (${pendingLic.licenceNumber}).`,
+          notifyPlatformAdmins: true,
+          adminTitle: `New Business Registered (Trial Pending Email Verification): ${params.businessName}`,
+          adminMessage: `${params.businessName} registered for the 7-day Enterprise free trial and awaits email verification.`,
+          deferExternalDispatch: params.deferExternalDispatch,
+        });
+
+        return {
+          subscriptionId: subId,
+          status: 'pending_payment' as SubscriptionStatus,
+          isTrial: true,
+          trialPendingVerification: true,
+          licenceNumber: pendingLic.licenceNumber,
+          invoice: null,
+          requiresPayment: false,
+          deferredNotice,
+        };
+      }
+
+      const activated = await activateEligibleSevenDayTrial(db, {
+        businessId: params.businessId,
+        ownerUserId: params.actorUserId,
+        actorName: params.actorName || params.businessName,
+        ownerEmail: params.ownerEmail,
+        ownerPhone: params.ownerPhone,
+        businessName: params.businessName,
+        city: params.city,
+        deferExternalDispatch: params.deferExternalDispatch,
+      });
+
+      return {
+        subscriptionId: activated.subscriptionId || subId,
+        status: (activated.activated ? 'active' : 'pending_payment') as SubscriptionStatus,
+        isTrial: true,
+        trialPendingVerification: false,
+        licenceNumber: activated.licenceNumber || pendingLic.licenceNumber,
+        invoice: null,
+        requiresPayment: Boolean(activated.blockedForAbuse),
+        deferredNotice: activated.deferredNotice,
+      };
+    }
   }
 
   // Standard paid plan registration -> Pending activation + generated annual invoice
@@ -793,6 +1448,7 @@ export async function activateOrRenewSubscriptionFromVerifiedPayment(
   // If active/expiring_soon and existing expiry is in the future, extend FROM existing expiry_date!
   // Otherwise (pending_payment, expired, grace_period, suspended), start new annual period FROM now!
   const currentStatus = String(sub?.status || 'pending_payment');
+  const convertingFromTrial = Boolean(sub && Number(sub.is_trial || 0) === 1);
   const existingExpiry = sub?.expires_at ? new Date(String(sub.expires_at)) : null;
   const isUnexpiredActive =
     sub &&
@@ -815,6 +1471,7 @@ export async function activateOrRenewSubscriptionFromVerifiedPayment(
       .prepare(
         `UPDATE subscriptions
          SET plan_id = ?, plan_code = ?, plan_name = ?, status = 'active', is_trial = 0,
+             trial_converted_at = CASE WHEN is_trial = 1 THEN COALESCE(trial_converted_at, ?) ELSE trial_converted_at END,
              annual_price = ?, currency = ?, max_staff = ?, max_branches = ?, features_json = ?,
              starts_at = ?, expires_at = ?, grace_period_days = ?, grace_ends_at = ?,
              suspended_at = NULL, suspension_reason = '', cancelled_at = NULL, cancellation_reason = '',
@@ -825,6 +1482,7 @@ export async function activateOrRenewSubscriptionFromVerifiedPayment(
         plan.id,
         plan.code,
         plan.name,
+        nowStr,
         expectedAmount,
         plan.currency,
         plan.maxStaff,
@@ -865,10 +1523,16 @@ export async function activateOrRenewSubscriptionFromVerifiedPayment(
       );
   }
 
-  // Ensure business itself is active if it was restricted/suspended by expiry
+  // Ensure business itself is active and record trial->paid conversion if upgrading from a trial
   await tx
-    .prepare(`UPDATE businesses SET status = 'active', suspension_reason = '', updated_at = ? WHERE id = ?`)
-    .run(nowStr, businessId);
+    .prepare(
+      `UPDATE businesses
+       SET status = 'active', suspension_reason = '',
+           trial_converted_at = CASE WHEN ? = 1 THEN COALESCE(trial_converted_at, ?) ELSE trial_converted_at END,
+           updated_at = ?
+       WHERE id = ?`
+    )
+    .run(convertingFromTrial ? 1 : 0, nowStr, nowStr, businessId);
 
   const licence = await issueOrUpdateLicenceForSubscription(tx, {
     businessId,
@@ -939,11 +1603,16 @@ export async function activateOrRenewSubscriptionFromVerifiedPayment(
     businessId,
     actorUserId: params.verifiedByUserId ?? null,
     actorName: params.verifiedByName,
-    action: isUnexpiredActive ? 'subscription_renewed' : 'subscription_activated',
+    action: convertingFromTrial
+      ? 'trial_converted_to_paid'
+      : isUnexpiredActive
+      ? 'subscription_renewed'
+      : 'subscription_activated',
     entityType: 'subscription',
     entityId: subscriptionId,
     newValue: {
       planCode: plan.code,
+      convertedFromTrial: convertingFromTrial,
       licenceNumber: licence.licenceNumber,
       expiresAt: newExpiresAt,
       invoiceNumber: invoice.invoice_number,
@@ -1309,9 +1978,31 @@ export async function submitGnvBankTransfer(
 }
 
 export async function getBusinessSubscriptionSummary(db: DbClient, businessId: string) {
-  const sub = await ensureBusinessSubscriptionInitialized(db, businessId);
-  const [licence, staffRow, branchRow, invoices, payments, onboarding, notifications, platformBank] =
+  let sub = await ensureBusinessSubscriptionInitialized(db, businessId);
+  const nowMs = Date.now();
+  const isTrialSub = Number(sub.is_trial || 0) === 1;
+  if (isTrialSub && ['active', 'expiring_soon', 'grace_period'].includes(String(sub.status)) && sub.expires_at) {
+    if (nowMs >= new Date(String(sub.expires_at)).getTime()) {
+      const nowStr = nowIso();
+      await db
+        .prepare(`UPDATE subscriptions SET status = 'expired', grace_period_days = 0, grace_ends_at = expires_at, updated_at = ? WHERE id = ?`)
+        .run(nowStr, String(sub.id));
+      await db
+        .prepare(`UPDATE licences SET status = 'expired', updated_at = ? WHERE subscription_id = ?`)
+        .run(nowStr, String(sub.id));
+      sub = { ...sub, status: 'expired', grace_period_days: 0 };
+    }
+  }
+
+  const [bizRow, licence, staffRow, branchRow, invoices, payments, onboarding, notifications, platformBank] =
     await Promise.all([
+      db
+        .prepare(
+          `SELECT timezone, trial_eligible, trial_started_at, trial_ends_at, trial_consumed_at,
+                  trial_converted_at, trial_review_status, trial_review_reason
+           FROM businesses WHERE id = ?`
+        )
+        .get(businessId) as Promise<Record<string, unknown> | undefined>,
       db.prepare(`SELECT * FROM licences WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`).get(businessId) as Promise<Record<string, unknown> | undefined>,
       db.prepare(`SELECT COUNT(*) AS cnt FROM employees WHERE business_id = ? AND status = 'active'`).get(businessId) as Promise<{ cnt: number }>,
       db.prepare(`SELECT COUNT(*) AS cnt FROM branches WHERE business_id = ? AND is_active = 1`).get(businessId) as Promise<{ cnt: number }>,
@@ -1323,9 +2014,21 @@ export async function getBusinessSubscriptionSummary(db: DbClient, businessId: s
     ]);
 
   const expiresAt = sub.expires_at ? String(sub.expires_at) : null;
-  const remainingDays = expiresAt
-    ? Math.max(0, Math.ceil((new Date(expiresAt).getTime() - Date.now()) / 86_400_000))
-    : 0;
+  const trialStartedAt = sub.trial_started_at
+    ? String(sub.trial_started_at)
+    : isTrialSub && sub.starts_at
+    ? String(sub.starts_at)
+    : bizRow?.trial_started_at
+    ? String(bizRow.trial_started_at)
+    : null;
+  const trialEndsAt = sub.trial_ends_at
+    ? String(sub.trial_ends_at)
+    : isTrialSub && expiresAt
+    ? expiresAt
+    : bizRow?.trial_ends_at
+    ? String(bizRow.trial_ends_at)
+    : null;
+  const timing = formatRemainingTrialTime(expiresAt);
 
   return {
     subscription: {
@@ -1335,7 +2038,19 @@ export async function getBusinessSubscriptionSummary(db: DbClient, businessId: s
       planCode: String(sub.plan_code),
       planName: String(sub.plan_name),
       status: String(sub.status) as SubscriptionStatus,
-      isTrial: Number(sub.is_trial || 0) === 1,
+      isTrial: isTrialSub,
+      trialDurationDays: Number(sub.trial_duration_days || TRIAL_DURATION_DAYS),
+      trialStartedAt,
+      trialEndsAt,
+      trialConvertedAt: sub.trial_converted_at
+        ? String(sub.trial_converted_at)
+        : bizRow?.trial_converted_at
+        ? String(bizRow.trial_converted_at)
+        : null,
+      trialEligible: Number(bizRow?.trial_eligible ?? 1) === 1,
+      trialReviewStatus: String(bizRow?.trial_review_status || 'none'),
+      trialReviewReason: String(bizRow?.trial_review_reason || ''),
+      businessTimezone: String(bizRow?.timezone || 'Africa/Lagos'),
       annualPrice: Number(sub.annual_price || 0),
       currency: String(sub.currency || 'NGN'),
       maxStaff: Number(sub.max_staff || 3),
@@ -1343,8 +2058,12 @@ export async function getBusinessSubscriptionSummary(db: DbClient, businessId: s
       features: safeJsonParse<SaasFeatureKey[]>(sub.features_json, []),
       startsAt: sub.starts_at ? String(sub.starts_at) : null,
       expiresAt,
-      remainingDays,
-      gracePeriodDays: Number(sub.grace_period_days || 7),
+      remainingDays: timing.remainingDays,
+      remainingHours: timing.remainingHours,
+      remainingMinutes: timing.remainingMinutes,
+      remainingMs: timing.remainingMs,
+      remainingLabel: timing.remainingLabel,
+      gracePeriodDays: isTrialSub ? 0 : Number(sub.grace_period_days ?? 7),
       graceEndsAt: sub.grace_ends_at ? String(sub.grace_ends_at) : null,
       suspensionReason: String(sub.suspension_reason || ''),
       autoRenewConsent: Number(sub.auto_renew_consent || 0) === 1,
@@ -1391,16 +2110,19 @@ export async function assertSubscriptionAccess(
 ) {
   const sub = await ensureBusinessSubscriptionInitialized(db, businessId);
   let status = String(sub.status) as SubscriptionStatus;
+  const isTrialSub = Number(sub.is_trial || 0) === 1;
   const nowMs = Date.now();
 
-  // Real-time expiry & grace guard even between cron sweeps
+  // Real-time expiry & grace guard even between cron sweeps (trials have strict 0-day unpaid grace)
   if (['active', 'expiring_soon'].includes(status) && sub.expires_at) {
     const expMs = new Date(String(sub.expires_at)).getTime();
     if (nowMs >= expMs) {
-      const graceMs = sub.grace_ends_at
+      const graceMs = isTrialSub
+        ? expMs
+        : sub.grace_ends_at
         ? new Date(String(sub.grace_ends_at)).getTime()
         : expMs + Number(sub.grace_period_days || 7) * 86_400_000;
-      status = nowMs < graceMs ? 'grace_period' : 'expired';
+      status = !isTrialSub && nowMs < graceMs ? 'grace_period' : 'expired';
       await db
         .prepare(`UPDATE subscriptions SET status = ?, updated_at = ? WHERE id = ?`)
         .run(status, nowIso(), String(sub.id));
@@ -1408,10 +2130,13 @@ export async function assertSubscriptionAccess(
         .prepare(`UPDATE licences SET status = ?, updated_at = ? WHERE subscription_id = ?`)
         .run(status, nowIso(), String(sub.id));
     }
-  } else if (status === 'grace_period' && sub.grace_ends_at && nowMs >= new Date(String(sub.grace_ends_at)).getTime()) {
+  } else if (
+    status === 'grace_period' &&
+    (isTrialSub || (sub.grace_ends_at && nowMs >= new Date(String(sub.grace_ends_at)).getTime()))
+  ) {
     status = 'expired';
     await db
-      .prepare(`UPDATE subscriptions SET status = 'expired', updated_at = ? WHERE id = ?`)
+      .prepare(`UPDATE subscriptions SET status = 'expired', grace_period_days = CASE WHEN is_trial = 1 THEN 0 ELSE grace_period_days END, updated_at = ? WHERE id = ?`)
       .run(nowIso(), String(sub.id));
     await db
       .prepare(`UPDATE licences SET status = 'expired', updated_at = ? WHERE subscription_id = ?`)
@@ -1423,6 +2148,10 @@ export async function assertSubscriptionAccess(
     const reasonText =
       status === 'suspended'
         ? `Business account suspended${sub.suspension_reason ? `: ${sub.suspension_reason}` : ''}. Contact GNV Support or settle billing.`
+        : isTrialSub && status === 'pending_payment'
+        ? 'Verify your registered email address to activate your 7-day free trial, or select an annual plan in Manager -> Subscription & Billing.'
+        : isTrialSub && status === 'expired'
+        ? 'Your 7-day free trial has expired. Your business data is safely preserved—upgrade to Essential, Professional, or Enterprise in Manager -> Subscription & Billing.'
         : status === 'pending_payment'
         ? 'Your GNV subscription payment is pending verification. Complete payment in Manager -> Subscription & Billing to unlock operations.'
         : `Your GNV annual subscription has ${status}. Renew in Manager -> Subscription & Billing to restore operations.`;

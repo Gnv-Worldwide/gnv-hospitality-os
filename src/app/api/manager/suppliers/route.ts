@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId } from '@/lib/db/client';
 import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -9,6 +10,7 @@ export async function GET(req: NextRequest) {
     const rawSession = await requireSession(req);
     const session = requireManagementSession(rawSession);
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const suppliers = await db
       .prepare(`SELECT * FROM suppliers WHERE business_id = ? ORDER BY name ASC`)
       .all(session.businessId);
@@ -31,6 +33,7 @@ export async function POST(req: NextRequest) {
     }
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const id = newId('sup');
     await db
       .prepare(

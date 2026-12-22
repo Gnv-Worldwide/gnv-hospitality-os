@@ -5,6 +5,7 @@ import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { getPlatformDomainConfig } from '@/lib/domain/qr';
 import { recordStockMovement } from '@/lib/domain/inventory';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -106,6 +107,7 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const kind = String(body.kind || 'product');
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     if (kind === 'product_category') {
       requirePermission(session, PERMISSIONS.PRODUCTS_CREATE);

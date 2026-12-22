@@ -4,6 +4,7 @@ import { requireManagementSession, requirePermission, requireSession } from '@/l
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { recordStockMovement } from '@/lib/domain/inventory';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { generateRef, handleApiError, roundMoney } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -11,6 +12,7 @@ export async function GET(req: NextRequest) {
     const rawSession = await requireSession(req);
     const session = requireManagementSession(rawSession);
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     const purchaseOrders = (await db
       .prepare(
@@ -52,6 +54,7 @@ export async function POST(req: NextRequest) {
 
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     if (body.action === 'receive' && body.purchaseOrderId) {
       const poId = String(body.purchaseOrderId);

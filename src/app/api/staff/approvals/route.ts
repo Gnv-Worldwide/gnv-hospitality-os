@@ -6,6 +6,7 @@ import {
   requireTenantStaffSession,
 } from '@/lib/auth/session';
 import { ApprovalRequestType, submitApprovalRequest } from '@/lib/domain/approvals';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -14,6 +15,7 @@ export async function GET(req: NextRequest) {
     const session = requireTenantStaffSession(rawSession);
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const requests = await db
       .prepare(
         `SELECT ar.*, d.name AS department_name
@@ -42,6 +44,7 @@ export async function POST(req: NextRequest) {
     }
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const deptRow = departmentId
       ? ((await db
           .prepare(`SELECT branch_id FROM departments WHERE id = ?`)

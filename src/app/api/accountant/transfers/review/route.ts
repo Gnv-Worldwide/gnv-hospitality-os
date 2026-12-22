@@ -4,6 +4,7 @@ import { requireAccountantSession, requirePermission, requireSession } from '@/l
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { applyPaymentToFolio } from '@/lib/domain/folios';
 import { createNotification, recordAuditLog } from '@/lib/domain/audit';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
@@ -22,6 +23,7 @@ export async function POST(req: NextRequest) {
     }
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const sub = (await db
       .prepare(`SELECT * FROM bank_transfer_submissions WHERE id = ? AND business_id = ?`)
       .get(submissionId, session.businessId)) as Record<string, unknown> | undefined;

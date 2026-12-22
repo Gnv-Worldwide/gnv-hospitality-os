@@ -12,6 +12,7 @@ import { PERMISSIONS } from '@/lib/auth/permissions';
 import { MovementType, recordStockMovement } from '@/lib/domain/inventory';
 import { createLossPreventionAlert } from '@/lib/domain/loss-prevention';
 import { getOrCreateOpenShift } from '@/lib/domain/shifts';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -58,6 +59,7 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const product = (await db
       .prepare(`SELECT id, business_id, branch_id, department_id, name FROM products WHERE id = ?`)
       .get(String(body.productId || ''))) as

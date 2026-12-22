@@ -306,7 +306,12 @@ export async function verifyEmailOtp(
     );
   }
 
-  // Single-use: mark consumed atomically
-  await db.prepare(`UPDATE email_otp_codes SET consumed_at = ? WHERE id = ?`).run(nowIso(), row.id);
+  // Single-use: mark consumed atomically so parallel requests cannot double-redeem the same OTP
+  const consumeRes = await db
+    .prepare(`UPDATE email_otp_codes SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL`)
+    .run(nowIso(), row.id);
+  if (Number(consumeRes.changes || 0) === 0) {
+    throw new DomainError('Verification code is invalid or expired. Please request a new code.', 400, 'OTP_INVALID');
+  }
   return { otpId: row.id, userId: row.user_id, email: row.email };
 }

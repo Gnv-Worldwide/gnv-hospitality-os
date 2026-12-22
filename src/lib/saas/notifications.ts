@@ -23,7 +23,12 @@ export type SubscriptionMilestone =
   | 'suspended'
   | 'reactivated'
   | 'renewal_success'
-  | 'payment_failed';
+  | 'payment_failed'
+  | 'trial_activated'
+  | 'trial_3d'
+  | 'trial_1d'
+  | 'trial_expired'
+  | 'trial_duplicate_flagged';
 
 async function sendOptionalEmail(
   to: string,

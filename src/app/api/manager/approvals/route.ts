@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTransaction } from '@/lib/db/client';
 import { requireManagementSession, requireSession } from '@/lib/auth/session';
 import { reviewApprovalRequest } from '@/lib/domain/approvals';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -47,6 +48,8 @@ export async function POST(req: NextRequest) {
     const rawSession = await requireSession(req);
     const session = requireManagementSession(rawSession);
     const body = await req.json();
+    const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     const result = await withTransaction((tx) =>
       reviewApprovalRequest(tx, {

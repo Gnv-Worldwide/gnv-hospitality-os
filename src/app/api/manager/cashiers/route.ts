@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
 import { requireManagementSession, requireSession } from '@/lib/auth/session';
 import { computeCashierDrawerMetrics } from '@/lib/domain/cashier';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -12,6 +13,7 @@ export async function GET(req: NextRequest) {
     const branchId = searchParams.get('branchId') || null;
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const rows = (await db
       .prepare(
         `SELECT cs.*, b.name AS branch_name, d.name AS department_name

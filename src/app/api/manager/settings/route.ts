@@ -6,6 +6,7 @@ import { recordAuditLog } from '@/lib/domain/audit';
 import { encryptSecret } from '@/lib/auth/crypto';
 import { syncBusinessEmailDirectory } from '@/lib/email/centre';
 import { normalizeGuestRegistrationConfig } from '@/lib/domain/guest-registration';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError, safeJsonParse } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -57,6 +58,8 @@ export async function PATCH(req: NextRequest) {
     requirePermission(session, PERMISSIONS.BUSINESS_SETTINGS_MANAGE);
 
     const body = await req.json();
+    const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     await withTransaction(async (tx) => {
       await tx
@@ -203,7 +206,6 @@ export async function PATCH(req: NextRequest) {
       });
     });
 
-    const db = await getDb();
     await syncBusinessEmailDirectory(db, session.businessId);
 
     return NextResponse.json({ ok: true });

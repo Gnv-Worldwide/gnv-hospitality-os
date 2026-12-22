@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { withTransaction } from '@/lib/db/client';
+import { getDb, withTransaction } from '@/lib/db/client';
 import {
   hasPermission,
   requireAccountantSession,
@@ -8,6 +8,7 @@ import {
 } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { applyPaymentToFolio } from '@/lib/domain/folios';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function POST(
@@ -20,6 +21,8 @@ export async function POST(
     requirePermission(session, PERMISSIONS.POS_PAYMENTS_COLLECT);
 
     const { id } = await context.params;
+    const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const body = await req.json();
     const isDiscountAuth = hasPermission(session, PERMISSIONS.POS_DISCOUNT_APPLY);
 

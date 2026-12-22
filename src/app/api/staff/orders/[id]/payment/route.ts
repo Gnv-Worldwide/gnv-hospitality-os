@@ -8,6 +8,7 @@ import {
 } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { processOrderPaymentOrRefund } from '@/lib/domain/orders';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function POST(
@@ -28,6 +29,7 @@ export async function POST(
     }
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const order = (await db.prepare(`SELECT business_id FROM orders WHERE id = ?`).get(id)) as
       | { business_id: string }
       | undefined;

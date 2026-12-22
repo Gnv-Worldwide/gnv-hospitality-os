@@ -1125,27 +1125,35 @@ export async function sendSubscriptionReminderEmail(
 
   const logId = newId('elg');
   const now = nowIso();
-  await db
-    .prepare(
-      `INSERT INTO email_delivery_logs
-       (id, campaign_id, business_id, contact_id, subscription_id, reminder_interval_key, idempotency_key,
-        category, recipient_email, recipient_name, subject, body_html, status, sent_by_name, created_at, updated_at)
-       VALUES (?, NULL, ?, ?, ?, ?, ?, 'subscription', ?, ?, ?, ?, 'queued', 'GNV Subscription Scheduler', ?, ?)`
-    )
-    .run(
-      logId,
-      params.businessId,
-      contact.id,
-      params.subscriptionId,
-      params.intervalKey,
-      idempKey,
-      contact.email,
-      params.businessName,
-      rendered.subject,
-      rendered.html,
-      now,
-      now
-    );
+  try {
+    await db
+      .prepare(
+        `INSERT INTO email_delivery_logs
+         (id, campaign_id, business_id, contact_id, subscription_id, reminder_interval_key, idempotency_key,
+          category, recipient_email, recipient_name, subject, body_html, status, sent_by_name, created_at, updated_at)
+         VALUES (?, NULL, ?, ?, ?, ?, ?, 'subscription', ?, ?, ?, ?, 'queued', 'GNV Subscription Scheduler', ?, ?)`
+      )
+      .run(
+        logId,
+        params.businessId,
+        contact.id,
+        params.subscriptionId,
+        params.intervalKey,
+        idempKey,
+        contact.email,
+        params.businessName,
+        rendered.subject,
+        rendered.html,
+        now,
+        now
+      );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+    if (msg.includes('unique') || msg.includes('constraint') || msg.includes('duplicate')) {
+      return { skippedDuplicate: true };
+    }
+    throw err;
+  }
 
   const sendRes = await sendSingleLoggedEmail(db, {
     logId,

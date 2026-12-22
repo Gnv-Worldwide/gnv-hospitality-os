@@ -15,8 +15,10 @@ import {
   addCalendarYears,
   addDays,
   ensureBusinessSubscriptionInitialized,
+  formatRemainingTrialTime,
   getPlatformBankConfig,
   getPlatformGatewayPublicStatus,
+  TRIAL_DURATION_DAYS,
 } from './subscriptions';
 
 export async function getSuperAdminOverview(
@@ -42,11 +44,14 @@ export async function getSuperAdminOverview(
 
   const businessesRows = (await db
     .prepare(
-      `SELECT b.id, b.slug, b.name, b.category, b.currency, b.status AS business_status, b.suspension_reason, b.created_at,
+      `SELECT b.id, b.slug, b.name, b.category, b.currency, b.timezone, b.status AS business_status, b.suspension_reason, b.created_at,
+              b.trial_eligible, b.trial_started_at, b.trial_ends_at, b.trial_consumed_at, b.trial_converted_at,
+              b.trial_review_status, b.trial_review_reason,
               bp.email AS business_email, bp.phone AS business_phone,
               s.id AS subscription_id, s.plan_code, s.plan_name, s.status AS subscription_status,
-              s.is_trial, s.annual_price, s.max_staff, s.max_branches, s.starts_at, s.expires_at, s.grace_ends_at,
+              s.is_trial, s.trial_duration_days, s.annual_price, s.max_staff, s.max_branches, s.starts_at, s.expires_at, s.grace_ends_at,
               l.id AS licence_id, l.licence_number, l.status AS licence_status,
+              tc.review_status AS trial_claim_review_status, tc.review_notes AS trial_claim_notes, tc.claimed_at AS trial_claimed_at,
               (SELECT COUNT(*) FROM employees e WHERE e.business_id = b.id AND e.status = 'active') AS staff_count,
               (SELECT COUNT(*) FROM branches br WHERE br.business_id = b.id AND br.is_active = 1) AS branch_count,
               (SELECT COALESCE(SUM(sp.amount), 0) FROM subscription_payments sp WHERE sp.business_id = b.id AND sp.status = 'paid') AS total_paid_subscription
@@ -54,12 +59,14 @@ export async function getSuperAdminOverview(
        LEFT JOIN business_profiles bp ON bp.business_id = b.id
        LEFT JOIN subscriptions s ON s.id = (SELECT s2.id FROM subscriptions s2 WHERE s2.business_id = b.id ORDER BY s2.created_at DESC LIMIT 1)
        LEFT JOIN licences l ON l.business_id = b.id
+       LEFT JOIN trial_claims tc ON tc.business_id = b.id
        ORDER BY b.created_at DESC`
     )
     .all()) as Array<Record<string, unknown>>;
 
   const nowMs = Date.now();
   const in30DaysMs = nowMs + 30 * 86_400_000;
+  const in3DaysMs = nowMs + 3 * 86_400_000;
 
   let totalBusinesses = 0;
   let activeSubscriptions = 0;
@@ -67,6 +74,12 @@ export async function getSuperAdminOverview(
   let suspendedBusinesses = 0;
   let pendingVerificationCount = 0;
   let approachingExpiryCount = 0;
+  let activeTrials = 0;
+  let expiringTrials = 0;
+  let expiredTrials = 0;
+  let flaggedTrialClaims = 0;
+  let convertedTrialsCount = 0;
+  let totalClaimedTrials = 0;
 
   const pendingPaymentsBizSet = new Set(
     (
@@ -84,6 +97,14 @@ export async function getSuperAdminOverview(
     totalBusinesses += 1;
     const subStatus = String(b.subscription_status || '');
     const bizStatus = String(b.business_status || '');
+    const isTrial = Number(b.is_trial || 0) === 1;
+    const reviewStatus = String(b.trial_claim_review_status || b.trial_review_status || 'none');
+    const converted = Boolean(b.trial_converted_at);
+    const claimedTrial = Boolean(b.trial_consumed_at) || isTrial;
+    const timing = formatRemainingTrialTime(b.expires_at ? String(b.expires_at) : null);
+    b.trial_remaining_label = isTrial ? timing.remainingLabel : null;
+    b.trial_remaining_hours = isTrial ? Math.round(timing.remainingMs / 3_600_000) : null;
+
     if (subStatus === 'active' || subStatus === 'expiring_soon') activeSubscriptions += 1;
     if (subStatus === 'expired') expiredSubscriptions += 1;
     if (subStatus === 'suspended' || bizStatus === 'suspended') suspendedBusinesses += 1;
@@ -93,8 +114,18 @@ export async function getSuperAdminOverview(
     if (b.expires_at) {
       const expMs = new Date(String(b.expires_at)).getTime();
       if (expMs > nowMs && expMs <= in30DaysMs) approachingExpiryCount += 1;
+      if (isTrial && ['active', 'expiring_soon'].includes(subStatus) && expMs > nowMs && expMs <= in3DaysMs) {
+        expiringTrials += 1;
+      }
     }
+    if (isTrial && ['active', 'expiring_soon'].includes(subStatus)) activeTrials += 1;
+    if (isTrial && subStatus === 'expired') expiredTrials += 1;
+    if (reviewStatus === 'flagged_duplicate') flaggedTrialClaims += 1;
+    if (claimedTrial) totalClaimedTrials += 1;
+    if (converted) convertedTrialsCount += 1;
   }
+  const trialConversionRatePct =
+    totalClaimedTrials > 0 ? Math.round((convertedTrialsCount / totalClaimedTrials) * 1000) / 10 : 0;
 
   // Revenue Analytics (strictly from verified subscription_payments — NEVER hotel customer payments!)
   const paymentWhere: string[] = ['1=1'];
@@ -170,7 +201,20 @@ export async function getSuperAdminOverview(
   const search = (filters?.search || '').trim().toLowerCase();
   const filteredBusinesses = businessesRows.filter((b) => {
     if (filters?.plan && String(b.plan_code) !== filters.plan) return false;
-    if (filters?.status && String(b.subscription_status) !== filters.status) return false;
+    if (filters?.status) {
+      const st = filters.status;
+      if (st === 'trial_active') {
+        if (Number(b.is_trial || 0) !== 1 || !['active', 'expiring_soon'].includes(String(b.subscription_status))) return false;
+      } else if (st === 'trial_expired') {
+        if (Number(b.is_trial || 0) !== 1 || String(b.subscription_status) !== 'expired') return false;
+      } else if (st === 'trial_flagged') {
+        if (String(b.trial_claim_review_status || b.trial_review_status || '') !== 'flagged_duplicate') return false;
+      } else if (st === 'trial_converted') {
+        if (!b.trial_converted_at) return false;
+      } else if (String(b.subscription_status) !== st) {
+        return false;
+      }
+    }
     if (filters?.dateFrom && String(b.created_at) < filters.dateFrom) return false;
     if (filters?.dateTo && String(b.created_at) > `${filters.dateTo}T23:59:59.999Z`) return false;
     if (search) {
@@ -248,6 +292,12 @@ export async function getSuperAdminOverview(
       pendingTransfersCount,
       failedPaymentsCount,
       outstandingInvoicesCount: outstandingInvoices.length,
+      activeTrials,
+      expiringTrials,
+      expiredTrials,
+      flaggedTrialClaims,
+      convertedTrialsCount,
+      trialConversionRatePct,
     },
     businessOwnedVolume,
     revenueByPlan: Array.from(revenueByPlanMap.entries()).map(([planName, total]) => ({ planName, total })),
@@ -311,9 +361,10 @@ export async function adminPerformBusinessAction(
   db: DbClient,
   params: {
     businessId: string;
-    action: 'activate' | 'suspend' | 'reactivate' | 'extend' | 'change_plan' | 'cancel';
+    action: 'activate' | 'suspend' | 'reactivate' | 'extend' | 'change_plan' | 'cancel' | 'extend_trial' | 'review_trial';
     planCodeOrId?: string;
     extendDays?: number;
+    reviewDecision?: 'approve' | 'reject';
     reason: string;
     actorUserId: string;
     actorName: string;
@@ -481,6 +532,85 @@ export async function adminPerformBusinessAction(
         issuedByUserId: params.actorUserId,
         notes: `Plan changed to ${newPlan.name}: ${reason}`,
       });
+    } else if (params.action === 'extend_trial') {
+      if (Number(sub.is_trial || 0) !== 1) {
+        throw new DomainError('Only active or expired free trial subscriptions can be extended as a trial.', 400);
+      }
+      const days = Math.max(1, Math.min(30, Number(params.extendDays || TRIAL_DURATION_DAYS)));
+      const base =
+        sub.expires_at && new Date(String(sub.expires_at)).getTime() > now.getTime()
+          ? new Date(String(sub.expires_at))
+          : now;
+      const newExpiresAt = addDays(base, days).toISOString();
+
+      await tx
+        .prepare(
+          `UPDATE subscriptions
+           SET status = 'active', trial_ends_at = ?, expires_at = ?, grace_period_days = 0, grace_ends_at = ?,
+               last_reminder_stage = '', updated_at = ?
+           WHERE id = ?`
+        )
+        .run(newExpiresAt, newExpiresAt, newExpiresAt, nowStr, subId);
+      await tx
+        .prepare(
+          `UPDATE businesses
+           SET status = 'active', suspension_reason = '', trial_ends_at = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(newExpiresAt, nowStr, params.businessId);
+
+      await issueOrUpdateLicenceForSubscription(tx, {
+        businessId: params.businessId,
+        subscriptionId: subId,
+        planName: String(sub.plan_name),
+        expiresAt: newExpiresAt,
+        status: 'active',
+        authorizedStaff: Number(sub.max_staff || 30),
+        authorizedBranches: Number(sub.max_branches || 5),
+        features: safeJsonParse<string[]>(sub.features_json, []),
+        issuedByUserId: params.actorUserId,
+        notes: `Super Admin trial extension +${days}d: ${reason}`,
+      });
+
+      pendingNotice = await dispatchSubscriptionNotification(tx, {
+        businessId: params.businessId,
+        subscriptionId: subId,
+        milestone: 'reactivated',
+        title: `7-Day Trial Extended (+${days} Days)`,
+        message: `GNV Worldwide extended your trial period until ${newExpiresAt.slice(0, 10)} UTC. Note: ${reason}`,
+        deferExternalDispatch: true,
+      });
+    } else if (params.action === 'review_trial') {
+      const decision = params.reviewDecision === 'reject' ? 'rejected' : 'approved';
+      await tx
+        .prepare(
+          `UPDATE businesses
+           SET trial_review_status = ?, trial_review_reason = ?,
+               trial_eligible = CASE WHEN ? = 'rejected' THEN 0 ELSE trial_eligible END,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(decision, reason, decision, nowStr, params.businessId);
+      await tx
+        .prepare(
+          `UPDATE trial_claims
+           SET review_status = ?, review_notes = ?, reviewed_by_user_id = ?, reviewed_at = ?
+           WHERE business_id = ?`
+        )
+        .run(decision, reason, params.actorUserId, nowStr, params.businessId);
+
+      if (decision === 'rejected' && Number(sub.is_trial || 0) === 1) {
+        await tx
+          .prepare(
+            `UPDATE subscriptions
+             SET status = 'expired', cancellation_reason = ?, updated_at = ?
+             WHERE id = ?`
+          )
+          .run(`Trial rejected during GNV review: ${reason}`, nowStr, subId);
+        await tx
+          .prepare(`UPDATE licences SET status = 'expired', notes = ?, updated_at = ? WHERE subscription_id = ?`)
+          .run(`Trial rejected during GNV review: ${reason}`, nowStr, subId);
+      }
     }
 
     await recordAuditLog(tx, {

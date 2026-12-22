@@ -9,6 +9,7 @@ import {
   recordSupplierPayment,
   reviewPurchaseRequest,
 } from '@/lib/domain/enterprise';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -31,6 +32,7 @@ export async function POST(req: NextRequest) {
     requirePermission(session, PERMISSIONS.PROCUREMENT_MANAGE);
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     const kind = String(body.kind || '');
     if (kind === 'purchase_request') {
@@ -92,6 +94,7 @@ export async function PATCH(req: NextRequest) {
     requirePermission(session, PERMISSIONS.INVENTORY_APPROVE);
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     if (body.kind === 'review_purchase_request') {
       const status = String(body.status || '') as 'approved' | 'rejected';

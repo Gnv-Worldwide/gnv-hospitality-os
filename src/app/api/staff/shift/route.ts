@@ -9,6 +9,7 @@ import {
 } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { buildShiftSummary, closeShift, getOrCreateOpenShift } from '@/lib/domain/shifts';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -25,6 +26,7 @@ export async function GET(req: NextRequest) {
     await assertDepartmentAccessOrAlert(session, departmentId, 'view shift summary');
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const dept = (await db
       .prepare(`SELECT id, branch_id FROM departments WHERE id = ? AND business_id = ?`)
       .get(departmentId, session.businessId)) as { id: string; branch_id: string } | undefined;
@@ -61,6 +63,7 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const shiftId = String(body.shiftId || '');
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const shift = (await db
       .prepare(`SELECT business_id, department_id FROM shifts WHERE id = ? AND business_id = ?`)
       .get(shiftId, session.businessId)) as { business_id: string; department_id: string } | undefined;

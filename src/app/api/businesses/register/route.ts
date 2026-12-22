@@ -63,7 +63,13 @@ export async function POST(req: NextRequest) {
     const ownerPassword = typeof body.ownerPassword === 'string' ? body.ownerPassword : '';
     const planCode = body.planCode ? String(body.planCode).trim() : '';
     const promoCode = body.promoCode ? String(body.promoCode).trim() : '';
-    const activateTrial = body.activateTrial === true || !planCode;
+    const rawStartMode = typeof body.startMode === 'string' ? body.startMode.trim() : '';
+    const startMode: 'trial' | 'pay_now' | undefined =
+      rawStartMode === 'trial' || rawStartMode === 'pay_now' ? rawStartMode : undefined;
+    const activateTrial =
+      startMode === 'trial' ||
+      body.activateTrial === true ||
+      (!startMode && !planCode);
     const enforceEmailOtp = process.env.NODE_ENV !== 'test' || body.requireEmailVerification === true;
     const idempotencyKey = String(
       body.idempotencyKey || req.headers.get('x-idempotency-key') || ''
@@ -248,9 +254,9 @@ export async function POST(req: NextRequest) {
 
           if (existingEmp) {
             const existingSub = (await tx
-              .prepare(`SELECT id, status, plan_name, annual_price, currency FROM subscriptions WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`)
+              .prepare(`SELECT id, status, is_trial, plan_name, annual_price, currency FROM subscriptions WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`)
               .get(existingEmp.biz_id)) as
-              | { id: string; status: string; plan_name: string; annual_price: number; currency: string }
+              | { id: string; status: string; is_trial: number; plan_name: string; annual_price: number; currency: string }
               | undefined;
             const existingLic = (await tx
               .prepare(`SELECT licence_number FROM licences WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`)
@@ -265,7 +271,13 @@ export async function POST(req: NextRequest) {
                 planCode: planCode || undefined,
                 promoCode: promoCode || undefined,
                 activateTrial,
+                startMode,
+                deferTrialActivation: enforceEmailOtp,
+                ownerEmail,
+                ownerPhone,
+                city,
                 actorUserId: existingUser.id,
+                actorName: existingUser.full_name,
                 deferExternalDispatch: true,
               });
               const { deferredNotice, ...pubSub } = createdSub;
@@ -289,7 +301,8 @@ export async function POST(req: NextRequest) {
                       status: existingInv.status,
                     }
                   : null,
-                requiresPayment: existingSub.status === 'pending_payment',
+                requiresPayment: existingSub.status === 'pending_payment' && Number(existingSub.is_trial || 0) !== 1,
+                isTrial: Number(existingSub.is_trial || 0) === 1,
               };
             }
 
@@ -463,7 +476,13 @@ export async function POST(req: NextRequest) {
         planCode: planCode || undefined,
         promoCode: promoCode || undefined,
         activateTrial,
+        startMode,
+        deferTrialActivation: enforceEmailOtp,
+        ownerEmail,
+        ownerPhone,
+        city,
         actorUserId: ownerUserId,
+        actorName: ownerName,
         deferExternalDispatch: true,
       });
 

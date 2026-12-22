@@ -46,6 +46,7 @@ export default function RegisterBusinessPage() {
     ownerEmail: '',
     ownerPhone: '',
     ownerPassword: '',
+    startMode: 'trial' as 'trial' | 'pay_now',
     planCode: 'essential',
     promoCode: '',
   });
@@ -104,6 +105,8 @@ export default function RegisterBusinessPage() {
         },
         body: JSON.stringify({
           ...form,
+          planCode: form.startMode === 'pay_now' ? form.planCode : '',
+          activateTrial: form.startMode === 'trial',
           idempotencyKey,
           taxRate: Number(form.taxRate),
           serviceChargeRate: Number(form.serviceChargeRate),
@@ -340,44 +343,104 @@ export default function RegisterBusinessPage() {
           <div className="space-y-4">
             <h2 className="text-xs font-bold uppercase tracking-wider text-sky-400 flex items-center gap-1.5">
               <Award className="w-4 h-4" />
-              4. Select Annual GNV Subscription Plan
+              4. Start Your 7-Day Free Trial or Select Annual Plan
             </h2>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              {plans.map((p) => {
-                const selected = form.planCode === p.code;
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => setForm((prev) => ({ ...prev, planCode: p.code }))}
-                    className={`text-left rounded-2xl border p-4 transition flex flex-col justify-between gap-2 ${
-                      selected
-                        ? 'border-sky-500 bg-sky-500/15 ring-1 ring-sky-400'
-                        : 'border-[var(--border-subtle)] bg-[var(--bg-app)] hover:border-sky-500/40'
-                    }`}
-                  >
-                    <div>
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="font-bold text-sm">{p.name}</span>
-                        {p.promoLabel && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400 font-semibold">
-                            {p.promoLabel}
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-base font-bold text-sky-400 mt-1">
-                        {formatMoney(p.effectiveAnnualPrice, p.currency)}
-                        <span className="text-[11px] font-normal text-[var(--text-secondary)]"> /year</span>
-                      </div>
-                      <p className="text-[11px] text-[var(--text-secondary)] mt-1.5 line-clamp-2">{p.description}</p>
-                    </div>
-                    <div className="text-[11px] font-medium pt-2 border-t border-[var(--border-subtle)]">
-                      Up to {p.maxStaff} Staff • {p.maxBranches} Branch(es)
-                    </div>
-                  </button>
-                );
-              })}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => setForm((prev) => ({ ...prev, startMode: 'trial' }))}
+                className={`text-left rounded-2xl border p-4 transition space-y-1.5 ${
+                  form.startMode === 'trial'
+                    ? 'border-emerald-500 bg-emerald-500/15 ring-1 ring-emerald-400'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-app)] hover:border-emerald-500/40'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-sm text-emerald-300">Start Your 7-Day Free Trial – No Card Required.</span>
+                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 font-bold uppercase">
+                    Recommended
+                  </span>
+                </div>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Full Enterprise access (POS, Kitchen &amp; Bar, Inventory, Hotel &amp; Rooms, Accounting, Staff, QR Ordering &amp; Delivery) begins immediately after verifying your email.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setForm((prev) => ({ ...prev, startMode: 'pay_now' }))}
+                className={`text-left rounded-2xl border p-4 transition space-y-1.5 ${
+                  form.startMode === 'pay_now'
+                    ? 'border-sky-500 bg-sky-500/15 ring-1 ring-sky-400'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-app)] hover:border-sky-500/40'
+                }`}
+              >
+                <div className="font-bold text-sm">Select Annual Plan &amp; Pay Immediately</div>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Skip the trial and activate an annual Essential, Professional, or Enterprise licence right away via Paystack or Bank Transfer.
+                </p>
+              </button>
             </div>
+
+            {form.startMode === 'trial' ? (
+              <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-4 text-xs space-y-2">
+                <div className="font-bold text-emerald-300">
+                  Included During Your 7-Day Free Trial (Enterprise Tier • Up to 30 Staff • 5 Branches):
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-[var(--text-secondary)]">
+                  <div>• POS &amp; Department Billing</div>
+                  <div>• Inventory &amp; Stock Control</div>
+                  <div>• Hotel Rooms &amp; Bookings</div>
+                  <div>• Kitchen &amp; Bar KDS</div>
+                  <div>• Staff Roles &amp; Shifts</div>
+                  <div>• Accounting &amp; Closing Reports</div>
+                  <div>• QR Ordering &amp; Customer Portal</div>
+                  <div>• Hybrid Delivery &amp; Riders</div>
+                </div>
+                <div className="text-[11px] text-[var(--text-secondary)] pt-1">
+                  After 7 days, choose Essential, Professional, or Enterprise cleanly—your business records remain preserved.
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {plans.map((p) => {
+                  const selected = form.planCode === p.code;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => setForm((prev) => ({ ...prev, planCode: p.code }))}
+                      className={`text-left rounded-2xl border p-4 transition flex flex-col justify-between gap-2 ${
+                        selected
+                          ? 'border-sky-500 bg-sky-500/15 ring-1 ring-sky-400'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-app)] hover:border-sky-500/40'
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-bold text-sm">{p.name}</span>
+                          {p.promoLabel && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-400 font-semibold">
+                              {p.promoLabel}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-base font-bold text-sky-400 mt-1">
+                          {formatMoney(p.effectiveAnnualPrice, p.currency)}
+                          <span className="text-[11px] font-normal text-[var(--text-secondary)]"> /year</span>
+                        </div>
+                        <p className="text-[11px] text-[var(--text-secondary)] mt-1.5 line-clamp-2">{p.description}</p>
+                      </div>
+                      <div className="text-[11px] font-medium pt-2 border-t border-[var(--border-subtle)]">
+                        Up to {p.maxStaff} Staff • {p.maxBranches} Branch(es)
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             <div className="max-w-xs">
               <label className="block text-xs text-[var(--text-secondary)] mb-1">Promotional / Offer Code (Optional)</label>
               <input
@@ -394,7 +457,11 @@ export default function RegisterBusinessPage() {
             disabled={loading}
             className="w-full rounded-xl bg-sky-600 hover:bg-sky-500 text-white py-3 font-bold text-sm disabled:opacity-50"
           >
-            {loading ? 'Provisioning Multi-Tenant Workspace...' : 'Create Business & Proceed to Subscription Activation'}
+            {loading
+              ? 'Provisioning Multi-Tenant Workspace...'
+              : form.startMode === 'trial'
+              ? 'Create Business & Start Your 7-Day Free Trial – No Card Required'
+              : 'Create Business & Proceed to Subscription Activation'}
           </button>
 
           <div className="pt-3 border-t border-[var(--border-subtle)] text-center text-[11px] text-[var(--text-secondary)] space-y-1">

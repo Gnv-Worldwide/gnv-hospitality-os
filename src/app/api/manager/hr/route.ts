@@ -4,6 +4,7 @@ import { requireManagementSession, requirePermission, requireSession } from '@/l
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { listHrWorkspace, runConfigurablePayroll } from '@/lib/domain/enterprise';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError, roundMoney } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -25,6 +26,7 @@ export async function POST(req: NextRequest) {
     const session = requireManagementSession(rawSession);
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const kind = String(body.kind || '');
 
     if (kind === 'payroll_run') {
@@ -118,6 +120,7 @@ export async function PATCH(req: NextRequest) {
     const session = requireManagementSession(rawSession);
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const kind = String(body.kind || '');
     const now = nowIso();
 

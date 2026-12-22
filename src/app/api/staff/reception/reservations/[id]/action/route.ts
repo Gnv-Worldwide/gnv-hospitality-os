@@ -8,6 +8,7 @@ import {
 } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { performReservationAction } from '@/lib/domain/reservations';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function POST(
@@ -23,6 +24,7 @@ export async function POST(
     const body = await req.json();
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const res = (await db.prepare(`SELECT business_id FROM reservations WHERE id = ?`).get(id)) as
       | { business_id: string }
       | undefined;

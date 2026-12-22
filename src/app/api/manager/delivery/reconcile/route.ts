@@ -3,6 +3,7 @@ import { getDb } from '@/lib/db/client';
 import { requirePermission, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { reconcileRiderCashRemittance } from '@/lib/domain/delivery';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
@@ -12,6 +13,7 @@ export async function POST(req: NextRequest) {
     requirePermission(session, PERMISSIONS.DELIVERY_MANAGE);
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     if (!body.deliveryId) {
       return NextResponse.json({ error: 'deliveryId is required' }, { status: 400 });

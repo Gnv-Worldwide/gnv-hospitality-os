@@ -265,8 +265,38 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
   ensureColumnSqlite(database, 'businesses', 'customer_notification_template_json', "TEXT NOT NULL DEFAULT '{}'");
   ensureColumnSqlite(database, 'auth_rate_limit_buckets', 'expires_at_ms', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumnSqlite(database, 'auth_rate_limit_buckets', 'locked_until_ms', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'businesses', 'trial_eligible', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumnSqlite(database, 'businesses', 'trial_started_at', 'TEXT');
+  ensureColumnSqlite(database, 'businesses', 'trial_ends_at', 'TEXT');
+  ensureColumnSqlite(database, 'businesses', 'trial_consumed_at', 'TEXT');
+  ensureColumnSqlite(database, 'businesses', 'trial_converted_at', 'TEXT');
+  ensureColumnSqlite(database, 'businesses', 'trial_review_status', "TEXT NOT NULL DEFAULT 'none'");
+  ensureColumnSqlite(database, 'businesses', 'trial_review_reason', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'businesses', 'owner_email_canonical', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'businesses', 'owner_phone_normalized', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'subscriptions', 'trial_duration_days', 'INTEGER NOT NULL DEFAULT 7');
+  ensureColumnSqlite(database, 'subscriptions', 'trial_started_at', 'TEXT');
+  ensureColumnSqlite(database, 'subscriptions', 'trial_ends_at', 'TEXT');
+  ensureColumnSqlite(database, 'subscriptions', 'trial_converted_at', 'TEXT');
 
   database.exec(`
+    CREATE TABLE IF NOT EXISTS trial_claims (
+      id TEXT PRIMARY KEY,
+      business_id TEXT NOT NULL UNIQUE REFERENCES businesses(id) ON DELETE CASCADE,
+      owner_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      owner_email_canonical TEXT NOT NULL DEFAULT '',
+      owner_phone_normalized TEXT NOT NULL DEFAULT '',
+      business_fingerprint TEXT NOT NULL DEFAULT '',
+      review_status TEXT NOT NULL DEFAULT 'clear' CHECK(review_status IN ('clear', 'flagged_duplicate', 'approved', 'rejected')),
+      review_notes TEXT NOT NULL DEFAULT '',
+      claimed_at TEXT NOT NULL DEFAULT (datetime('now')),
+      reviewed_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      reviewed_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_trial_claims_email ON trial_claims(owner_email_canonical);
+    CREATE INDEX IF NOT EXISTS idx_trial_claims_phone ON trial_claims(owner_phone_normalized);
+    CREATE INDEX IF NOT EXISTS idx_trial_claims_fp ON trial_claims(business_fingerprint);
+    CREATE INDEX IF NOT EXISTS idx_businesses_trial_review ON businesses(trial_review_status, trial_ends_at);
     CREATE INDEX IF NOT EXISTS idx_payment_configs_business ON payment_provider_configs(business_id, provider);
     CREATE INDEX IF NOT EXISTS idx_bank_accounts_business ON business_bank_accounts(business_id, is_active);
     CREATE INDEX IF NOT EXISTS idx_bank_transfers_business ON bank_transfer_submissions(business_id, status);
@@ -395,10 +425,11 @@ async function ensurePgReady(pool: Pool): Promise<void> {
            (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_deliveries_biz_status') AS deliv_cnt,
            (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_hr_payroll_runs_biz') AS ent_013_cnt,
            (SELECT COUNT(*) FROM pg_policies WHERE schemaname = 'public' AND tablename = 'folio_charges' AND policyname = 'tenant_isolation_folio_charges') AS rls_014_cnt,
-           (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'auth_rate_limit_buckets' AND column_name = 'locked_until_ms') AS rate_limit_016_cnt`
+           (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'auth_rate_limit_buckets' AND column_name = 'locked_until_ms') AS rate_limit_016_cnt,
+           (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'trial_claims') AS trial_017_cnt`
       );
-      const row = meta.rows[0] as { table_cnt: number; col_cnt: number; rls_cnt: number; perf_idx_cnt: number; integrity_cnt: number; reg_stage_cnt: number; deliv_cnt: number; ent_013_cnt: number; rls_014_cnt: number; rate_limit_016_cnt: number };
-      if (row && Number(row.table_cnt) >= 6 && Number(row.col_cnt) >= 1 && Number(row.rls_cnt) >= 1 && Number(row.perf_idx_cnt) >= 1 && Number(row.integrity_cnt) >= 1 && Number(row.reg_stage_cnt) >= 1 && Number(row.deliv_cnt) >= 1 && Number(row.ent_013_cnt) >= 1 && Number(row.rls_014_cnt) >= 1 && Number(row.rate_limit_016_cnt) >= 1) {
+      const row = meta.rows[0] as { table_cnt: number; col_cnt: number; rls_cnt: number; perf_idx_cnt: number; integrity_cnt: number; reg_stage_cnt: number; deliv_cnt: number; ent_013_cnt: number; rls_014_cnt: number; rate_limit_016_cnt: number; trial_017_cnt: number };
+      if (row && Number(row.table_cnt) >= 6 && Number(row.col_cnt) >= 1 && Number(row.rls_cnt) >= 1 && Number(row.perf_idx_cnt) >= 1 && Number(row.integrity_cnt) >= 1 && Number(row.reg_stage_cnt) >= 1 && Number(row.deliv_cnt) >= 1 && Number(row.ent_013_cnt) >= 1 && Number(row.rls_014_cnt) >= 1 && Number(row.rate_limit_016_cnt) >= 1 && Number(row.trial_017_cnt) >= 1) {
         return;
       }
 
@@ -444,6 +475,7 @@ async function ensurePgReady(pool: Pool): Promise<void> {
         if (!row || Number(row.ent_013_cnt) === 0) await runPgMigrationFile(ddlPool, '013_enterprise_hr_housekeeping_procurement_support.sql');
         if (!row || Number(row.rls_014_cnt) === 0) await runPgMigrationFile(ddlPool, '015_rls_complete_and_folio_charges_fix.sql');
         if (!row || Number(row.rate_limit_016_cnt) === 0) await runPgMigrationFile(ddlPool, '016_auth_rate_limit_expiry.sql');
+        if (!row || Number(row.trial_017_cnt) === 0) await runPgMigrationFile(ddlPool, '017_seven_day_free_trial.sql');
       } finally {
         if (useDirectForDdl) {
           await ddlPool.end().catch(() => {});

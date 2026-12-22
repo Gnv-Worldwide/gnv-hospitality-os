@@ -1,6 +1,8 @@
 import { NextRequest } from 'next/server';
+import { getDb } from '@/lib/db/client';
 import { requireAccountantSession, requireSession } from '@/lib/auth/session';
 import { subscribeBusinessEvents } from '@/lib/events/bus';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export const dynamic = 'force-dynamic';
@@ -9,6 +11,8 @@ export async function GET(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
     const session = requireAccountantSession(rawSession);
+    const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     const encoder = new TextEncoder();
     let unsubscribe: (() => void) | null = null;

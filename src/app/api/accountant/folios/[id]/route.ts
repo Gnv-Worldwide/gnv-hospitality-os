@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { withTenantTransaction } from '@/lib/db/client';
+import { getDb, withTenantTransaction } from '@/lib/db/client';
 import {
   assertSameBusinessOrAlert,
   hasPermission,
@@ -9,6 +9,7 @@ import {
 import { AuthError } from '@/lib/auth/errors';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { getFolioFullDetails } from '@/lib/domain/folios';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(
@@ -30,6 +31,8 @@ export async function GET(
     }
 
     const { id } = await context.params;
+    const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const details = await withTenantTransaction(session.businessId, async (tx) => {
       const res = await getFolioFullDetails(tx, session.businessId, id);
       if (res?.folio?.business_id) {

@@ -3,6 +3,7 @@ import { getDb, withTransaction } from '@/lib/db/client';
 import { getCurrentSession } from '@/lib/auth/session';
 import { createAndRouteOrder } from '@/lib/domain/orders';
 import { initializePaymentWithProvider } from '@/lib/payments/providers';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
 import { generateRef, handleApiError } from '@/lib/utils/format';
 
@@ -41,6 +42,8 @@ export async function POST(req: NextRequest) {
     if (!targetRow || !targetType) {
       return NextResponse.json({ error: 'Invalid or expired QR code' }, { status: 404 });
     }
+
+    await assertSubscriptionAccess(db, targetRow.business_id);
 
     const session = await getCurrentSession(req);
     const guestName = String(body.guestName || session?.fullName || `${targetType === 'table' ? 'Table' : 'Room'} ${targetRow.label} Guest`).trim();

@@ -1,9 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, nowIso } from '@/lib/db/client';
+import { getDb, nowIso, withTransaction } from '@/lib/db/client';
 import { hashOtpCode, issueEmailOtp, verifyEmailOtp } from '@/lib/auth/otp';
 import { createUserSession, SESSION_COOKIE_NAME, sessionCookieOptions } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { syncBusinessEmailDirectory } from '@/lib/email/centre';
+import { deliverDeferredSubscriptionNotice } from '@/lib/saas/notifications';
+import { activateEligibleSevenDayTrial } from '@/lib/saas/subscriptions';
 import { checkRequestRateLimit, getClientIpForAudit } from '@/lib/utils/rate-limit';
 import { DEFAULT_AUTH_MAX_BODY_BYTES, DomainError, handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
@@ -77,46 +79,81 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(GENERIC_VERIFY_RESEND_RESPONSE);
     }
 
-    // Verify 6-digit OTP
+    // Verify 6-digit OTP first (committed outside rollback-able tx so failed attempt counters persist),
+    // then atomically mark user verified + activate 7-day trial in a single transaction
     const code = String(body.code || '').trim();
     const verified = await verifyEmailOtp(db, {
       email,
       purpose: 'verify_email',
       code,
     });
-
     const now = nowIso();
-    await db
-      .prepare(`UPDATE users SET email_verified = 1, email_verified_at = ?, updated_at = ? WHERE id = ?`)
-      .run(now, now, verified.userId);
 
-    const userRow = (await db
-      .prepare(
-        `SELECT u.id, u.email, u.full_name, u.portal_type, e.business_id, e.branch_id, e.role,
-                s.status AS sub_status
-         FROM users u
-         LEFT JOIN employees e ON e.user_id = u.id
-         LEFT JOIN subscriptions s ON s.business_id = e.business_id
-         WHERE u.id = ?
-         ORDER BY s.created_at DESC LIMIT 1`
-      )
-      .get(verified.userId)) as Record<string, unknown> | undefined;
+    const txResult = await withTransaction(async (tx) => {
+      await tx
+        .prepare(`UPDATE users SET email_verified = 1, email_verified_at = ?, updated_at = ? WHERE id = ?`)
+        .run(now, now, verified.userId);
 
-    if (userRow?.business_id) {
-      await db
-        .prepare(`UPDATE businesses SET registration_stage = 'completed', updated_at = ? WHERE id = ?`)
-        .run(now, String(userRow.business_id));
-      await syncBusinessEmailDirectory(db, String(userRow.business_id));
-      await recordAuditLog(db, {
-        businessId: String(userRow.business_id),
-        branchId: userRow.branch_id ? String(userRow.branch_id) : null,
-        actorUserId: verified.userId,
-        actorName: String(userRow.full_name || email),
-        action: 'business_email_verified',
-        entityType: 'user',
-        entityId: verified.userId,
-        newValue: { email, verifiedAt: now },
-      });
+      const userRow = (await tx
+        .prepare(
+          `SELECT u.id, u.email, u.full_name, u.phone, u.portal_type, e.business_id, e.branch_id, e.role,
+                  s.status AS sub_status, s.is_trial
+           FROM users u
+           LEFT JOIN employees e ON e.user_id = u.id
+           LEFT JOIN subscriptions s ON s.business_id = e.business_id
+           WHERE u.id = ?
+           ORDER BY s.created_at DESC LIMIT 1`
+        )
+        .get(verified.userId)) as Record<string, unknown> | undefined;
+
+      let currentSubStatus = userRow?.sub_status ? String(userRow.sub_status) : '';
+      let deferredTrialNotice: Awaited<ReturnType<typeof activateEligibleSevenDayTrial>>['deferredNotice'] = null;
+      let trialActivated = false;
+
+      if (userRow?.business_id) {
+        const bizId = String(userRow.business_id);
+        await tx
+          .prepare(`UPDATE businesses SET registration_stage = 'completed', updated_at = ? WHERE id = ?`)
+          .run(now, bizId);
+        await syncBusinessEmailDirectory(tx, bizId);
+        await recordAuditLog(tx, {
+          businessId: bizId,
+          branchId: userRow.branch_id ? String(userRow.branch_id) : null,
+          actorUserId: verified.userId,
+          actorName: String(userRow.full_name || email),
+          action: 'business_email_verified',
+          entityType: 'user',
+          entityId: verified.userId,
+          newValue: { email, verifiedAt: now },
+        });
+
+        const isOwner = userRow.role === 'ceo' || userRow.portal_type === 'ceo';
+        if (isOwner && Number(userRow.is_trial || 0) === 1 && currentSubStatus === 'pending_payment') {
+          const trialRes = await activateEligibleSevenDayTrial(tx, {
+            businessId: bizId,
+            ownerUserId: verified.userId,
+            actorName: String(userRow.full_name || email),
+            ownerEmail: email,
+            ownerPhone: userRow.phone ? String(userRow.phone) : undefined,
+            deferExternalDispatch: true,
+          });
+          deferredTrialNotice = trialRes.deferredNotice;
+          if (trialRes.activated) {
+            currentSubStatus = 'active';
+            trialActivated = true;
+          } else if (trialRes.blockedForAbuse) {
+            currentSubStatus = 'pending_payment';
+          }
+        }
+      }
+
+      return { userRow, currentSubStatus, deferredTrialNotice, trialActivated };
+    });
+
+    const { userRow, currentSubStatus, deferredTrialNotice, trialActivated } = txResult;
+
+    if (deferredTrialNotice) {
+      await deliverDeferredSubscriptionNotice(db, deferredTrialNotice);
     }
 
     const session = await createUserSession({
@@ -132,7 +169,7 @@ export async function POST(req: NextRequest) {
         ? '/super-admin'
         : userRow?.portal_type === 'customer'
         ? '/customer'
-        : userRow?.sub_status === 'pending_payment'
+        : currentSubStatus === 'pending_payment'
         ? '/manager?tab=subscription'
         : '/manager';
 
@@ -153,6 +190,7 @@ export async function POST(req: NextRequest) {
       ok: true,
       verified: true,
       emailVerified: true,
+      trialActivated,
       redirectTo: safeNext,
     });
     res.cookies.set(SESSION_COOKIE_NAME, session.signedCookie, sessionCookieOptions(req));

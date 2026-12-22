@@ -8,6 +8,7 @@ import {
   getCustomerHistoryForBusiness,
   registerPropertyCustomer,
 } from '@/lib/domain/customers';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -51,6 +52,8 @@ export async function POST(req: NextRequest) {
     requirePermission(session, PERMISSIONS.CUSTOMERS_MANAGE);
 
     const body = await req.json();
+    const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const result = await withTransaction((tx) =>
       registerPropertyCustomer(tx, {
         businessId: session.businessId,

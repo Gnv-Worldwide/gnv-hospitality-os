@@ -3,6 +3,7 @@ import { getDb } from '@/lib/db/client';
 import { requirePermission, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { listDeliveryZones, upsertDeliveryZone } from '@/lib/domain/delivery';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -11,6 +12,7 @@ export async function GET(req: NextRequest) {
     const session = requireTenantStaffSession(rawSession);
     requirePermission(session, PERMISSIONS.DELIVERY_MANAGE);
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const { searchParams } = new URL(req.url);
     const zones = await listDeliveryZones(db, session.businessId, searchParams.get('branchId'), false);
     return NextResponse.json({ zones });
@@ -26,6 +28,7 @@ export async function POST(req: NextRequest) {
     requirePermission(session, PERMISSIONS.DELIVERY_MANAGE);
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     const zone = await upsertDeliveryZone(db, {
       businessId: session.businessId,
@@ -60,6 +63,7 @@ export async function PATCH(req: NextRequest) {
     requirePermission(session, PERMISSIONS.DELIVERY_MANAGE);
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     if (!body.id) {
       return NextResponse.json({ error: 'Zone id is required' }, { status: 400 });
     }

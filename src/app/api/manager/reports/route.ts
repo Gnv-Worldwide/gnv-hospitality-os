@@ -4,6 +4,7 @@ import { requireManagementSession, requirePermission, requireSession } from '@/l
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { computeExecutiveMetrics } from '@/lib/domain/accounting';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -19,6 +20,7 @@ export async function GET(req: NextRequest) {
     const dateTo = searchParams.get('dateTo') || null;
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     const conditions: string[] = ['r.business_id = ?'];
     const args: Array<string> = [session.businessId];
@@ -120,6 +122,7 @@ export async function POST(req: NextRequest) {
     }
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const rpt = (await db
       .prepare(`SELECT * FROM daily_closing_reports WHERE id = ? AND business_id = ?`)
       .get(reportId, session.businessId)) as Record<string, unknown> | undefined;

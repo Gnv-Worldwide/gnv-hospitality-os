@@ -10,6 +10,7 @@ import {
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordPhysicalStockCount } from '@/lib/domain/inventory';
 import { getOrCreateOpenShift } from '@/lib/domain/shifts';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -26,6 +27,7 @@ export async function GET(req: NextRequest) {
     await assertDepartmentAccessOrAlert(session, departmentId, 'view physical stock counts');
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const audits = await db
       .prepare(
         `SELECT sca.*, p.name AS product_name, p.sku, p.unit, d.name AS department_name
@@ -54,6 +56,7 @@ export async function POST(req: NextRequest) {
     const countedQty = Number(body.countedQty);
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const product = (await db
       .prepare(`SELECT id, business_id, branch_id, department_id FROM products WHERE id = ?`)
       .get(productId)) as { id: string; business_id: string; branch_id: string; department_id: string } | undefined;

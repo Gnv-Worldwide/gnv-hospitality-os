@@ -9,6 +9,7 @@ import {
 } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { respondToDepartmentOrder } from '@/lib/domain/order-workflow';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function POST(
@@ -23,6 +24,7 @@ export async function POST(
     const { id } = await context.params;
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     const deptOrder = (await db
       .prepare(`SELECT business_id, department_id FROM department_orders WHERE id = ?`)

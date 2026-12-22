@@ -55,7 +55,19 @@ export default function ManagerPortalPage() {
   const [activeTab, setActiveTab] = useState('overview');
   const [branchFilter, setBranchFilter] = useState('');
   const [overview, setOverview] = useState<Record<string, unknown> | null>(null);
-  const [subBanner, setSubBanner] = useState<{ status: string; planName: string; remainingDays: number; licenceNumber: string; onboardingPct: number; suspensionReason?: string } | null>(null);
+  const [subBanner, setSubBanner] = useState<{
+    status: string;
+    planName: string;
+    isTrial?: boolean;
+    trialStartedAt?: string | null;
+    trialEndsAt?: string | null;
+    businessTimezone?: string;
+    remainingDays: number;
+    remainingLabel?: string;
+    licenceNumber: string;
+    onboardingPct: number;
+    suspensionReason?: string;
+  } | null>(null);
   const [employees, setEmployees] = useState<Array<Record<string, unknown>>>([]);
   const [expenses, setExpenses] = useState<Array<Record<string, unknown>>>([]);
   const [msg, setMsg] = useState('');
@@ -104,7 +116,12 @@ export default function ManagerPortalPage() {
         nextSub = {
           status: sj.subscription?.status || 'active',
           planName: sj.subscription?.planName || 'Enterprise',
+          isTrial: Boolean(sj.subscription?.isTrial),
+          trialStartedAt: sj.subscription?.trialStartedAt || null,
+          trialEndsAt: sj.subscription?.trialEndsAt || null,
+          businessTimezone: sj.subscription?.businessTimezone || 'Africa/Lagos',
           remainingDays: Number(sj.subscription?.remainingDays || 0),
+          remainingLabel: sj.subscription?.remainingLabel || '',
           licenceNumber: sj.licence?.licenceNumber || 'Pending',
           onboardingPct: Number(sj.onboarding?.percent ?? 100),
           suspensionReason: sj.subscription?.suspensionReason || '',
@@ -301,31 +318,54 @@ export default function ManagerPortalPage() {
       onSynced={loadAll}
     >
       <div className="space-y-6">
-        {/* Subscription Status Alert Strip */}
-        {subBanner && ['pending_payment', 'expiring_soon', 'grace_period', 'expired', 'suspended', 'cancelled'].includes(subBanner.status) && (
+        {/* Subscription & 7-Day Free Trial Status Alert Strip */}
+        {subBanner &&
+          (subBanner.isTrial ||
+            ['pending_payment', 'expiring_soon', 'grace_period', 'expired', 'suspended', 'cancelled'].includes(
+              subBanner.status
+            )) && (
           <div className={`rounded-2xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
             subBanner.status === 'expiring_soon'
               ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+              : subBanner.isTrial && subBanner.status === 'active'
+              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
               : 'border-rose-500/40 bg-rose-500/10 text-rose-200'
           }`}>
             <div>
-              <strong>GNV Subscription ({subBanner.planName} • Licence {subBanner.licenceNumber}):</strong>{' '}
-              {subBanner.status === 'pending_payment'
-                ? 'Payment confirmation required to activate full property operations.'
-                : subBanner.status === 'expiring_soon'
-                  ? `Expires in ${subBanner.remainingDays} day(s). Renew early to extend cleanly from your current expiry date.`
-                  : subBanner.status === 'grace_period'
-                    ? 'Grace period active. Renew immediately to avoid operational restriction.'
-                    : subBanner.status === 'suspended'
-                      ? `Account suspended${subBanner.suspensionReason ? `: ${subBanner.suspensionReason}` : ''}.`
-                      : 'Subscription expired. All records remain preserved — renew below to restore full operations.'}
+              <strong>
+                {subBanner.isTrial ? '7-Day Enterprise Free Trial' : `GNV Subscription (${subBanner.planName})`} • Licence{' '}
+                {subBanner.licenceNumber}:
+              </strong>{' '}
+              {subBanner.isTrial && subBanner.status === 'active'
+                ? `${subBanner.remainingLabel || `${subBanner.remainingDays} day(s) left`} (expires ${
+                    subBanner.trialEndsAt
+                      ? new Intl.DateTimeFormat('en-NG', {
+                          dateStyle: 'medium',
+                          timeStyle: 'short',
+                          timeZone: subBanner.businessTimezone || 'Africa/Lagos',
+                        }).format(new Date(subBanner.trialEndsAt))
+                      : '—'
+                  }). Upgrade anytime to keep your team uninterrupted.`
+                : subBanner.isTrial && subBanner.status === 'expiring_soon'
+                  ? `Trial ends soon (${subBanner.remainingLabel || `${subBanner.remainingDays} day(s) remaining`}). Upgrade to Essential, Professional, or Enterprise before expiry.`
+                  : subBanner.isTrial && subBanner.status === 'expired'
+                    ? 'Your 7-day free trial has expired. All business records remain preserved—upgrade below to restore full operations.'
+                    : subBanner.status === 'pending_payment'
+                      ? 'Payment confirmation or email verification required to activate full property operations.'
+                      : subBanner.status === 'expiring_soon'
+                        ? `Expires in ${subBanner.remainingDays} day(s). Renew early to extend cleanly from your current expiry date.`
+                        : subBanner.status === 'grace_period'
+                          ? 'Grace period active. Renew immediately to avoid operational restriction.'
+                          : subBanner.status === 'suspended'
+                            ? `Account suspended${subBanner.suspensionReason ? `: ${subBanner.suspensionReason}` : ''}.`
+                            : 'Subscription expired. All records remain preserved — renew below to restore full operations.'}
             </div>
             <button
               type="button"
               onClick={() => setActiveTab('subscription')}
               className="rounded-xl bg-sky-600 hover:bg-sky-500 text-white px-3.5 py-1.5 font-semibold shrink-0"
             >
-              Manage Subscription & Pay
+              {subBanner.isTrial ? 'Upgrade Plan' : 'Manage Subscription & Pay'}
             </button>
           </div>
         )}

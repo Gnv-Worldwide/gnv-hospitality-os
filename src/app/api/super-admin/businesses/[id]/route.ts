@@ -39,9 +39,15 @@ export async function PATCH(
       | 'reactivate'
       | 'extend'
       | 'change_plan'
-      | 'cancel';
+      | 'cancel'
+      | 'extend_trial'
+      | 'review_trial';
 
-    if (!['activate', 'suspend', 'reactivate', 'extend', 'change_plan', 'cancel'].includes(action)) {
+    if (
+      !['activate', 'suspend', 'reactivate', 'extend', 'change_plan', 'cancel', 'extend_trial', 'review_trial'].includes(
+        action
+      )
+    ) {
       return NextResponse.json({ error: 'Invalid administrative business action' }, { status: 400 });
     }
 
@@ -51,6 +57,7 @@ export async function PATCH(
       action,
       planCodeOrId: body.planCode ? String(body.planCode) : body.planId ? String(body.planId) : undefined,
       extendDays: body.extendDays !== undefined ? Number(body.extendDays) : undefined,
+      reviewDecision: body.reviewDecision === 'reject' ? 'reject' : body.reviewDecision === 'approve' ? 'approve' : undefined,
       reason: String(body.reason || ''),
       actorUserId: admin.userId,
       actorName: admin.fullName,

@@ -10,6 +10,7 @@ import {
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { updateDepartmentOrderStatus } from '@/lib/domain/orders';
 import { triggerAutoRiderDispatchWhenReady } from '@/lib/domain/order-workflow';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function PATCH(
@@ -34,6 +35,7 @@ export async function PATCH(
       | 'cancelled';
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const existing = (await db
       .prepare(`SELECT business_id, department_id FROM department_orders WHERE id = ?`)
       .get(id)) as { business_id: string; department_id: string } | undefined;

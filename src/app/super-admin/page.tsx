@@ -50,6 +50,7 @@ export default function GnvSuperAdminPage() {
     action: 'extend',
     planCode: 'professional',
     extendDays: '365',
+    reviewDecision: 'approve' as 'approve' | 'reject',
     reason: '',
   });
   const [planForm, setPlanForm] = useState({
@@ -207,6 +208,7 @@ export default function GnvSuperAdminPage() {
         action: actionForm.action,
         planCode: actionForm.planCode,
         extendDays: Number(actionForm.extendDays),
+        reviewDecision: actionForm.reviewDecision,
         reason: actionForm.reason,
       }),
     });
@@ -457,10 +459,12 @@ export default function GnvSuperAdminPage() {
               </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
               {[
                 ['Registered Businesses', kpis.totalBusinesses, 'Multi-tenant workspaces', 'text-[var(--text-primary)]'],
                 ['Active Subscriptions', kpis.activeSubscriptions, `${kpis.approachingExpiryCount} expiring <=30d`, 'text-emerald-400'],
+                ['Active 7-Day Trials', Number(kpis.activeTrials || 0), `${Number(kpis.expiringTrials || 0)} ending <=3d • ${Number(kpis.expiredTrials || 0)} expired`, 'text-sky-400'],
+                ['Trial Conversion Rate', `${Number(kpis.trialConversionRatePct || 0)}%`, `${Number(kpis.convertedTrialsCount || 0)} converted • ${Number(kpis.flaggedTrialClaims || 0)} flagged`, 'text-amber-300'],
                 ['Awaiting Verification', kpis.pendingVerificationCount, `${kpis.pendingTransfersCount} bank transfer(s)`, 'text-sky-400'],
                 ['Expired / Suspended', `${kpis.expiredSubscriptions} / ${kpis.suspendedBusinesses}`, `${kpis.outstandingInvoicesCount} open invoice(s)`, 'text-rose-400'],
                 ['Net Subscription Revenue', formatMoney(kpis.netRevenue, 'NGN'), `Gross: ${formatMoney(kpis.grossRevenue, 'NGN')} • Refunds: ${formatMoney(kpis.refundedAmount, 'NGN')}`, 'text-emerald-400'],
@@ -608,6 +612,10 @@ export default function GnvSuperAdminPage() {
               >
                 <option value="">All Statuses</option>
                 <option value="active">Active</option>
+                <option value="trial_active">7-Day Trials (Active)</option>
+                <option value="trial_expired">7-Day Trials (Expired)</option>
+                <option value="trial_flagged">Flagged Duplicate Trials</option>
+                <option value="trial_converted">Converted Trials</option>
                 <option value="expiring_soon">Expiring Soon</option>
                 <option value="pending_payment">Pending Payment</option>
                 <option value="grace_period">Grace Period</option>
@@ -634,9 +642,27 @@ export default function GnvSuperAdminPage() {
                   {businesses.map((b) => (
                     <tr key={String(b.id)}>
                       <td className="py-2.5 pr-3">
-                        <div className="font-semibold">{String(b.name)}</div>
+                        <div className="font-semibold flex flex-wrap items-center gap-1.5">
+                          <span>{String(b.name)}</span>
+                          {Number(b.is_trial || 0) === 1 && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 font-bold">
+                              7D TRIAL
+                            </span>
+                          )}
+                          {String(b.trial_claim_review_status || b.trial_review_status || '') === 'flagged_duplicate' && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold">
+                              FLAGGED
+                            </span>
+                          )}
+                          {Boolean(b.trial_converted_at) && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-bold">
+                              CONVERTED
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[11px] text-[var(--text-secondary)]">
                           {String(b.category)} • {String(b.business_email || '—')}
+                          {Number(b.is_trial || 0) === 1 && b.trial_remaining_label ? ` • ${String(b.trial_remaining_label)}` : ''}
                         </div>
                       </td>
                       <td className="py-2.5 pr-3 font-mono text-sky-400">{String(b.licence_number || 'Pending')}</td>
@@ -707,11 +733,32 @@ export default function GnvSuperAdminPage() {
                       <option value="activate">Activate Subscription</option>
                       <option value="reactivate">Reactivate Subscription</option>
                       <option value="extend">Extend Subscription (Days)</option>
+                      <option value="extend_trial">Extend 7-Day Free Trial (Days)</option>
+                      <option value="review_trial">Review Flagged Trial Claim</option>
                       <option value="change_plan">Change Plan</option>
                       <option value="suspend">Suspend Business</option>
                       <option value="cancel">Cancel Subscription</option>
                     </select>
                   </div>
+
+                  {actionForm.action === 'review_trial' && (
+                    <div>
+                      <label className="block text-[var(--text-secondary)] mb-1">Trial Review Decision</label>
+                      <select
+                        value={actionForm.reviewDecision}
+                        onChange={(e) =>
+                          setActionForm((f) => ({
+                            ...f,
+                            reviewDecision: e.target.value === 'reject' ? 'reject' : 'approve',
+                          }))
+                        }
+                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-2"
+                      >
+                        <option value="approve">Approve Multi-Property Trial</option>
+                        <option value="reject">Reject Abuse &amp; Restrict Trial</option>
+                      </select>
+                    </div>
+                  )}
 
                   {actionForm.action === 'change_plan' && (
                     <div>
@@ -730,13 +777,15 @@ export default function GnvSuperAdminPage() {
                     </div>
                   )}
 
-                  {actionForm.action === 'extend' && (
+                  {(actionForm.action === 'extend' || actionForm.action === 'extend_trial') && (
                     <div>
-                      <label className="block text-[var(--text-secondary)] mb-1">Extension Days</label>
+                      <label className="block text-[var(--text-secondary)] mb-1">
+                        {actionForm.action === 'extend_trial' ? 'Trial Extension Days (1-30)' : 'Extension Days'}
+                      </label>
                       <input
                         type="number"
                         min="1"
-                        max="730"
+                        max={actionForm.action === 'extend_trial' ? '30' : '730'}
                         value={actionForm.extendDays}
                         onChange={(e) => setActionForm((f) => ({ ...f, extendDays: e.target.value }))}
                         className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-2"

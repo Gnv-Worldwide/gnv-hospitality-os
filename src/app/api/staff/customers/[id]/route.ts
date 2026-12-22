@@ -8,6 +8,7 @@ import {
   normalizePhone,
 } from '@/lib/domain/customers';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(
@@ -21,6 +22,7 @@ export async function GET(
 
     const { id } = await context.params;
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const history = await getCustomerHistoryForBusiness(db, {
       businessId: session.businessId,
       customerId: id,
@@ -45,6 +47,7 @@ export async function PATCH(
     const { id } = await context.params;
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     const history = await getCustomerHistoryForBusiness(db, {
       businessId: session.businessId,

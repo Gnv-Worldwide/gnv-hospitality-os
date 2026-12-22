@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, nowIso } from '@/lib/db/client';
 import { requireSession, requireTenantStaffSession } from '@/lib/auth/session';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -8,6 +9,7 @@ export async function GET(req: NextRequest) {
     const rawSession = await requireSession(req);
     const session = requireTenantStaffSession(rawSession);
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
 
     const [attendance, schedules, leaveRequests] = await Promise.all([
       db
@@ -48,6 +50,7 @@ export async function POST(req: NextRequest) {
     const session = requireTenantStaffSession(rawSession);
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const now = nowIso();
     const today = now.slice(0, 10);
 

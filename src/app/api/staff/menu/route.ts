@@ -3,6 +3,7 @@ import { getDb } from '@/lib/db/client';
 import { requirePermission, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { evaluateMenuForBusiness, setProductLiveAvailability } from '@/lib/menu/scheduler';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -14,6 +15,7 @@ export async function GET(req: NextRequest) {
     const branchId = searchParams.get('branchId') || session.branchId;
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const evaluated = await evaluateMenuForBusiness(db, {
       businessId: session.businessId,
       branchId,
@@ -42,6 +44,7 @@ export async function POST(req: NextRequest) {
 
     const body = await req.json();
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const res = await setProductLiveAvailability(db, {
       businessId: session.businessId,
       productId: String(body.productId || ''),

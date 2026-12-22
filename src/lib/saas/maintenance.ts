@@ -28,6 +28,9 @@ export interface LifecycleSweepResult {
   remindersPostExpiry: number;
   movedToGrace: number;
   movedToExpired: number;
+  trialReminders3d: number;
+  trialReminders1d: number;
+  trialExpired: number;
 }
 
 function getTimezoneCalendarDaysLeft(expiryIso: string, timezone: string, referenceDate: Date): number {
@@ -71,6 +74,9 @@ export async function runSubscriptionLifecycleSweep(
     remindersPostExpiry: 0,
     movedToGrace: 0,
     movedToExpired: 0,
+    trialReminders3d: 0,
+    trialReminders1d: 0,
+    trialExpired: 0,
   };
 
   const nowMs = referenceDate.getTime();
@@ -83,15 +89,150 @@ export async function runSubscriptionLifecycleSweep(
     const bizTz = String(sub.business_timezone || 'Africa/Lagos');
     const planName = String(sub.plan_name);
     const status = String(sub.status);
+    const isTrial = Number(sub.is_trial || 0) === 1;
     const expiresAtStr = String(sub.expires_at);
     const expMs = new Date(expiresAtStr).getTime();
-    const graceDays = Number(sub.grace_period_days ?? 7);
-    const graceEndsAtStr = sub.grace_ends_at
+    const graceDays = isTrial ? 0 : Number(sub.grace_period_days ?? 7);
+    const graceEndsAtStr = isTrial
+      ? expiresAtStr
+      : sub.grace_ends_at
       ? String(sub.grace_ends_at)
       : addDays(expiresAtStr, graceDays).toISOString();
     const graceMs = new Date(graceEndsAtStr).getTime();
     const lastStage = String(sub.last_reminder_stage || '');
     const daysLeft = getTimezoneCalendarDaysLeft(expiresAtStr, bizTz, referenceDate);
+
+    // 0. Dedicated 7-day free trial lifecycle (strict 0-day grace, UTC expiry, idempotent 3d / 1d / expired emails)
+    if (isTrial) {
+      if (nowMs >= expMs) {
+        if (status !== 'expired' || lastStage !== 'trial_expired') {
+          const deferredTrialExpiredNotice = await withTransaction(async (tx) => {
+            await tx
+              .prepare(
+                `UPDATE subscriptions
+                 SET status = 'expired', grace_period_days = 0, grace_ends_at = ?, last_reminder_stage = 'trial_expired', updated_at = ?
+                 WHERE id = ?`
+              )
+              .run(expiresAtStr, nowStr, subId);
+            await tx
+              .prepare(`UPDATE licences SET status = 'expired', updated_at = ? WHERE subscription_id = ?`)
+              .run(nowStr, subId);
+
+            if (status !== 'expired') {
+              await recordAuditLog(tx, {
+                businessId,
+                actorName: 'GNV Subscription Scheduler',
+                action: 'trial_auto_expired',
+                entityType: 'subscription',
+                entityId: subId,
+                previousValue: { status },
+                newValue: { status: 'expired', trialEndsAt: expiresAtStr },
+              });
+            }
+
+            return dispatchSubscriptionNotification(tx, {
+              businessId,
+              subscriptionId: subId,
+              milestone: 'trial_expired',
+              title: `Your 7-Day Free Trial Has Expired (${bizName})`,
+              message: `Your 7-day Enterprise trial ended on ${expiresAtStr.slice(0, 10)}. All business records, guest profiles, inventory, and reports remain safely preserved—select Essential, Professional, or Enterprise to unlock operations.`,
+              notifyPlatformAdmins: true,
+              adminTitle: `7-Day Free Trial Expired: ${bizName}`,
+              adminMessage: `${bizName} completed its 7-day trial without converting yet (data preserved, operations restricted).`,
+              deferExternalDispatch: true,
+            });
+          });
+          if (deferredTrialExpiredNotice) {
+            await deliverDeferredSubscriptionNotice(db, deferredTrialExpiredNotice);
+          }
+          if (status !== 'expired') result.movedToExpired += 1;
+
+          const trialExpEmail = await sendSubscriptionReminderEmail(db, {
+            businessId,
+            businessName: bizName,
+            subscriptionId: subId,
+            planName,
+            expiryDateIso: expiresAtStr,
+            daysRemaining: 0,
+            intervalKey: 'trial_expired',
+            subject: `Your 7-Day HOSPITALITY OS Free Trial Has Expired — Upgrade to Continue`,
+            heading: `Your 7-Day Free Trial Ended — {{business_name}}`,
+            bodyHtml: `<p>Dear <strong>{{business_name}}</strong>,</p><p>Your 7-day <strong>HOSPITALITY OS</strong> free trial ended on <strong>{{expiry_date}}</strong>.</p><p><strong>All your business data, reservations, customer records, inventory, and financial reports remain safely preserved.</strong> Choose Essential, Professional, or Enterprise in Subscription &amp; Billing and complete payment via Paystack or UBA Bank Transfer to resume immediately.</p>`,
+          });
+          if (!trialExpEmail.skippedDuplicate) {
+            result.trialExpired += 1;
+            result.remindersPostExpiry += 1;
+          }
+        }
+        continue;
+      }
+
+      const hoursRemaining = (expMs - nowMs) / 3_600_000;
+      const trialStage: 'trial_1d' | 'trial_3d' | null =
+        hoursRemaining <= 24 ? 'trial_1d' : hoursRemaining <= 72 ? 'trial_3d' : null;
+      if (!trialStage) continue;
+      if (lastStage === trialStage) continue;
+      if (trialStage === 'trial_3d' && lastStage === 'trial_1d') continue;
+
+      const trialDaysLeftDisplay = trialStage === 'trial_1d' ? 1 : Math.min(3, Math.max(2, Math.ceil(hoursRemaining / 24)));
+      const milestone: SubscriptionMilestone = trialStage;
+
+      const deferredTrialReminder = await withTransaction(async (tx) => {
+        await tx
+          .prepare(
+            `UPDATE subscriptions SET status = 'expiring_soon', last_reminder_stage = ?, updated_at = ? WHERE id = ?`
+          )
+          .run(trialStage, nowStr, subId);
+        await tx
+          .prepare(`UPDATE licences SET status = 'expiring_soon', updated_at = ? WHERE subscription_id = ?`)
+          .run(nowStr, subId);
+
+        return dispatchSubscriptionNotification(tx, {
+          businessId,
+          subscriptionId: subId,
+          milestone,
+          title:
+            trialStage === 'trial_1d'
+              ? `Final Day: Your 7-Day Free Trial Ends Tomorrow (${bizName})`
+              : `3 Days Remaining on Your 7-Day Free Trial (${bizName})`,
+          message: `Your 7-day Enterprise trial ends on ${expiresAtStr.slice(0, 10)}. Upgrade to Essential, Professional, or Enterprise in Manager -> Subscription & Billing to avoid any interruption.`,
+          notifyPlatformAdmins: trialStage === 'trial_1d',
+          deferExternalDispatch: true,
+        });
+      });
+      if (deferredTrialReminder) {
+        await deliverDeferredSubscriptionNotice(db, deferredTrialReminder);
+      }
+
+      const trialEmailRes = await sendSubscriptionReminderEmail(db, {
+        businessId,
+        businessName: bizName,
+        subscriptionId: subId,
+        planName,
+        expiryDateIso: expiresAtStr,
+        daysRemaining: trialDaysLeftDisplay,
+        intervalKey: trialStage,
+        subject:
+          trialStage === 'trial_1d'
+            ? `Urgent: 1 Day Left in Your HOSPITALITY OS 7-Day Free Trial`
+            : `Reminder: ${trialDaysLeftDisplay} Days Left in Your HOSPITALITY OS 7-Day Free Trial`,
+        heading:
+          trialStage === 'trial_1d'
+            ? `Final 24 Hours of Your Free Trial — {{business_name}}`
+            : `{{days_remaining}} Days Remaining in Your 7-Day Free Trial`,
+        bodyHtml: `<p>Dear <strong>{{business_name}}</strong>,</p><p>Your 7-day <strong>HOSPITALITY OS</strong> Enterprise free trial expires on <strong>{{expiry_date}}</strong> ({{days_remaining}} day(s) left).</p><p>Upgrade anytime to Essential, Professional, or Enterprise in Subscription &amp; Billing so your team stays online without interruption.</p>`,
+      });
+      if (!trialEmailRes.skippedDuplicate) {
+        if (trialStage === 'trial_1d') {
+          result.trialReminders1d += 1;
+          result.reminders1d += 1;
+        } else {
+          result.trialReminders3d += 1;
+          result.reminders3d += 1;
+        }
+      }
+      continue;
+    }
 
     // 1. Expired past grace period -> LOCKED ('expired') + post-expiry renewal email
     if (nowMs >= graceMs) {

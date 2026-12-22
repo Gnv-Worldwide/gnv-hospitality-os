@@ -5,6 +5,7 @@ import autoTable from 'jspdf-autotable';
 import { getDb } from '@/lib/db/client';
 import { requireManagementSession, requireSession } from '@/lib/auth/session';
 import { computeExecutiveMetrics } from '@/lib/domain/accounting';
+import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -18,6 +19,7 @@ export async function GET(req: NextRequest) {
     const branchId = searchParams.get('branchId') || null;
 
     const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const business = (await db
       .prepare(`SELECT name, currency FROM businesses WHERE id = ?`)
       .get(session.businessId)) as { name: string; currency: string };
