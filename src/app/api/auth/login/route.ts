@@ -1,24 +1,78 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
-import { verifyPassword } from '@/lib/auth/crypto';
+import {
+  MAX_VERIFY_PASSWORD_LENGTH,
+  verifyDummyPasswordAsync,
+  verifyPasswordAsync,
+} from '@/lib/auth/crypto';
 import { createUserSession, SESSION_COOKIE_NAME, sessionCookieOptions } from '@/lib/auth/session';
-import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
-import { handleApiError } from '@/lib/utils/format';
+import {
+  checkRequestRateLimit,
+  clearRateLimitBucket,
+  getClientIpForAudit,
+  peekRateLimit,
+  recordRateLimitFailure,
+} from '@/lib/utils/rate-limit';
+import { DEFAULT_AUTH_MAX_BODY_BYTES, handleApiError, parseBoundedJson } from '@/lib/utils/format';
+
+const LOGIN_IP_BURST_LIMIT = 30;
+const LOGIN_IP_BURST_WINDOW_MS = 60_000;
+const LOGIN_IP_ACCT_FAIL_LIMIT = 5;
+const LOGIN_GLOBAL_ACCT_FAIL_LIMIT = 10;
+const LOGIN_ACCT_WINDOW_MS = 15 * 60_000;
+const LOGIN_PROGRESSIVE_COOLDOWNS_MS = [5 * 60_000, 15 * 60_000];
+
+function tooManyAttemptsResponse(message: string, retryAfterSeconds: number): NextResponse {
+  return NextResponse.json(
+    { error: message, code: 'RATE_LIMITED', retryAfterSeconds },
+    {
+      status: 429,
+      headers: {
+        'Retry-After': String(Math.max(1, retryAfterSeconds)),
+      },
+    }
+  );
+}
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get('x-forwarded-for')?.split(',').at(-1)?.trim() || 'unknown';
-    if (!(await checkRequestRateLimit(req, 'login', 30, 60_000)).allowed) {
-      return NextResponse.json({ error: 'Too many login attempts. Please wait a minute.' }, { status: 429 });
+    const ip = getClientIpForAudit(req);
+    const ipBurst = await checkRequestRateLimit(req, 'login', LOGIN_IP_BURST_LIMIT, LOGIN_IP_BURST_WINDOW_MS, 'ip');
+    if (!ipBurst.allowed) {
+      return tooManyAttemptsResponse('Too many login attempts. Please wait a minute.', ipBurst.retryAfterSeconds);
     }
 
-    const body = await req.json();
-    const email = String(body.email || '').trim().toLowerCase();
-    const password = String(body.password || '');
-    const expectedPortal = body.portal as 'customer' | 'staff' | undefined;
+    const body = await parseBoundedJson(req, DEFAULT_AUTH_MAX_BODY_BYTES);
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    const rawPortal = body.portal;
 
-    if (!email || !password) {
+    let expectedPortal: 'customer' | 'staff' | undefined;
+    if (rawPortal !== undefined && rawPortal !== null && rawPortal !== '') {
+      if (rawPortal !== 'customer' && rawPortal !== 'staff') {
+        return NextResponse.json({ error: 'Invalid portal selection', code: 'INVALID_PORTAL' }, { status: 400 });
+      }
+      expectedPortal = rawPortal;
+    }
+
+    if (!email || email.length > 254 || !password) {
       return NextResponse.json({ error: 'Email and password are required' }, { status: 400 });
+    }
+
+    // Pre-check per-(IP, account) and global account lockouts BEFORE expensive scrypt verification
+    const ipAcctKey = `login-ip-acct:${email}`;
+    const globalAcctKey = `login-global-acct:${email}`;
+    const [ipAcctStatus, globalAcctStatus] = await Promise.all([
+      peekRateLimit(req, ipAcctKey, LOGIN_IP_ACCT_FAIL_LIMIT, LOGIN_ACCT_WINDOW_MS, 'ip'),
+      peekRateLimit(req, globalAcctKey, LOGIN_GLOBAL_ACCT_FAIL_LIMIT, LOGIN_ACCT_WINDOW_MS, 'global'),
+    ]);
+
+    if (!ipAcctStatus.allowed || !globalAcctStatus.allowed) {
+      const retryAfter = Math.max(ipAcctStatus.retryAfterSeconds, globalAcctStatus.retryAfterSeconds, 60);
+      return tooManyAttemptsResponse(
+        'Too many failed login attempts for this account. Please wait before trying again or reset your password.',
+        retryAfter
+      );
     }
 
     const db = await getDb();
@@ -36,10 +90,32 @@ export async function POST(req: NextRequest) {
       )
       .get(email)) as Record<string, unknown> | undefined;
 
-    if (!user || !verifyPassword(password, String(user.password_hash))) {
-      if (!(await checkRequestRateLimit(req, `login-account:${email}`, 10, 15 * 60_000, 'global')).allowed) {
-        return NextResponse.json({ error: 'Too many login attempts for this account. Please try again later.' }, { status: 429 });
+    let passwordMatched = false;
+    if (password.length > MAX_VERIFY_PASSWORD_LENGTH) {
+      passwordMatched = false;
+    } else if (!user || typeof user.password_hash !== 'string') {
+      await verifyDummyPasswordAsync(password);
+      passwordMatched = false;
+    } else {
+      passwordMatched = await verifyPasswordAsync(password, String(user.password_hash));
+    }
+
+    if (!user || !passwordMatched) {
+      const [ipFail, globalFail] = await Promise.all([
+        recordRateLimitFailure(req, ipAcctKey, LOGIN_IP_ACCT_FAIL_LIMIT, LOGIN_ACCT_WINDOW_MS, 'ip'),
+        recordRateLimitFailure(req, globalAcctKey, LOGIN_GLOBAL_ACCT_FAIL_LIMIT, LOGIN_ACCT_WINDOW_MS, 'global', {
+          progressiveCooldownsMs: LOGIN_PROGRESSIVE_COOLDOWNS_MS,
+        }),
+      ]);
+
+      if (!ipFail.allowed || !globalFail.allowed) {
+        const retryAfter = Math.max(ipFail.retryAfterSeconds, globalFail.retryAfterSeconds, 60);
+        return tooManyAttemptsResponse(
+          'Too many failed login attempts for this account. Please wait before trying again or reset your password.',
+          retryAfter
+        );
       }
+
       return NextResponse.json({ error: 'Invalid email or password' }, { status: 401 });
     }
 
@@ -72,6 +148,24 @@ export async function POST(req: NextRequest) {
         { status: 403 }
       );
     }
+    if (expectedPortal === 'staff' && user.portal_type === 'platform_admin') {
+      return NextResponse.json(
+        { error: 'Platform Administrator accounts must sign in via the main login portal.' },
+        { status: 403 }
+      );
+    }
+    if (expectedPortal === 'customer' && user.portal_type !== 'customer') {
+      return NextResponse.json(
+        { error: 'Staff, management, and administrator accounts must sign in through the main or Staff Login portal.' },
+        { status: 403 }
+      );
+    }
+
+    // Clear stale failed-attempt counters once authentication succeeds
+    await Promise.all([
+      clearRateLimitBucket(req, ipAcctKey, 'ip'),
+      clearRateLimitBucket(req, globalAcctKey, 'global'),
+    ]);
 
     const session = await createUserSession({
       userId: String(user.id),

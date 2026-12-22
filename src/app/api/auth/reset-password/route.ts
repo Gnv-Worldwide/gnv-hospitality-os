@@ -1,26 +1,48 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, nowIso } from '@/lib/db/client';
-import { hashPassword } from '@/lib/auth/crypto';
-import { issueEmailOtp, verifyEmailOtp } from '@/lib/auth/otp';
+import { hashPasswordAsync, validateNewPasswordPolicy } from '@/lib/auth/crypto';
+import { hashOtpCode, issueEmailOtp, verifyEmailOtp } from '@/lib/auth/otp';
 import { recordAuditLog } from '@/lib/domain/audit';
-import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
-import { handleApiError } from '@/lib/utils/format';
+import {
+  checkRequestRateLimit,
+  clearRateLimitBucket,
+  getClientIpForAudit,
+} from '@/lib/utils/rate-limit';
+import { DEFAULT_AUTH_MAX_BODY_BYTES, DomainError, handleApiError, parseBoundedJson } from '@/lib/utils/format';
+
+const GENERIC_RESET_REQUEST_RESPONSE = {
+  ok: true,
+  cooldownSeconds: 60,
+  message: 'If an account exists with that email, a 6-digit verification code has been sent.',
+};
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get('x-forwarded-for')?.split(',').at(-1)?.trim() || 'unknown';
-    if (!(await checkRequestRateLimit(req, 'password-reset', 20, 60_000)).allowed) {
-      return NextResponse.json({ error: 'Too many requests. Please wait a minute.' }, { status: 429 });
+    const ip = getClientIpForAudit(req);
+    const burst = await checkRequestRateLimit(req, 'password-reset', 20, 60_000);
+    if (!burst.allowed) {
+      return NextResponse.json(
+        { error: 'Too many requests. Please wait a minute.' },
+        { status: 429, headers: { 'Retry-After': String(Math.max(1, burst.retryAfterSeconds)) } }
+      );
     }
 
-    const body = await req.json();
+    const body = await parseBoundedJson(req, DEFAULT_AUTH_MAX_BODY_BYTES);
     const db = await getDb();
-    const email = String(body.email || '').trim().toLowerCase();
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
 
     // Step 1 (or Resend): Request 6-digit password reset OTP
     if (body.action === 'request' || body.action === 'resend' || (!body.code && !body.newPassword)) {
-      if (!email) {
+      if (!email || email.length > 254) {
         return NextResponse.json({ error: 'Email address is required.' }, { status: 400 });
+      }
+
+      const emailReqLimit = await checkRequestRateLimit(req, `reset-otp-req:${email}`, 5, 15 * 60_000, 'global');
+      if (!emailReqLimit.allowed) {
+        return NextResponse.json(
+          { error: 'Too many password reset requests. Please try again later.' },
+          { status: 429, headers: { 'Retry-After': String(Math.max(1, emailReqLimit.retryAfterSeconds)) } }
+        );
       }
 
       const user = (await db
@@ -28,35 +50,48 @@ export async function POST(req: NextRequest) {
         .get(email)) as { id: string; email: string; full_name: string; is_active: number } | undefined;
 
       if (user && user.is_active) {
-        await issueEmailOtp(db, {
-          userId: user.id,
-          email: user.email,
-          fullName: user.full_name,
-          purpose: 'reset_password',
-        });
+        try {
+          const issued = await issueEmailOtp(db, {
+            userId: user.id,
+            email: user.email,
+            fullName: user.full_name,
+            purpose: 'reset_password',
+          });
+          if (issued.deliveryError) {
+            console.error('[Reset Password OTP Delivery Error]', { userId: user.id, error: issued.deliveryError });
+          }
+        } catch (err) {
+          if (err instanceof DomainError && err.code === 'OTP_COOLDOWN') {
+            console.info('[Reset Password OTP Cooldown Suppressed]', { userId: user.id });
+            return NextResponse.json(GENERIC_RESET_REQUEST_RESPONSE);
+          }
+          throw err;
+        }
+      } else {
+        hashOtpCode('anonymous_placeholder', 'reset_password', '000000');
       }
 
       // Never leak whether an account exists for that email
-      return NextResponse.json({
-        ok: true,
-        cooldownSeconds: 60,
-        message: 'If an account exists with that email, a 6-digit verification code has been sent.',
-      });
+      return NextResponse.json(GENERIC_RESET_REQUEST_RESPONSE);
     }
 
     // Step 2: Verify 6-digit OTP + update password + revoke active sessions
     const code = String(body.code || body.token || '').trim();
-    const newPassword = String(body.newPassword || '');
-    const confirmPassword = body.confirmPassword !== undefined ? String(body.confirmPassword) : newPassword;
+    const passwordCheck = validateNewPasswordPolicy(body.newPassword);
+    const confirmPassword =
+      body.confirmPassword !== undefined ? String(body.confirmPassword) : (typeof body.newPassword === 'string' ? body.newPassword : '');
 
-    if (!email || !code || newPassword.length < 6) {
+    if (!email || email.length > 254 || !code) {
       return NextResponse.json(
-        { error: 'Email, 6-digit verification code, and new password (min 6 characters) are required.' },
+        { error: 'Email, 6-digit verification code, and new password (6–128 characters) are required.' },
         { status: 400 }
       );
     }
+    if (!passwordCheck.valid) {
+      return NextResponse.json({ error: passwordCheck.error }, { status: 400 });
+    }
 
-    if (newPassword !== confirmPassword) {
+    if (passwordCheck.password !== confirmPassword) {
       return NextResponse.json({ error: 'New password and confirmation password do not match.' }, { status: 400 });
     }
 
@@ -67,7 +102,7 @@ export async function POST(req: NextRequest) {
     });
 
     const now = nowIso();
-    const newHash = hashPassword(newPassword);
+    const newHash = await hashPasswordAsync(passwordCheck.password);
     await db
       .prepare(
         `UPDATE users
@@ -80,6 +115,12 @@ export async function POST(req: NextRequest) {
     await db
       .prepare(`UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`)
       .run(now, verified.userId);
+
+    // Clear stale failed login counters so legitimate owner can sign in immediately after recovery
+    await Promise.all([
+      clearRateLimitBucket(req, `login-ip-acct:${email}`, 'ip'),
+      clearRateLimitBucket(req, `login-global-acct:${email}`, 'global'),
+    ]);
 
     const emp = (await db.prepare(`SELECT business_id FROM employees WHERE user_id = ? LIMIT 1`).get(verified.userId)) as
       | { business_id: string }

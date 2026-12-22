@@ -1,30 +1,48 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, nowIso } from '@/lib/db/client';
-import { issueEmailOtp, verifyEmailOtp } from '@/lib/auth/otp';
+import { hashOtpCode, issueEmailOtp, verifyEmailOtp } from '@/lib/auth/otp';
 import { createUserSession, SESSION_COOKIE_NAME, sessionCookieOptions } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { syncBusinessEmailDirectory } from '@/lib/email/centre';
-import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
-import { handleApiError } from '@/lib/utils/format';
+import { checkRequestRateLimit, getClientIpForAudit } from '@/lib/utils/rate-limit';
+import { DEFAULT_AUTH_MAX_BODY_BYTES, DomainError, handleApiError, parseBoundedJson } from '@/lib/utils/format';
+
+const GENERIC_VERIFY_RESEND_RESPONSE = {
+  ok: true,
+  cooldownSeconds: 60,
+  message: 'If this email needs verification, a 6-digit verification code has been sent.',
+};
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get('x-forwarded-for')?.split(',').at(-1)?.trim() || 'unknown';
-    if (!(await checkRequestRateLimit(req, 'verify-email', 25, 60_000)).allowed) {
-      return NextResponse.json({ error: 'Too many requests. Please try again in a minute.' }, { status: 429 });
+    const ip = getClientIpForAudit(req);
+    const burst = await checkRequestRateLimit(req, 'verify-email', 25, 60_000);
+    if (!burst.allowed) {
+      return NextResponse.json(
+        { error: 'Too many requests. Please try again in a minute.' },
+        { status: 429, headers: { 'Retry-After': String(Math.max(1, burst.retryAfterSeconds)) } }
+      );
     }
 
-    const body = await req.json();
+    const body = await parseBoundedJson(req, DEFAULT_AUTH_MAX_BODY_BYTES);
     const action = String(body.action || (body.code ? 'verify' : 'resend'));
-    const email = String(body.email || '').trim().toLowerCase();
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
 
-    if (!email) {
+    if (!email || email.length > 254) {
       return NextResponse.json({ error: 'Email address is required.' }, { status: 400 });
     }
 
     const db = await getDb();
 
     if (action === 'resend' || action === 'request') {
+      const emailReqLimit = await checkRequestRateLimit(req, `verify-otp-req:${email}`, 6, 15 * 60_000, 'global');
+      if (!emailReqLimit.allowed) {
+        return NextResponse.json(
+          { error: 'Too many verification code requests. Please try again later.' },
+          { status: 429, headers: { 'Retry-After': String(Math.max(1, emailReqLimit.retryAfterSeconds)) } }
+        );
+      }
+
       const user = (await db
         .prepare(`SELECT id, email, full_name, email_verified, is_active FROM users WHERE LOWER(email) = ?`)
         .get(email)) as
@@ -32,31 +50,31 @@ export async function POST(req: NextRequest) {
         | undefined;
 
       if (!user || !user.is_active || Number(user.email_verified ?? 1) === 1) {
-        return NextResponse.json({
-          ok: true,
-          cooldownSeconds: 60,
-          message: 'If this email needs verification, a 6-digit code has been sent.',
-        });
+        // Constant minimal CPU work without leaking user state
+        hashOtpCode('anonymous_placeholder', 'verify_email', '000000');
+        return NextResponse.json(GENERIC_VERIFY_RESEND_RESPONSE);
       }
 
-      const issued = await issueEmailOtp(db, {
-        userId: user.id,
-        email: user.email,
-        fullName: user.full_name,
-        purpose: 'verify_email',
-      });
+      try {
+        const issued = await issueEmailOtp(db, {
+          userId: user.id,
+          email: user.email,
+          fullName: user.full_name,
+          purpose: 'verify_email',
+        });
+        if (issued.deliveryError) {
+          console.error('[Verify Email OTP Delivery Error]', { userId: user.id, error: issued.deliveryError });
+        }
+      } catch (err) {
+        if (err instanceof DomainError && err.code === 'OTP_COOLDOWN') {
+          // Enforce internal 60s cooldown silently without sending another OTP or leaking account existence
+          console.info('[Verify Email OTP Cooldown Suppressed]', { userId: user.id });
+          return NextResponse.json(GENERIC_VERIFY_RESEND_RESPONSE);
+        }
+        throw err;
+      }
 
-      return NextResponse.json({
-        ok: true,
-        cooldownSeconds: issued.cooldownSeconds,
-        deliveryChannel: issued.deliveryChannel,
-        warning: issued.deliveryError
-          ? `Email delivery failed (${issued.deliveryError}). Check SMTP/Resend settings in .env.`
-          : undefined,
-        message: issued.deliveryError
-          ? `OTP generated, but email delivery failed (${issued.deliveryError}).`
-          : 'A new 6-digit verification code has been sent to your email.',
-      });
+      return NextResponse.json(GENERIC_VERIFY_RESEND_RESPONSE);
     }
 
     // Verify 6-digit OTP

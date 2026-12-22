@@ -1,5 +1,7 @@
-import type { NextResponse } from 'next/server';
+import type { NextRequest, NextResponse } from 'next/server';
 import { AuthError } from '@/lib/auth/errors';
+
+export const DEFAULT_AUTH_MAX_BODY_BYTES = 16 * 1024;
 
 export function generateRef(prefix: string): string {
   const datePart = new Date().toISOString().slice(0, 10).replace(/-/g, '');
@@ -40,6 +42,51 @@ export function safeJsonParse<T>(raw: unknown, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+/**
+ * Parses a JSON object body from an incoming request with strict byte-size limits
+ * and clean 400/413 errors instead of unhandled JSON parsing 500s.
+ */
+export async function parseBoundedJson<T extends Record<string, unknown> = Record<string, unknown>>(
+  req: NextRequest,
+  maxBytes = DEFAULT_AUTH_MAX_BODY_BYTES
+): Promise<T> {
+  const contentLengthHeader = req.headers.get('content-length');
+  if (contentLengthHeader) {
+    const declaredBytes = Number(contentLengthHeader);
+    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+      throw new DomainError('Request payload exceeds allowed size limit.', 413, 'PAYLOAD_TOO_LARGE');
+    }
+  }
+
+  let rawText: string;
+  try {
+    rawText = await req.text();
+  } catch {
+    throw new DomainError('Unable to read request body.', 400, 'INVALID_JSON');
+  }
+
+  if (Buffer.byteLength(rawText, 'utf8') > maxBytes) {
+    throw new DomainError('Request payload exceeds allowed size limit.', 413, 'PAYLOAD_TOO_LARGE');
+  }
+
+  if (!rawText.trim()) {
+    throw new DomainError('Request body must be valid JSON.', 400, 'INVALID_JSON');
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new DomainError('Invalid JSON request body.', 400, 'INVALID_JSON');
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new DomainError('Request body must be a JSON object.', 400, 'INVALID_JSON');
+  }
+
+  return parsed as T;
 }
 
 export function handleApiError(error: unknown): NextResponse {

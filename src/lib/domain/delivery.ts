@@ -1,6 +1,6 @@
 import type { DbClient } from '@/lib/db/client';
 import { newId, nowIso, withTenantTransaction, withTransaction } from '@/lib/db/client';
-import { hashPassword } from '@/lib/auth/crypto';
+import { hashPasswordAsync, validateNewPasswordPolicy } from '@/lib/auth/crypto';
 import { ROLE_DEFAULT_PERMISSIONS } from '@/lib/auth/permissions';
 import { emitBusinessEvent } from '@/lib/events/bus';
 import { DomainError, generateRef, roundMoney, safeJsonParse } from '@/lib/utils/format';
@@ -586,8 +586,9 @@ export async function registerRider(
   if (!params.fullName.trim() || !phone || !email) {
     throw new DomainError('Full name, phone number, and email are required to register a rider.', 400);
   }
-  if (!params.password || params.password.length < 8) {
-    throw new DomainError('Rider login password must be at least 8 characters.', 400);
+  const riderPasswordCheck = validateNewPasswordPolicy(params.password, 8);
+  if (!riderPasswordCheck.valid) {
+    throw new DomainError(riderPasswordCheck.error, 400);
   }
   if (params.riderType === 'business_owned' && !params.businessId) {
     throw new DomainError('Business-owned riders require a businessId.', 400);
@@ -608,7 +609,7 @@ export async function registerRider(
     resolvedBranchId = br?.id || null;
   }
 
-  const passwordHash = await hashPassword(params.password);
+  const passwordHash = await hashPasswordAsync(riderPasswordCheck.password);
   const userId = newId('usr');
   const riderId = newId('rider');
   const riderRef = generateRef('RDR');

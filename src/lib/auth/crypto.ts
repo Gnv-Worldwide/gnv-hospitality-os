@@ -141,6 +141,53 @@ export function maskSecret(plaintext: string | null | undefined): string {
   return `${plaintext.slice(0, 6)}••••••${plaintext.slice(-4)}`;
 }
 
+export const MIN_PASSWORD_LENGTH = 6;
+export const MAX_NEW_PASSWORD_LENGTH = 128;
+export const MAX_VERIFY_PASSWORD_LENGTH = 1024;
+
+export type PasswordValidationResult =
+  | { valid: true; password: string }
+  | { valid: false; error: string };
+
+/**
+ * Validates new passwords consistently across registration, reset, and onboarding flows.
+ */
+export function validateNewPasswordPolicy(
+  rawPassword: unknown,
+  minLength = MIN_PASSWORD_LENGTH
+): PasswordValidationResult {
+  if (typeof rawPassword !== 'string') {
+    return { valid: false, error: `Password must be between ${minLength} and ${MAX_NEW_PASSWORD_LENGTH} characters.` };
+  }
+  if (!rawPassword || !rawPassword.trim()) {
+    return { valid: false, error: 'Password cannot be empty or whitespace only.' };
+  }
+  if (rawPassword.length < minLength) {
+    return { valid: false, error: `Password must be at least ${minLength} characters.` };
+  }
+  if (rawPassword.length > MAX_NEW_PASSWORD_LENGTH) {
+    return { valid: false, error: `Password cannot exceed ${MAX_NEW_PASSWORD_LENGTH} characters.` };
+  }
+  return { valid: true, password: rawPassword };
+}
+
+const STORED_SALT_HEX_RE = /^[0-9a-f]{16,128}$/i;
+const STORED_DIGEST_HEX_RE = /^[0-9a-f]{128}$/i;
+
+function parseStoredPasswordHash(storedHash: unknown): { salt: string; expectedBuf: Buffer } | null {
+  if (!storedHash || typeof storedHash !== 'string') return null;
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return null;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return null;
+  if (!STORED_SALT_HEX_RE.test(salt) || !STORED_DIGEST_HEX_RE.test(expectedHex)) {
+    return null;
+  }
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  if (expectedBuf.length !== 64) return null;
+  return { salt, expectedBuf };
+}
+
 function deriveScryptHash(password: string, salt: string): Buffer {
   try {
     return crypto.scryptSync(password, salt, 64, { maxmem: 64 * 1024 * 1024 });
@@ -149,26 +196,93 @@ function deriveScryptHash(password: string, salt: string): Buffer {
   }
 }
 
+function deriveScryptHashAsync(password: string, salt: string): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, 64, { maxmem: 64 * 1024 * 1024 }, (err, key) => {
+      if (!err) {
+        resolve(key);
+        return;
+      }
+      crypto.scrypt(
+        password,
+        salt,
+        64,
+        { N: 16384, r: 8, p: 1, maxmem: 128 * 1024 * 1024 },
+        (fallbackErr, fallbackKey) => {
+          if (fallbackErr) reject(fallbackErr);
+          else resolve(fallbackKey);
+        }
+      );
+    });
+  });
+}
+
+let cachedDummyPasswordHash: string | null = null;
+function getDummyPasswordHash(): string {
+  if (!cachedDummyPasswordHash) {
+    cachedDummyPasswordHash = hashPassword(crypto.randomBytes(24).toString('hex'));
+  }
+  return cachedDummyPasswordHash;
+}
+
 export function hashPassword(password: string): string {
+  if (typeof password !== 'string' || password.length === 0 || password.length > MAX_VERIFY_PASSWORD_LENGTH) {
+    throw new Error(`Password length must be between 1 and ${MAX_VERIFY_PASSWORD_LENGTH} characters.`);
+  }
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = deriveScryptHash(password, salt).toString('hex');
   return `${salt}:${derived}`;
 }
 
+export async function hashPasswordAsync(password: string): Promise<string> {
+  if (typeof password !== 'string' || password.length === 0 || password.length > MAX_VERIFY_PASSWORD_LENGTH) {
+    throw new Error(`Password length must be between 1 and ${MAX_VERIFY_PASSWORD_LENGTH} characters.`);
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = (await deriveScryptHashAsync(password, salt)).toString('hex');
+  return `${salt}:${derived}`;
+}
+
 export function verifyPassword(password: string, storedHash: string): boolean {
-  if (!storedHash || typeof storedHash !== 'string') return false;
-  const parts = storedHash.split(':');
-  if (parts.length !== 2) return false;
-  const [salt, expectedHex] = parts;
-  if (!salt || !expectedHex) return false;
+  if (typeof password !== 'string' || password.length === 0 || password.length > MAX_VERIFY_PASSWORD_LENGTH) {
+    return false;
+  }
+  const parsed = parseStoredPasswordHash(storedHash);
+  if (!parsed) return false;
   try {
-    const derived = deriveScryptHash(password, salt);
-    const expectedBuf = Buffer.from(expectedHex, 'hex');
-    if (derived.length !== expectedBuf.length) return false;
-    return crypto.timingSafeEqual(derived, expectedBuf);
+    const derived = deriveScryptHash(password, parsed.salt);
+    if (derived.length !== parsed.expectedBuf.length) return false;
+    return crypto.timingSafeEqual(derived, parsed.expectedBuf);
   } catch {
     return false;
   }
+}
+
+export async function verifyPasswordAsync(password: string, storedHash: string): Promise<boolean> {
+  if (typeof password !== 'string' || password.length === 0 || password.length > MAX_VERIFY_PASSWORD_LENGTH) {
+    return false;
+  }
+  const parsed = parseStoredPasswordHash(storedHash);
+  if (!parsed) return false;
+  try {
+    const derived = await deriveScryptHashAsync(password, parsed.salt);
+    if (derived.length !== parsed.expectedBuf.length) return false;
+    return crypto.timingSafeEqual(derived, parsed.expectedBuf);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Executes an async scrypt verification against an ephemeral dummy hash to equalize
+ * login response timing for non-existent accounts without burning work on oversized inputs.
+ */
+export async function verifyDummyPasswordAsync(password: string): Promise<false> {
+  if (typeof password !== 'string' || password.length === 0 || password.length > MAX_VERIFY_PASSWORD_LENGTH) {
+    return false;
+  }
+  await verifyPasswordAsync(password, getDummyPasswordHash());
+  return false;
 }
 
 export function generateToken(bytes = 32): string {

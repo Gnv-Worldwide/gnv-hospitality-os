@@ -137,9 +137,13 @@ CREATE TABLE IF NOT EXISTS auth_rate_limit_buckets (
   key_hash TEXT NOT NULL,
   window_start_ms INTEGER NOT NULL,
   request_count INTEGER NOT NULL DEFAULT 0,
+  expires_at_ms INTEGER NOT NULL DEFAULT 0,
+  locked_until_ms INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (key_hash, window_start_ms)
 );
 CREATE INDEX IF NOT EXISTS idx_auth_rate_limit_window ON auth_rate_limit_buckets(window_start_ms);
+CREATE INDEX IF NOT EXISTS idx_auth_rate_limit_expires ON auth_rate_limit_buckets(expires_at_ms);
+CREATE INDEX IF NOT EXISTS idx_auth_rate_limit_lock ON auth_rate_limit_buckets(key_hash, locked_until_ms);
 CREATE INDEX IF NOT EXISTS idx_email_otp_lookup ON email_otp_codes(email, purpose, created_at);
 CREATE INDEX IF NOT EXISTS idx_email_otp_user ON email_otp_codes(user_id, purpose, created_at);
 

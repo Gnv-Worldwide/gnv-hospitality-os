@@ -263,6 +263,8 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
   ensureColumnSqlite(database, 'businesses', 'allow_cash_on_delivery', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumnSqlite(database, 'businesses', 'allow_rider_decline', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumnSqlite(database, 'businesses', 'customer_notification_template_json', "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumnSqlite(database, 'auth_rate_limit_buckets', 'expires_at_ms', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'auth_rate_limit_buckets', 'locked_until_ms', 'INTEGER NOT NULL DEFAULT 0');
 
   database.exec(`
     CREATE INDEX IF NOT EXISTS idx_payment_configs_business ON payment_provider_configs(business_id, provider);
@@ -295,6 +297,8 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_biz_client_tx_unique ON payments(business_id, client_tx_id) WHERE client_tx_id IS NOT NULL AND client_tx_id != '';
     CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_movements_biz_client_tx_unique ON stock_movements(business_id, client_tx_id) WHERE client_tx_id IS NOT NULL AND client_tx_id != '';
     CREATE INDEX IF NOT EXISTS idx_sync_receipts_client_tx_entity ON sync_receipts(client_tx_id, entity_type);
+    CREATE INDEX IF NOT EXISTS idx_auth_rate_limit_expires ON auth_rate_limit_buckets(expires_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_auth_rate_limit_lock ON auth_rate_limit_buckets(key_hash, locked_until_ms);
   `);
 }
 
@@ -390,10 +394,11 @@ async function ensurePgReady(pool: Pool): Promise<void> {
            (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_sync_receipts_client_tx_entity') AS reg_stage_cnt,
            (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_deliveries_biz_status') AS deliv_cnt,
            (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_hr_payroll_runs_biz') AS ent_013_cnt,
-           (SELECT COUNT(*) FROM pg_policies WHERE schemaname = 'public' AND tablename = 'folio_charges' AND policyname = 'tenant_isolation_folio_charges') AS rls_014_cnt`
+           (SELECT COUNT(*) FROM pg_policies WHERE schemaname = 'public' AND tablename = 'folio_charges' AND policyname = 'tenant_isolation_folio_charges') AS rls_014_cnt,
+           (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'auth_rate_limit_buckets' AND column_name = 'locked_until_ms') AS rate_limit_016_cnt`
       );
-      const row = meta.rows[0] as { table_cnt: number; col_cnt: number; rls_cnt: number; perf_idx_cnt: number; integrity_cnt: number; reg_stage_cnt: number; deliv_cnt: number; ent_013_cnt: number; rls_014_cnt: number };
-      if (row && Number(row.table_cnt) >= 6 && Number(row.col_cnt) >= 1 && Number(row.rls_cnt) >= 1 && Number(row.perf_idx_cnt) >= 1 && Number(row.integrity_cnt) >= 1 && Number(row.reg_stage_cnt) >= 1 && Number(row.deliv_cnt) >= 1 && Number(row.ent_013_cnt) >= 1 && Number(row.rls_014_cnt) >= 1) {
+      const row = meta.rows[0] as { table_cnt: number; col_cnt: number; rls_cnt: number; perf_idx_cnt: number; integrity_cnt: number; reg_stage_cnt: number; deliv_cnt: number; ent_013_cnt: number; rls_014_cnt: number; rate_limit_016_cnt: number };
+      if (row && Number(row.table_cnt) >= 6 && Number(row.col_cnt) >= 1 && Number(row.rls_cnt) >= 1 && Number(row.perf_idx_cnt) >= 1 && Number(row.integrity_cnt) >= 1 && Number(row.reg_stage_cnt) >= 1 && Number(row.deliv_cnt) >= 1 && Number(row.ent_013_cnt) >= 1 && Number(row.rls_014_cnt) >= 1 && Number(row.rate_limit_016_cnt) >= 1) {
         return;
       }
 
@@ -438,6 +443,7 @@ async function ensurePgReady(pool: Pool): Promise<void> {
         if (!row || Number(row.deliv_cnt) === 0) await runPgMigrationFile(ddlPool, '012_delivery_riders_eta_tracking.sql');
         if (!row || Number(row.ent_013_cnt) === 0) await runPgMigrationFile(ddlPool, '013_enterprise_hr_housekeeping_procurement_support.sql');
         if (!row || Number(row.rls_014_cnt) === 0) await runPgMigrationFile(ddlPool, '015_rls_complete_and_folio_charges_fix.sql');
+        if (!row || Number(row.rate_limit_016_cnt) === 0) await runPgMigrationFile(ddlPool, '016_auth_rate_limit_expiry.sql');
       } finally {
         if (useDirectForDdl) {
           await ddlPool.end().catch(() => {});

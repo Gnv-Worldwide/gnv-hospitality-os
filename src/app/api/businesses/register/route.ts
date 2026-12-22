@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, nowIso, withTransaction } from '@/lib/db/client';
-import { hashPassword, verifyPassword } from '@/lib/auth/crypto';
+import {
+  hashPasswordAsync,
+  MAX_NEW_PASSWORD_LENGTH,
+  MAX_VERIFY_PASSWORD_LENGTH,
+  validateNewPasswordPolicy,
+  verifyPasswordAsync,
+} from '@/lib/auth/crypto';
 import { createEmailOtpRecord, deliverIssuedOtpEmail, type CreatedOtpRecord } from '@/lib/auth/otp';
 import { ROLE_DEFAULT_PERMISSIONS } from '@/lib/auth/permissions';
 import { createUserSession, SESSION_COOKIE_NAME, sessionCookieOptions } from '@/lib/auth/session';
@@ -9,18 +15,29 @@ import { deliverDeferredSubscriptionNotice, type DeferredSubscriptionNotice } fr
 import { setupSubscriptionOnBusinessRegistration } from '@/lib/saas/subscriptions';
 import { syncBusinessEmailDirectory } from '@/lib/email/centre';
 import { isPlaceholderPublicSignupEmail } from '@/lib/auth/identity-validation';
-import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
-import { DomainError, handleApiError, slugify } from '@/lib/utils/format';
+import {
+  checkRequestRateLimit,
+  clearRateLimitBucket,
+  getClientIpForAudit,
+  peekRateLimit,
+  recordRateLimitFailure,
+} from '@/lib/utils/rate-limit';
+import { DomainError, handleApiError, parseBoundedJson, slugify } from '@/lib/utils/format';
 
 export const maxDuration = 30;
+const BUSINESS_REGISTER_MAX_BODY_BYTES = 64 * 1024;
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get('x-forwarded-for')?.split(',').at(-1)?.trim() || 'unknown';
-    if (!(await checkRequestRateLimit(req, 'business-register', 30, 60_000)).allowed) {
-      return NextResponse.json({ error: 'Too many registration requests. Please wait a minute.' }, { status: 429 });
+    const ip = getClientIpForAudit(req);
+    const burst = await checkRequestRateLimit(req, 'business-register', 30, 60_000);
+    if (!burst.allowed) {
+      return NextResponse.json(
+        { error: 'Too many registration requests. Please wait a minute.' },
+        { status: 429, headers: { 'Retry-After': String(Math.max(1, burst.retryAfterSeconds)) } }
+      );
     }
-    const body = await req.json();
+    const body = await parseBoundedJson(req, BUSINESS_REGISTER_MAX_BODY_BYTES);
     const businessName = String(body.businessName || '').trim();
     const category = String(body.category || 'Hotels').trim();
     const description = String(body.description || '').trim();
@@ -43,7 +60,7 @@ export async function POST(req: NextRequest) {
     const ownerName = String(body.ownerName || '').trim();
     const ownerEmail = String(body.ownerEmail || '').trim().toLowerCase();
     const ownerPhone = String(body.ownerPhone || phone).trim();
-    const ownerPassword = String(body.ownerPassword || '');
+    const ownerPassword = typeof body.ownerPassword === 'string' ? body.ownerPassword : '';
     const planCode = body.planCode ? String(body.planCode).trim() : '';
     const promoCode = body.promoCode ? String(body.promoCode).trim() : '';
     const activateTrial = body.activateTrial === true || !planCode;
@@ -54,11 +71,22 @@ export async function POST(req: NextRequest) {
       .trim()
       .slice(0, 128);
 
-    if (!businessName || !address || !city || !ownerName || !ownerEmail || ownerPassword.length < 6) {
+    if (
+      !businessName ||
+      !address ||
+      !city ||
+      !ownerName ||
+      !ownerEmail ||
+      ownerEmail.length > 254 ||
+      !ownerPassword ||
+      !ownerPassword.trim() ||
+      ownerPassword.length < 6 ||
+      ownerPassword.length > MAX_VERIFY_PASSWORD_LENGTH
+    ) {
       return NextResponse.json(
         {
           error:
-            'Business name, address, city, owner name, owner email, and owner password (min 6 chars) are required.',
+            'Business name, address, city, owner name, owner email, and owner password (6–128 chars) are required.',
         },
         { status: 400 }
       );
@@ -71,6 +99,65 @@ export async function POST(req: NextRequest) {
     }
 
     const db = await getDb();
+
+    // Check existing founder recovery rate limits before verifying existing unverified account password
+    const preExistingUser = (await db
+      .prepare(`SELECT id, email_verified, portal_type, password_hash FROM users WHERE LOWER(email) = ? LIMIT 1`)
+      .get(ownerEmail)) as
+      | { id: string; email_verified: number; portal_type: string; password_hash: string }
+      | undefined;
+
+    let recoveryPasswordVerified = false;
+    if (!preExistingUser) {
+      const pwCheck = validateNewPasswordPolicy(ownerPassword);
+      if (!pwCheck.valid || ownerPassword.length > MAX_NEW_PASSWORD_LENGTH) {
+        return NextResponse.json({ error: pwCheck.valid ? 'Invalid password.' : pwCheck.error }, { status: 400 });
+      }
+    } else if (Number(preExistingUser.email_verified ?? 1) === 0 && preExistingUser.portal_type === 'ceo') {
+      const ipAcctKey = `login-ip-acct:${ownerEmail}`;
+      const globalAcctKey = `login-global-acct:${ownerEmail}`;
+      const [ipPeek, globalPeek] = await Promise.all([
+        peekRateLimit(req, ipAcctKey, 5, 15 * 60_000, 'ip'),
+        peekRateLimit(req, globalAcctKey, 10, 15 * 60_000, 'global'),
+      ]);
+      if (!ipPeek.allowed || !globalPeek.allowed) {
+        return NextResponse.json(
+          { error: 'Too many verification recovery attempts for this account. Please wait and try again.' },
+          {
+            status: 429,
+            headers: { 'Retry-After': String(Math.max(ipPeek.retryAfterSeconds, globalPeek.retryAfterSeconds, 60)) },
+          }
+        );
+      }
+
+      recoveryPasswordVerified = await verifyPasswordAsync(ownerPassword, String(preExistingUser.password_hash || ''));
+      if (!recoveryPasswordVerified) {
+        const [ipFail, globalFail] = await Promise.all([
+          recordRateLimitFailure(req, ipAcctKey, 5, 15 * 60_000, 'ip'),
+          recordRateLimitFailure(req, globalAcctKey, 10, 15 * 60_000, 'global', {
+            progressiveCooldownsMs: [5 * 60_000, 15 * 60_000],
+          }),
+        ]);
+        if (!ipFail.allowed || !globalFail.allowed) {
+          const retryAfter = Math.max(ipFail.retryAfterSeconds, globalFail.retryAfterSeconds, 60);
+          return NextResponse.json(
+            {
+              error: 'Too many verification recovery attempts for this account. Please wait and try again.',
+              retryAfterSeconds: retryAfter,
+            },
+            { status: 429, headers: { 'Retry-After': String(retryAfter) } }
+          );
+        }
+        return NextResponse.json({ error: 'An account with this owner email already exists.' }, { status: 409 });
+      }
+
+      await Promise.all([
+        clearRateLimitBucket(req, ipAcctKey, 'ip'),
+        clearRateLimitBucket(req, globalAcctKey, 'global'),
+      ]);
+    }
+
+    const newFounderPasswordHash = !preExistingUser ? await hashPasswordAsync(ownerPassword) : '';
 
     // Idempotent replay protection if client retries after network hiccup/timeout
     if (idempotencyKey) {
@@ -140,11 +227,11 @@ export async function POST(req: NextRequest) {
         | { id: string; full_name: string; password_hash: string; email_verified: number; portal_type: string }
         | undefined;
       if (existingUser) {
-        // Safe recovery / resume for an unverified founder retrying after network drop (password-verified only)
+        // Safe recovery / resume for an unverified founder retrying after network drop (rate-limited + password-verified)
         if (
           Number(existingUser.email_verified ?? 1) === 0 &&
           existingUser.portal_type === 'ceo' &&
-          verifyPassword(ownerPassword, String(existingUser.password_hash || ''))
+          recoveryPasswordVerified
         ) {
           const existingEmp = (await tx
             .prepare(
@@ -346,7 +433,7 @@ export async function POST(req: NextRequest) {
           ownerUserId,
           ownerEmail,
           ownerPhone,
-          hashPassword(ownerPassword),
+          newFounderPasswordHash || (await hashPasswordAsync(ownerPassword)),
           ownerName,
           enforceEmailOtp ? 0 : 1,
           enforceEmailOtp ? null : nowIso()
@@ -463,7 +550,7 @@ export async function POST(req: NextRequest) {
       businessId,
       branchId: primaryBranchId,
       deviceInfo: req.headers.get('user-agent') || '',
-      ipAddress: req.headers.get('x-forwarded-for') || 'local',
+      ipAddress: ip,
     });
 
     const res = NextResponse.json(txOutcome.responsePayload, { status: 201 });

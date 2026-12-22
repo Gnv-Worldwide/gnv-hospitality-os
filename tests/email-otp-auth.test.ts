@@ -108,12 +108,22 @@ describe('Email 6-Digit OTP Verification (Business Registration & Forgot Passwor
     expect(blockedJson.code).toBe('EMAIL_NOT_VERIFIED');
     expect(blockedJson.requiresEmailVerification).toBe(true);
 
-    // 60s resend cooldown enforced
+    // 60s resend cooldown enforced silently without issuing a second OTP or leaking account state
+    const verifyOtpCountBeforeCooldown = capturedOtps.filter(
+      (o) => o.email === ownerEmail && o.purpose === 'verify_email'
+    ).length;
     const cooldownRes = await verifyEmailRoute(
       makeJsonReq('http://localhost/api/auth/verify-email', 'POST', { action: 'resend', email: ownerEmail })
     );
-    expect(cooldownRes.status).toBe(429);
-    expect((await cooldownRes.json()).code).toBe('OTP_COOLDOWN');
+    expect(cooldownRes.status).toBe(200);
+    expect(await cooldownRes.json()).toEqual({
+      ok: true,
+      cooldownSeconds: 60,
+      message: 'If this email needs verification, a 6-digit verification code has been sent.',
+    });
+    expect(
+      capturedOtps.filter((o) => o.email === ownerEmail && o.purpose === 'verify_email').length
+    ).toBe(verifyOtpCountBeforeCooldown);
 
     // 5 wrong attempts invalidate the OTP
     for (let attempt = 1; attempt <= 4; attempt++) {
@@ -193,11 +203,22 @@ describe('Email 6-Digit OTP Verification (Business Registration & Forgot Passwor
     const ttlMinutes = Math.round((new Date(row.expires_at).getTime() - new Date(row.created_at).getTime()) / 60_000);
     expect(ttlMinutes).toBe(10);
 
-    // Cooldown enforced on resend
+    // Cooldown enforced silently on resend without issuing a second OTP or leaking account existence
+    const resetOtpCountBeforeCooldown = capturedOtps.filter(
+      (o) => o.email === ownerEmail && o.purpose === 'reset_password'
+    ).length;
     const coolRes = await resetPasswordRoute(
       makeJsonReq('http://localhost/api/auth/reset-password', 'POST', { action: 'resend', email: ownerEmail })
     );
-    expect(coolRes.status).toBe(429);
+    expect(coolRes.status).toBe(200);
+    expect(await coolRes.json()).toEqual({
+      ok: true,
+      cooldownSeconds: 60,
+      message: 'If an account exists with that email, a 6-digit verification code has been sent.',
+    });
+    expect(
+      capturedOtps.filter((o) => o.email === ownerEmail && o.purpose === 'reset_password').length
+    ).toBe(resetOtpCountBeforeCooldown);
 
     // Password mismatch rejected cleanly without consuming OTP
     const mismatchRes = await resetPasswordRoute(

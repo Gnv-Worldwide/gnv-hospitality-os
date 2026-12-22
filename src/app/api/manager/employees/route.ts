@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, withTenantTransaction, type DbClient } from '@/lib/db/client';
-import { hashPassword } from '@/lib/auth/crypto';
+import { hashPasswordAsync, validateNewPasswordPolicy } from '@/lib/auth/crypto';
 import {
   getStaffRoleRank,
   isCompanyWideManagementRole,
@@ -23,7 +23,7 @@ import {
 } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError, safeJsonParse } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson, safeJsonParse } from '@/lib/utils/format';
 
 const RESERVED_PLATFORM_ROLES = new Set(['super_admin', 'platform_admin', 'root']);
 const VALID_EMPLOYEE_STATUSES = new Set(['active', 'suspended', 'terminated']);
@@ -199,21 +199,24 @@ export async function POST(req: NextRequest) {
     const caller = await getTrustedEmployeeAuthority(db, session.userId, session.businessId);
     assertTrustedPermission(caller, PERMISSIONS.STAFF_MANAGE);
 
-    const body = await req.json();
+    const body = await parseBoundedJson(req, 32 * 1024);
     const fullName = String(body.fullName || '').trim();
     const email = String(body.email || '').trim().toLowerCase();
     const phone = String(body.phone || '').trim();
-    const password = String(body.password || '');
+    const passwordCheck = validateNewPasswordPolicy(body.password);
     const rawRole = body.role === undefined || body.role === null || body.role === '' ? 'waiter' : body.role;
     const role = validateRequestedRole(rawRole);
     const branchId = String(body.branchId || caller.branchId || '').trim();
     const departmentId = body.departmentId ? String(body.departmentId).trim() : null;
 
-    if (!fullName || !email || password.length < 6 || !branchId) {
+    if (!fullName || !email || email.length > 254 || !branchId) {
       return NextResponse.json(
-        { error: 'Full name, unique email, password (min 6 chars), and branch are required.' },
+        { error: 'Full name, unique email, password (6–128 chars), and branch are required.' },
         { status: 400 }
       );
+    }
+    if (!passwordCheck.valid) {
+      return NextResponse.json({ error: passwordCheck.error }, { status: 400 });
     }
 
     const permissions = validateRequestedPermissions(body.permissions, role);
@@ -234,6 +237,7 @@ export async function POST(req: NextRequest) {
     const userId = newId('usr');
     const employeeId = newId('emp');
     const employeeCode = String(body.employeeCode || `EMP-${Math.floor(1000 + Math.random() * 9000)}`);
+    const passwordHash = await hashPasswordAsync(passwordCheck.password);
 
     await withTenantTransaction(session.businessId, async (tx) => {
       await tx
@@ -241,7 +245,7 @@ export async function POST(req: NextRequest) {
           `INSERT INTO users (id, email, phone, password_hash, full_name, portal_type)
            VALUES (?, ?, ?, ?, ?, ?)`
         )
-        .run(userId, email, phone, hashPassword(password), fullName, portalType);
+        .run(userId, email, phone, passwordHash, fullName, portalType);
 
       await tx
         .prepare(
@@ -294,7 +298,7 @@ export async function PATCH(req: NextRequest) {
     const caller = await getTrustedEmployeeAuthority(db, session.userId, session.businessId);
     assertTrustedPermission(caller, PERMISSIONS.STAFF_MANAGE);
 
-    const body = await req.json();
+    const body = await parseBoundedJson(req, 32 * 1024);
     const employeeId = String(body.id || '').trim();
     if (!employeeId) {
       return NextResponse.json({ error: 'Employee ID is required' }, { status: 400 });
