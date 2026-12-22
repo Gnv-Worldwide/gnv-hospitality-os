@@ -1,9 +1,17 @@
 import { cookies } from 'next/headers';
 import { NextRequest } from 'next/server';
-import { getDb, newId } from '@/lib/db/client';
+import { getDb, newId, type DbClient } from '@/lib/db/client';
 import { generateToken, hashToken, signSessionCookie, verifySessionCookie } from './crypto';
 import { AuthError } from './errors';
-import { isManagementRole, Permission, PERMISSIONS } from './permissions';
+import {
+  ALL_PERMISSIONS,
+  isCeoAuthority,
+  isManagementRole,
+  isValidStaffRole,
+  Permission,
+  PERMISSIONS,
+  StaffRole,
+} from './permissions';
 
 export { AuthError };
 export const SESSION_COOKIE_NAME = 'hos_session';
@@ -204,7 +212,9 @@ export function requirePlatformAdminSession(
 
 export function requireManagementSession(session: AuthSession): AuthSession & { businessId: string } {
   const tenantSession = requireTenantStaffSession(session);
-  if (session.portalType !== 'ceo' && !isManagementRole(session.role)) {
+  const hasValidCeoAuthority = isCeoAuthority(session);
+  const hasNonCeoManagementRole = session.role !== 'ceo' && isManagementRole(session.role);
+  if (!hasValidCeoAuthority && !hasNonCeoManagementRole) {
     throw new AuthError('CEO or manager authorization required', 403, 'FORBIDDEN_ROLE');
   }
   return tenantSession;
@@ -222,8 +232,8 @@ export function requireRiderSession(
 export function requireAccountantSession(session: AuthSession): AuthSession & { businessId: string } {
   const tenantSession = requireTenantStaffSession(session);
   const allowed =
-    session.portalType === 'ceo' ||
-    isManagementRole(session.role) ||
+    isCeoAuthority(session) ||
+    (session.role !== 'ceo' && isManagementRole(session.role)) ||
     session.role === 'accountant' ||
     session.permissions.includes(PERMISSIONS.ACCOUNTANT_PORTAL) ||
     session.permissions.includes(PERMISSIONS.ACCOUNTING_MANAGE);
@@ -234,8 +244,85 @@ export function requireAccountantSession(session: AuthSession): AuthSession & { 
 }
 
 export function hasPermission(session: AuthSession, permission: Permission): boolean {
-  if (session.portalType === 'ceo' || session.role === 'ceo') return true;
+  if (isCeoAuthority(session)) return true;
   return session.permissions.includes(permission);
+}
+
+export interface TrustedEmployeeAuthority {
+  userId: string;
+  employeeId: string;
+  businessId: string;
+  branchId: string;
+  departmentId: string | null;
+  portalType: 'staff' | 'ceo';
+  role: StaffRole;
+  permissions: Permission[];
+  permissionsSet: Set<Permission>;
+  isCeo: boolean;
+}
+
+/**
+ * Loads the caller's authoritative employee role, branch scope, and permissions
+ * directly from trusted user/employee database records.
+ */
+export async function getTrustedEmployeeAuthority(
+  db: DbClient,
+  userId: string,
+  businessId: string
+): Promise<TrustedEmployeeAuthority> {
+  const row = (await db
+    .prepare(
+      `SELECT u.id AS user_id, u.portal_type, u.is_active AS user_active,
+              e.id AS employee_id, e.business_id, e.branch_id, e.department_id,
+              e.role, e.permissions_json, e.status AS emp_status
+       FROM employees e
+       JOIN users u ON u.id = e.user_id
+       WHERE e.user_id = ? AND e.business_id = ?
+       LIMIT 1`
+    )
+    .get(userId, businessId)) as Record<string, unknown> | undefined;
+
+  if (!row || !row.user_active || row.emp_status !== 'active') {
+    throw new AuthError('Active employee authorization record not found', 403, 'FORBIDDEN_PORTAL');
+  }
+
+  const portalType = String(row.portal_type || '');
+  if (portalType !== 'staff' && portalType !== 'ceo') {
+    throw new AuthError('Invalid tenant staff portal type', 403, 'FORBIDDEN_PORTAL');
+  }
+
+  const rawRole = String(row.role || '');
+  if (!isValidStaffRole(rawRole)) {
+    throw new AuthError('Invalid employee role configuration', 403, 'FORBIDDEN_ROLE');
+  }
+
+  const isCeo = portalType === 'ceo' && rawRole === 'ceo';
+  let permissions: Permission[] = [];
+  if (isCeo) {
+    permissions = [...ALL_PERMISSIONS];
+  } else if (typeof row.permissions_json === 'string') {
+    try {
+      const parsed = JSON.parse(row.permissions_json);
+      if (Array.isArray(parsed)) {
+        permissions = parsed.filter((p): p is Permission => typeof p === 'string') as Permission[];
+      }
+    } catch {
+      permissions = [];
+    }
+  }
+
+  return {
+    userId: String(row.user_id),
+    employeeId: String(row.employee_id),
+    businessId: String(row.business_id),
+    branchId: String(row.branch_id || ''),
+    departmentId: row.department_id ? String(row.department_id) : null,
+    portalType,
+    role: rawRole,
+    permissions,
+    permissionsSet: new Set(permissions),
+    isCeo,
+  };
 }
 
 export function requirePermission(session: AuthSession, permission: Permission): void {
@@ -280,7 +367,7 @@ export async function assertDepartmentAccessOrAlert(
   targetDepartmentId: string,
   contextDescription: string
 ): Promise<void> {
-  if (isManagementRole(session.role) || session.portalType === 'ceo') return;
+  if (isCeoAuthority(session) || (session.role !== 'ceo' && isManagementRole(session.role))) return;
   if (session.departmentId === targetDepartmentId) return;
 
   if (session.businessId) {
@@ -307,4 +394,13 @@ export async function assertDepartmentAccessOrAlert(
 export async function revokeSessionById(sessionId: string): Promise<void> {
   const db = await getDb();
   await db.prepare(`UPDATE sessions SET revoked_at = datetime('now') WHERE id = ?`).run(sessionId);
+}
+
+/**
+ * Revokes all active sessions for a user inside an existing DB client or transaction.
+ */
+export async function revokeAllSessionsForUser(executor: DbClient, userId: string): Promise<void> {
+  await executor
+    .prepare(`UPDATE sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL`)
+    .run(userId);
 }

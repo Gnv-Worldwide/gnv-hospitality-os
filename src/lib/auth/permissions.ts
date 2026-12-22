@@ -67,7 +67,49 @@ export type StaffRole =
   | 'security'
   | 'rider';
 
-const ALL_PERMISSIONS: Permission[] = Object.values(PERMISSIONS);
+export const ALL_PERMISSIONS: Permission[] = Object.values(PERMISSIONS);
+
+export const VALID_PERMISSIONS_SET = new Set<string>(ALL_PERMISSIONS);
+
+export const VALID_STAFF_ROLES: StaffRole[] = [
+  'ceo',
+  'manager',
+  'branch_manager',
+  'delivery_manager',
+  'supervisor',
+  'receptionist',
+  'kitchen',
+  'bar',
+  'waiter',
+  'cashier',
+  'housekeeping',
+  'storekeeper',
+  'inventory_officer',
+  'accountant',
+  'security',
+  'rider',
+];
+
+export const VALID_STAFF_ROLES_SET = new Set<string>(VALID_STAFF_ROLES);
+
+const STAFF_ROLE_RANK: Record<StaffRole, number> = {
+  ceo: 100,
+  manager: 80,
+  branch_manager: 60,
+  delivery_manager: 50,
+  supervisor: 20,
+  accountant: 15,
+  inventory_officer: 15,
+  receptionist: 10,
+  kitchen: 10,
+  bar: 10,
+  waiter: 10,
+  cashier: 10,
+  housekeeping: 10,
+  storekeeper: 10,
+  security: 10,
+  rider: 10,
+};
 
 export const ROLE_DEFAULT_PERMISSIONS: Record<StaffRole, Permission[]> = {
   ceo: ALL_PERMISSIONS,
@@ -99,6 +141,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<StaffRole, Permission[]> = {
     PERMISSIONS.CUSTOMERS_MANAGE,
     PERMISSIONS.GUEST_ID_VIEW,
     PERMISSIONS.GUEST_ID_MANAGE,
+    PERMISSIONS.BILLING_ADD_CHARGE,
     PERMISSIONS.DELIVERY_MANAGE,
     PERMISSIONS.HR_MANAGE,
     PERMISSIONS.HOUSEKEEPING_MANAGE,
@@ -238,4 +281,71 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<StaffRole, Permission[]> = {
 
 export function isManagementRole(role: string | null | undefined): boolean {
   return role === 'ceo' || role === 'manager' || role === 'branch_manager' || role === 'delivery_manager';
+}
+
+/**
+ * Checks whether a value is one of the allowed tenant staff/management roles.
+ */
+export function isValidStaffRole(role: unknown): role is StaffRole {
+  return typeof role === 'string' && VALID_STAFF_ROLES_SET.has(role);
+}
+
+/**
+ * Checks whether a value is a recognized permission constant.
+ */
+export function isValidPermission(permission: unknown): permission is Permission {
+  return typeof permission === 'string' && VALID_PERMISSIONS_SET.has(permission);
+}
+
+/**
+ * Returns true only when the authenticated user holds true tenant CEO authority
+ * (both user portal type and employee role must be 'ceo').
+ */
+export function isCeoAuthority(caller: { portalType?: string | null; role?: string | null }): boolean {
+  return caller.portalType === 'ceo' && caller.role === 'ceo';
+}
+
+/**
+ * Returns true when the management user is authorized to view/manage across all branches
+ * of their business (CEO or general business manager).
+ */
+export function isCompanyWideManagementRole(caller: {
+  portalType?: string | null;
+  role?: string | null;
+}): boolean {
+  return isCeoAuthority(caller) || caller.role === 'manager';
+}
+
+/**
+ * Returns the numeric privilege tier of a validated StaffRole.
+ */
+export function getStaffRoleRank(role: StaffRole): number {
+  return STAFF_ROLE_RANK[role];
+}
+
+/**
+ * Validates an explicit array of requested permission strings against the canonical allowlist.
+ * Returns deduplicated Permission[] on success or throws a list of unknown permissions.
+ */
+export function normalizeAndValidatePermissions(input: unknown[]): {
+  valid: Permission[];
+  invalid: string[];
+} {
+  const valid: Permission[] = [];
+  const invalid: string[] = [];
+  const seen = new Set<string>();
+
+  for (const item of input) {
+    const raw = typeof item === 'string' ? item.trim() : String(item ?? '');
+    if (!isValidPermission(raw)) {
+      invalid.push(raw);
+      continue;
+    }
+    if (!seen.has(raw)) {
+      seen.add(raw);
+      valid.push(raw);
+    }
+  }
+
+  return { valid, invalid };
 }
