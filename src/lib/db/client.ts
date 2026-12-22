@@ -399,11 +399,415 @@ function getPgPool(): Pool {
   return pool;
 }
 
-async function runPgMigrationFile(pool: Pool, filename: string): Promise<void> {
-  const migrationPath = path.resolve(process.cwd(), 'supabase', 'migrations', filename);
-  if (fs.existsSync(migrationPath)) {
-    const sql = fs.readFileSync(migrationPath, 'utf8');
-    await pool.query(sql);
+export interface PgQueryable {
+  query(sql: string, params?: unknown[]): Promise<{ rows: Array<Record<string, unknown>> }>;
+}
+
+export interface TrialClaimsRlsDiagnostic {
+  valid: boolean;
+  reasons: string[];
+}
+
+function isStrictTenantContextExpr(rawExpr: unknown): boolean {
+  const norm = String(rawExpr || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!norm) return false;
+  if (
+    norm.includes('is null') ||
+    norm.includes("= ''") ||
+    norm.includes("<> 'hospitality_rls_enforced'") ||
+    norm.includes(' or ')
+  ) {
+    return false;
+  }
+  return (
+    norm.includes('business_id =') &&
+    norm.includes("nullif(current_setting('app.current_business_id'")
+  );
+}
+
+/**
+ * Verifies live PostgreSQL RLS enforcement on public.trial_claims:
+ * - RLS enabled
+ * - Only strict policy trial_claims_tenant_isolation exists (legacy trial_claims_platform_access dropped)
+ * - Policy scoped exclusively to hospitality_rls_enforced
+ * - Both USING and WITH CHECK require non-empty app.current_business_id matching business_id
+ * - hospitality_rls_enforced holds SELECT/INSERT/UPDATE/DELETE grants
+ * - PUBLIC, anon, authenticated, and service_role hold zero table privileges
+ */
+export async function verifyTrialClaimsStrictRls(
+  queryable: PgQueryable
+): Promise<TrialClaimsRlsDiagnostic> {
+  const reasons: string[] = [];
+
+  const rlsRes = await queryable.query(
+    `SELECT rowsecurity FROM pg_tables WHERE schemaname = 'public' AND tablename = 'trial_claims'`
+  );
+  if (rlsRes.rows.length === 0 || rlsRes.rows[0]?.rowsecurity !== true) {
+    reasons.push('Row-level security is not enabled on public.trial_claims.');
+  }
+
+  const polRes = await queryable.query(
+    `SELECT policyname, permissive, roles::text[] AS roles_arr, cmd, qual, with_check
+     FROM pg_policies
+     WHERE schemaname = 'public' AND tablename = 'trial_claims'`
+  );
+  const policies = polRes.rows;
+
+  const legacyPol = policies.find((p) => String(p.policyname) === 'trial_claims_platform_access');
+  if (legacyPol) {
+    reasons.push('Legacy policy trial_claims_platform_access is still present on public.trial_claims.');
+  }
+
+  const strictPol = policies.find((p) => String(p.policyname) === 'trial_claims_tenant_isolation');
+  if (!strictPol) {
+    reasons.push('Required strict policy trial_claims_tenant_isolation is missing on public.trial_claims.');
+  } else {
+    const rawRoles = strictPol.roles_arr;
+    const rolesArr = Array.isArray(rawRoles)
+      ? rawRoles.map((r) => String(r))
+      : typeof rawRoles === 'string'
+        ? rawRoles.replace(/^\{|\}$/g, '').split(',').filter(Boolean)
+        : [];
+    if (rolesArr.length !== 1 || rolesArr[0] !== 'hospitality_rls_enforced') {
+      reasons.push(
+        `Policy trial_claims_tenant_isolation must target exclusively hospitality_rls_enforced (found: ${rolesArr.join(',') || 'none'}).`
+      );
+    }
+    if (String(strictPol.cmd || '').toUpperCase() !== 'ALL' || String(strictPol.permissive || '').toUpperCase() !== 'PERMISSIVE') {
+      reasons.push('Policy trial_claims_tenant_isolation must be a PERMISSIVE FOR ALL policy.');
+    }
+    if (!isStrictTenantContextExpr(strictPol.qual)) {
+      reasons.push('Policy trial_claims_tenant_isolation USING expression does not strictly enforce non-empty app.current_business_id.');
+    }
+    if (!isStrictTenantContextExpr(strictPol.with_check)) {
+      reasons.push('Policy trial_claims_tenant_isolation WITH CHECK expression does not strictly enforce non-empty app.current_business_id.');
+    }
+  }
+
+  if (policies.some((p) => !['trial_claims_tenant_isolation'].includes(String(p.policyname)))) {
+    const extras = policies
+      .map((p) => String(p.policyname))
+      .filter((n) => n !== 'trial_claims_tenant_isolation');
+    if (extras.length > 0 && !extras.every((n) => n === 'trial_claims_platform_access')) {
+      reasons.push(`Unexpected extra policies on public.trial_claims: ${extras.join(', ')}.`);
+    }
+  }
+
+  const grantRes = await queryable.query(
+    `SELECT grantee, privilege_type
+     FROM information_schema.role_table_grants
+     WHERE table_schema = 'public' AND table_name = 'trial_claims'
+       AND grantee IN ('PUBLIC', 'anon', 'authenticated', 'service_role', 'hospitality_rls_enforced')`
+  );
+  const rlsPrivs = new Set<string>();
+  const unwantedPrivs: string[] = [];
+  for (const g of grantRes.rows) {
+    const grantee = String(g.grantee);
+    const priv = String(g.privilege_type).toUpperCase();
+    if (grantee === 'hospitality_rls_enforced') {
+      rlsPrivs.add(priv);
+    } else if (
+      grantee === 'PUBLIC' ||
+      grantee === 'anon' ||
+      grantee === 'authenticated' ||
+      grantee === 'service_role'
+    ) {
+      unwantedPrivs.push(`${grantee}:${priv}`);
+    }
+  }
+
+  for (const reqPriv of ['SELECT', 'INSERT', 'UPDATE', 'DELETE']) {
+    if (!rlsPrivs.has(reqPriv)) {
+      reasons.push(`Role hospitality_rls_enforced is missing ${reqPriv} grant on public.trial_claims.`);
+    }
+  }
+  if (unwantedPrivs.length > 0) {
+    reasons.push(
+      `Unexpected table privileges remain for public/anon/authenticated/service_role: ${unwantedPrivs.join(', ')}.`
+    );
+  }
+
+  return {
+    valid: reasons.length === 0,
+    reasons,
+  };
+}
+
+const PG_SCHEMA_MIGRATION_ADVISORY_LOCK_KEY = 78018019;
+
+const EMBEDDED_TRIAL_CLAIMS_MIGRATIONS: Readonly<Record<string, string>> = {
+  '018_trial_claims_rls_strict_policy.sql': `-- 018: Strict Tenant-Isolation RLS Policy & Privilege Hardening for public.trial_claims
+-- Forward-only, transactional, and safely repeatable.
+-- Replaces legacy broad {public} trial_claims_platform_access policy without modifying existing
+-- businesses, customers, subscriptions, or trial_claims records.
+-- NOTE: trial_claims.id is TEXT PRIMARY KEY generated in application code via crypto.randomUUID(),
+-- so no sequence privileges are required.
+
+BEGIN;
+
+REVOKE ALL ON TABLE public.trial_claims FROM PUBLIC;
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+    REVOKE ALL ON TABLE public.trial_claims FROM anon;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+    REVOKE ALL ON TABLE public.trial_claims FROM authenticated;
+  END IF;
+END $$;
+
+ALTER TABLE public.trial_claims ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS trial_claims_platform_access ON public.trial_claims;
+DROP POLICY IF EXISTS trial_claims_tenant_isolation ON public.trial_claims;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'hospitality_rls_enforced') THEN
+    RAISE EXCEPTION 'Required role hospitality_rls_enforced does not exist; run migration 008 before 018.';
+  END IF;
+
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.trial_claims TO hospitality_rls_enforced;
+
+  CREATE POLICY trial_claims_tenant_isolation ON public.trial_claims
+    FOR ALL
+    TO hospitality_rls_enforced
+    USING (
+      business_id = NULLIF(current_setting('app.current_business_id', true), '')
+    )
+    WITH CHECK (
+      business_id = NULLIF(current_setting('app.current_business_id', true), '')
+    );
+END $$;
+
+COMMIT;`,
+  '019_trial_claims_service_role_privilege_hardening.sql': `-- 019: Least-Privilege service_role Hardening for public.trial_claims
+-- Forward-only, transactional, and safely repeatable.
+-- Conditionally revokes all table privileges on public.trial_claims from service_role
+-- if that PostgreSQL role exists, while preserving required SELECT, INSERT, UPDATE, DELETE
+-- privileges for hospitality_rls_enforced and preserving all existing business,
+-- subscription, and trial_claims records.
+
+BEGIN;
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
+    REVOKE ALL ON TABLE public.trial_claims FROM service_role;
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'hospitality_rls_enforced') THEN
+    RAISE EXCEPTION 'Required role hospitality_rls_enforced does not exist; run migrations 008 and 018 before 019.';
+  END IF;
+
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.trial_claims TO hospitality_rls_enforced;
+END $$;
+
+COMMIT;`,
+};
+
+export function resolvePgMigrationSql(filename: string): string {
+  const candidates = [
+    path.resolve(process.cwd(), 'supabase', 'migrations', filename),
+    path.resolve(__dirname, '..', '..', '..', 'supabase', 'migrations', filename),
+  ];
+  for (const migrationPath of candidates) {
+    if (fs.existsSync(migrationPath)) {
+      return fs.readFileSync(migrationPath, 'utf8');
+    }
+  }
+  const embedded = EMBEDDED_TRIAL_CLAIMS_MIGRATIONS[filename];
+  if (embedded) {
+    return embedded;
+  }
+  throw new Error(`Required PostgreSQL migration file not found: ${filename}`);
+}
+
+async function runPgMigrationFile(queryable: PgQueryable, filename: string): Promise<void> {
+  const sql = resolvePgMigrationSql(filename);
+  await queryable.query(sql);
+}
+
+function isPgConcurrentDdlError(err: unknown): boolean {
+  const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return (
+    code === '40001' ||
+    code === '40P01' ||
+    code === 'XX000' ||
+    msg.includes('tuple concurrently updated') ||
+    msg.includes('deadlock detected')
+  );
+}
+
+export interface PgReadinessEvaluation {
+  ready: boolean;
+  need018: boolean;
+  need019: boolean;
+  row: {
+    table_cnt: number;
+    col_cnt: number;
+    rls_cnt: number;
+    perf_idx_cnt: number;
+    integrity_cnt: number;
+    reg_stage_cnt: number;
+    deliv_cnt: number;
+    ent_013_cnt: number;
+    rls_014_cnt: number;
+    rate_limit_016_cnt: number;
+    trial_017_cnt: number;
+    rls_018_pol_cnt: number;
+    rls_018_legacy_cnt: number;
+    rls_018_enabled_cnt: number;
+    rls_018_unwanted_cnt: number;
+    rls_019_service_role_cnt: number;
+    rls_018_grants_cnt: number;
+  } | undefined;
+  strictRlsDiag?: TrialClaimsRlsDiagnostic;
+}
+
+export async function evaluatePgReadiness(queryable: PgQueryable): Promise<PgReadinessEvaluation> {
+  // Single batched metadata round-trip instead of sequential cold-start queries
+  const meta = await queryable.query(
+    `SELECT
+       (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN (
+         'users','subscription_plans','email_otp_codes','global_food_catalogue','business_email_contacts','guest_registrations'
+       )) AS table_cnt,
+       (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'guest_registrations' AND column_name = 'id_expiry_status') AS col_cnt,
+       (SELECT COUNT(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = 'business_profiles' AND rowsecurity = true) AS rls_cnt,
+       (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_order_items_dept_order') AS perf_idx_cnt,
+       (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_orders_biz_client_tx_unique') AS integrity_cnt,
+       (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_sync_receipts_client_tx_entity') AS reg_stage_cnt,
+       (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_deliveries_biz_status') AS deliv_cnt,
+       (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_hr_payroll_runs_biz') AS ent_013_cnt,
+       (SELECT COUNT(*) FROM pg_policies WHERE schemaname = 'public' AND tablename = 'folio_charges' AND policyname = 'tenant_isolation_folio_charges') AS rls_014_cnt,
+       (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'auth_rate_limit_buckets' AND column_name = 'locked_until_ms') AS rate_limit_016_cnt,
+       (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'trial_claims') AS trial_017_cnt,
+       (SELECT COUNT(*) FROM pg_policies WHERE schemaname = 'public' AND tablename = 'trial_claims' AND policyname = 'trial_claims_tenant_isolation' AND roles::text[] = ARRAY['hospitality_rls_enforced']::text[]) AS rls_018_pol_cnt,
+       (SELECT COUNT(*) FROM pg_policies WHERE schemaname = 'public' AND tablename = 'trial_claims' AND policyname = 'trial_claims_platform_access') AS rls_018_legacy_cnt,
+       (SELECT COUNT(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = 'trial_claims' AND rowsecurity = true) AS rls_018_enabled_cnt,
+       (SELECT COUNT(*) FROM information_schema.role_table_grants WHERE table_schema = 'public' AND table_name = 'trial_claims' AND grantee IN ('PUBLIC', 'anon', 'authenticated')) AS rls_018_unwanted_cnt,
+       (SELECT COUNT(*) FROM information_schema.role_table_grants WHERE table_schema = 'public' AND table_name = 'trial_claims' AND grantee = 'service_role') AS rls_019_service_role_cnt,
+       (SELECT COUNT(DISTINCT privilege_type) FROM information_schema.role_table_grants WHERE table_schema = 'public' AND table_name = 'trial_claims' AND grantee = 'hospitality_rls_enforced' AND privilege_type IN ('SELECT','INSERT','UPDATE','DELETE')) AS rls_018_grants_cnt`
+  );
+  const row = meta.rows[0] as PgReadinessEvaluation['row'];
+  const baseReady = Boolean(
+    row &&
+    Number(row.table_cnt) >= 6 &&
+    Number(row.col_cnt) >= 1 &&
+    Number(row.rls_cnt) >= 1 &&
+    Number(row.perf_idx_cnt) >= 1 &&
+    Number(row.integrity_cnt) >= 1 &&
+    Number(row.reg_stage_cnt) >= 1 &&
+    Number(row.deliv_cnt) >= 1 &&
+    Number(row.ent_013_cnt) >= 1 &&
+    Number(row.rls_014_cnt) >= 1 &&
+    Number(row.rate_limit_016_cnt) >= 1 &&
+    Number(row.trial_017_cnt) >= 1
+  );
+  const need018 =
+    !row ||
+    Number(row.rls_018_enabled_cnt) < 1 ||
+    Number(row.rls_018_pol_cnt) !== 1 ||
+    Number(row.rls_018_legacy_cnt) !== 0 ||
+    Number(row.rls_018_unwanted_cnt) !== 0 ||
+    Number(row.rls_018_grants_cnt) !== 4;
+  const need019 = !row || Number(row.rls_019_service_role_cnt) !== 0;
+
+  if (baseReady && !need018 && !need019) {
+    const strictRlsDiag = await verifyTrialClaimsStrictRls(queryable);
+    return {
+      ready: strictRlsDiag.valid,
+      need018: !strictRlsDiag.valid,
+      need019: !strictRlsDiag.valid,
+      row,
+      strictRlsDiag,
+    };
+  }
+
+  return {
+    ready: false,
+    need018,
+    need019,
+    row,
+  };
+}
+
+export async function applyPgReadinessMigrations(
+  ddlClient: PgQueryable,
+  existingTables: Set<string>,
+  runSqlFile: (queryable: PgQueryable, filename: string) => Promise<void> = runPgMigrationFile,
+  useAdvisoryLock = true
+): Promise<void> {
+  let lockAcquired = false;
+  try {
+    if (useAdvisoryLock) {
+      try {
+        await ddlClient.query(`SELECT pg_advisory_lock(${PG_SCHEMA_MIGRATION_ADVISORY_LOCK_KEY})`);
+        lockAcquired = true;
+      } catch {
+        // Environments without session advisory lock support rely on concurrent DDL retry below
+      }
+    }
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const currentReadiness = await evaluatePgReadiness(ddlClient);
+      if (currentReadiness.ready) {
+        return;
+      }
+      const row = currentReadiness.row;
+
+      try {
+        if (!existingTables.has('users')) await runSqlFile(ddlClient, '001_initial_schema.sql');
+        if (!existingTables.has('subscription_plans')) await runSqlFile(ddlClient, '002_saas_subscriptions_licensing.sql');
+        if (!existingTables.has('email_otp_codes')) await runSqlFile(ddlClient, '003_email_otp_verification.sql');
+        if (!existingTables.has('global_food_catalogue')) await runSqlFile(ddlClient, '004_smart_menu_whitelabel_qr.sql');
+        if (!existingTables.has('business_email_contacts')) await runSqlFile(ddlClient, '005_super_admin_email_centre.sql');
+        if (!existingTables.has('guest_registrations')) await runSqlFile(ddlClient, '006_hotel_guest_registration.sql');
+
+        if (!row || Number(row.col_cnt) === 0) await runSqlFile(ddlClient, '007_security_hardening_rls_and_docs.sql');
+        if (!row || Number(row.rls_cnt) === 0) await runSqlFile(ddlClient, '008_restricted_app_role_and_rls_enforcement.sql');
+        if (!row || Number(row.perf_idx_cnt) === 0) await runSqlFile(ddlClient, '009_performance_indexes.sql');
+        if (!row || Number(row.integrity_cnt) === 0) await runSqlFile(ddlClient, '010_storage_policies_and_constraints.sql');
+        if (!row || Number(row.reg_stage_cnt) === 0) await runSqlFile(ddlClient, '011_registration_idempotency_and_status.sql');
+        if (!row || Number(row.deliv_cnt) === 0) await runSqlFile(ddlClient, '012_delivery_riders_eta_tracking.sql');
+        if (!row || Number(row.ent_013_cnt) === 0) await runSqlFile(ddlClient, '013_enterprise_hr_housekeeping_procurement_support.sql');
+        if (!row || Number(row.rls_014_cnt) === 0) await runSqlFile(ddlClient, '015_rls_complete_and_folio_charges_fix.sql');
+        if (!row || Number(row.rate_limit_016_cnt) === 0) await runSqlFile(ddlClient, '016_auth_rate_limit_expiry.sql');
+        if (!row || Number(row.trial_017_cnt) === 0) await runSqlFile(ddlClient, '017_seven_day_free_trial.sql');
+
+        // Apply strict RLS policy (018) before service_role privilege revocation (019)
+        if (currentReadiness.need018) {
+          await runSqlFile(ddlClient, '018_trial_claims_rls_strict_policy.sql');
+        }
+        if (currentReadiness.need018 || currentReadiness.need019) {
+          await runSqlFile(ddlClient, '019_trial_claims_service_role_privilege_hardening.sql');
+        }
+
+        const postDiag = await verifyTrialClaimsStrictRls(ddlClient);
+        if (!postDiag.valid) {
+          throw new Error(
+            `Database readiness check failed for public.trial_claims strict RLS: ${postDiag.reasons.join(' ')}`
+          );
+        }
+        return;
+      } catch (err) {
+        if (attempt === 0 && isPgConcurrentDdlError(err)) {
+          await ddlClient.query('ROLLBACK').catch(() => {});
+          await new Promise((r) => setTimeout(r, 150));
+          continue;
+        }
+        throw err;
+      }
+    }
+  } finally {
+    if (lockAcquired) {
+      await ddlClient.query(`SELECT pg_advisory_unlock(${PG_SCHEMA_MIGRATION_ADVISORY_LOCK_KEY})`).catch(() => {});
+    }
   }
 }
 
@@ -411,25 +815,8 @@ async function ensurePgReady(pool: Pool): Promise<void> {
   if (!globalForDb.__hospitalityPgReady) {
     globalForDb.__hospitalityPgReady = (async () => {
       try {
-      // Single batched metadata round-trip instead of 8 sequential cold-start queries
-      const meta = await pool.query(
-        `SELECT
-           (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN (
-             'users','subscription_plans','email_otp_codes','global_food_catalogue','business_email_contacts','guest_registrations'
-           )) AS table_cnt,
-           (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'guest_registrations' AND column_name = 'id_expiry_status') AS col_cnt,
-           (SELECT COUNT(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = 'business_profiles' AND rowsecurity = true) AS rls_cnt,
-           (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_order_items_dept_order') AS perf_idx_cnt,
-           (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_orders_biz_client_tx_unique') AS integrity_cnt,
-           (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_sync_receipts_client_tx_entity') AS reg_stage_cnt,
-           (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_deliveries_biz_status') AS deliv_cnt,
-           (SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'idx_hr_payroll_runs_biz') AS ent_013_cnt,
-           (SELECT COUNT(*) FROM pg_policies WHERE schemaname = 'public' AND tablename = 'folio_charges' AND policyname = 'tenant_isolation_folio_charges') AS rls_014_cnt,
-           (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'auth_rate_limit_buckets' AND column_name = 'locked_until_ms') AS rate_limit_016_cnt,
-           (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'trial_claims') AS trial_017_cnt`
-      );
-      const row = meta.rows[0] as { table_cnt: number; col_cnt: number; rls_cnt: number; perf_idx_cnt: number; integrity_cnt: number; reg_stage_cnt: number; deliv_cnt: number; ent_013_cnt: number; rls_014_cnt: number; rate_limit_016_cnt: number; trial_017_cnt: number };
-      if (row && Number(row.table_cnt) >= 6 && Number(row.col_cnt) >= 1 && Number(row.rls_cnt) >= 1 && Number(row.perf_idx_cnt) >= 1 && Number(row.integrity_cnt) >= 1 && Number(row.reg_stage_cnt) >= 1 && Number(row.deliv_cnt) >= 1 && Number(row.ent_013_cnt) >= 1 && Number(row.rls_014_cnt) >= 1 && Number(row.rate_limit_016_cnt) >= 1 && Number(row.trial_017_cnt) >= 1) {
+      const readiness = await evaluatePgReadiness(pool);
+      if (readiness.ready) {
         return;
       }
 
@@ -458,25 +845,18 @@ async function ensurePgReady(pool: Pool): Promise<void> {
           })
         : pool;
 
+      let ddlClient: PoolClient | undefined;
+      let destroyDdlClient = false;
       try {
-        if (!existingTables.has('users')) await runPgMigrationFile(ddlPool, '001_initial_schema.sql');
-        if (!existingTables.has('subscription_plans')) await runPgMigrationFile(ddlPool, '002_saas_subscriptions_licensing.sql');
-        if (!existingTables.has('email_otp_codes')) await runPgMigrationFile(ddlPool, '003_email_otp_verification.sql');
-        if (!existingTables.has('global_food_catalogue')) await runPgMigrationFile(ddlPool, '004_smart_menu_whitelabel_qr.sql');
-        if (!existingTables.has('business_email_contacts')) await runPgMigrationFile(ddlPool, '005_super_admin_email_centre.sql');
-        if (!existingTables.has('guest_registrations')) await runPgMigrationFile(ddlPool, '006_hotel_guest_registration.sql');
-
-        if (!row || Number(row.col_cnt) === 0) await runPgMigrationFile(ddlPool, '007_security_hardening_rls_and_docs.sql');
-        if (!row || Number(row.rls_cnt) === 0) await runPgMigrationFile(ddlPool, '008_restricted_app_role_and_rls_enforcement.sql');
-        if (!row || Number(row.perf_idx_cnt) === 0) await runPgMigrationFile(ddlPool, '009_performance_indexes.sql');
-        if (!row || Number(row.integrity_cnt) === 0) await runPgMigrationFile(ddlPool, '010_storage_policies_and_constraints.sql');
-        if (!row || Number(row.reg_stage_cnt) === 0) await runPgMigrationFile(ddlPool, '011_registration_idempotency_and_status.sql');
-        if (!row || Number(row.deliv_cnt) === 0) await runPgMigrationFile(ddlPool, '012_delivery_riders_eta_tracking.sql');
-        if (!row || Number(row.ent_013_cnt) === 0) await runPgMigrationFile(ddlPool, '013_enterprise_hr_housekeeping_procurement_support.sql');
-        if (!row || Number(row.rls_014_cnt) === 0) await runPgMigrationFile(ddlPool, '015_rls_complete_and_folio_charges_fix.sql');
-        if (!row || Number(row.rate_limit_016_cnt) === 0) await runPgMigrationFile(ddlPool, '016_auth_rate_limit_expiry.sql');
-        if (!row || Number(row.trial_017_cnt) === 0) await runPgMigrationFile(ddlPool, '017_seven_day_free_trial.sql');
+        ddlClient = await acquirePgClient(ddlPool);
+        await applyPgReadinessMigrations(ddlClient, existingTables, runPgMigrationFile, useDirectForDdl);
+      } catch (err) {
+        if (isTransientPgConnectError(err)) destroyDdlClient = true;
+        throw err;
       } finally {
+        if (ddlClient) {
+          ddlClient.release(destroyDdlClient);
+        }
         if (useDirectForDdl) {
           await ddlPool.end().catch(() => {});
         }
