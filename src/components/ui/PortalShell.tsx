@@ -1,13 +1,16 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { LayoutGrid, LogOut, Menu, Moon, Sun, X } from 'lucide-react';
 import { useTheme } from './ThemeProvider';
 import { OfflineSyncBar } from './OfflineSyncBar';
 import { NotificationBell } from './NotificationBell';
+import { SessionInactivityGuard } from './SessionInactivityGuard';
 import { clearSensitiveOfflineCache } from '@/lib/offline/idb';
+import { clearStoredSessionActivity } from '@/lib/auth/inactivity-session';
+import type { ClientSessionPolicy } from '@/lib/auth/session-config';
 import { BrandLogo } from './BrandLogo';
 import { OFFICIAL_HOSPITALITY_CONTACT } from '@/lib/config/brand-contact';
 
@@ -22,8 +25,11 @@ export function PortalShell({
   portalTitle,
   subtitle,
   businessLogoUrl,
+  userId,
   userName,
   userRoleLabel,
+  sessionPolicy,
+  logoutRedirectPath = '/login',
   navItems,
   activeTab,
   onSelectTab,
@@ -34,8 +40,11 @@ export function PortalShell({
   portalTitle: string;
   subtitle: string;
   businessLogoUrl?: string;
+  userId?: string | null;
   userName: string;
   userRoleLabel: string;
+  sessionPolicy?: ClientSessionPolicy | null;
+  logoutRedirectPath?: string;
   navItems: NavItem[];
   activeTab: string;
   onSelectTab: (id: string) => void;
@@ -47,14 +56,24 @@ export function PortalShell({
   const [mobileOpen, setMobileOpen] = useState(false);
   const router = useRouter();
 
-  const handleLogout = async () => {
-    try {
-      await fetch('/api/auth/logout', { method: 'POST' });
-    } finally {
-      await clearSensitiveOfflineCache();
-      router.push('/login');
-    }
-  };
+  const handleLogout = useCallback(
+    async (reason: 'inactivity' | 'manual' = 'manual') => {
+      clearStoredSessionActivity(userId);
+      try {
+        await fetch('/api/auth/logout', { method: 'POST' });
+      } catch {
+        // Proceed cleanly even if offline when timeout expires
+      } finally {
+        await clearSensitiveOfflineCache();
+        const dest =
+          reason === 'inactivity'
+            ? `${logoutRedirectPath}${logoutRedirectPath.includes('?') ? '&' : '?'}reason=inactivity`
+            : logoutRedirectPath;
+        router.push(dest);
+      }
+    },
+    [logoutRedirectPath, router, userId]
+  );
 
   const primaryMobileNav = navItems.slice(0, 4);
   const hasMoreTabs = navItems.length > 4;
@@ -105,7 +124,7 @@ export function PortalShell({
         </div>
         <button
           type="button"
-          onClick={handleLogout}
+          onClick={() => void handleLogout('manual')}
           className="w-full flex items-center justify-center gap-2 rounded-xl border border-[var(--border-subtle)] py-2.5 text-xs font-medium text-[var(--text-secondary)] hover:text-rose-400 hover:border-rose-500/40 transition"
         >
           <LogOut className="w-3.5 h-3.5" />
@@ -123,6 +142,11 @@ export function PortalShell({
       </aside>
 
       {/* Mobile & Tablet Navigation Drawer */}
+      <SessionInactivityGuard
+        userId={userId}
+        policy={sessionPolicy}
+        onSignOut={(reason) => handleLogout(reason)}
+      />
       {mobileOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div className="w-72 max-w-[85vw] bg-[var(--bg-surface)] border-r border-[var(--border-subtle)] h-full relative">

@@ -20,6 +20,8 @@ import { BrandLoadingScreen } from '@/components/ui/BrandLoadingScreen';
 import { PanelSkeleton } from '@/components/ui/PanelSkeleton';
 import { clearSensitiveOfflineCache, loadAuthorizedCache, saveAuthorizedCache } from '@/lib/offline/idb';
 import { subscribeRealtimeChannels } from '@/lib/events/realtime-client';
+import { checkClientAuthMe, confirmSessionStillAuthenticated } from '@/lib/auth/client-session';
+import type { ClientSessionPolicy } from '@/lib/auth/session-config';
 import { formatMoney } from '@/lib/utils/format';
 
 const ReceiptPreviewModal = dynamic(() => import('@/components/receipts/ReceiptPreviewModal').then((m) => m.ReceiptPreviewModal));
@@ -61,6 +63,8 @@ export default function AccountantPortalPage() {
   const router = useRouter();
   const [activeTab, setActiveTab] = useState('feed');
   const [data, setData] = useState<AccountantDashboardData | null>(null);
+  const [sessionUserId, setSessionUserId] = useState<string | null>(null);
+  const [sessionPolicy, setSessionPolicy] = useState<ClientSessionPolicy | null>(null);
   const [sseConnected, setSseConnected] = useState(false);
   const [liveBanner, setLiveBanner] = useState<string | null>(null);
 
@@ -95,21 +99,33 @@ export default function AccountantPortalPage() {
 
   const loadDashboard = useCallback(async () => {
     try {
-      const meRes = await fetch('/api/auth/me');
-      const meJson = meRes.ok ? await meRes.json() : { user: null };
-      if (!meJson.user) {
+      const authCheck = await checkClientAuthMe();
+      if (authCheck.status === 'unauthenticated') {
         await clearSensitiveOfflineCache();
         router.push('/staff/login?next=/accountant');
         return;
       }
+      if (authCheck.status === 'transient_error') {
+        const cached = await loadAuthorizedCache<AccountantDashboardData>('accountant_dashboard_latest');
+        if (cached) setData(cached);
+        return;
+      }
+      setSessionUserId(String(authCheck.user.userId || authCheck.user.id || ''));
+      if (authCheck.sessionPolicy) {
+        setSessionPolicy(authCheck.sessionPolicy);
+      }
+
       const qs = new URLSearchParams();
       Object.entries(filters).forEach(([k, v]) => {
         if (v) qs.set(k, v);
       });
       const res = await fetch(`/api/accountant/dashboard?${qs.toString()}`);
       if (res.status === 401) {
-        await clearSensitiveOfflineCache();
-        router.push('/staff/login?next=/accountant');
+        const verified = await confirmSessionStillAuthenticated();
+        if (verified === 'invalid') {
+          await clearSensitiveOfflineCache();
+          router.push('/staff/login?next=/accountant');
+        }
         return;
       }
       if (res.status === 403) {
@@ -299,8 +315,11 @@ export default function AccountantPortalPage() {
       portalTitle={`${data.business.name} — Central Accountant Portal`}
       subtitle="Real-time Departmental Revenue, Master Customer Folios, Collections & Reconciliation"
       businessLogoUrl={String(data.business?.logo_url || '')}
+      userId={sessionUserId}
       userName={data.session.fullName}
       userRoleLabel={`${data.session.role?.toUpperCase()} • Central Financial Control`}
+      sessionPolicy={sessionPolicy}
+      logoutRedirectPath="/staff/login"
       navItems={navItems}
       activeTab={activeTab}
       onSelectTab={setActiveTab}

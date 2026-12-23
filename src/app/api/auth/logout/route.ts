@@ -7,6 +7,10 @@ export async function POST(req: NextRequest) {
     await revokeSessionById(session.sessionId);
   }
   const res = NextResponse.json({ ok: true });
-  res.cookies.set(SESSION_COOKIE_NAME, '', sessionCookieOptions(req, 0));
+  const domainOpts = sessionCookieOptions(req, 0);
+  res.cookies.set(SESSION_COOKIE_NAME, '', domainOpts);
+  if (domainOpts.domain) {
+    res.cookies.set(SESSION_COOKIE_NAME, '', sessionCookieOptions(req, 0, { omitDomain: true }));
+  }
   return res;
 }

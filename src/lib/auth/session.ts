@@ -4,6 +4,11 @@ import { getDb, newId, type DbClient } from '@/lib/db/client';
 import { generateToken, hashToken, signSessionCookie, verifySessionCookie } from './crypto';
 import { AuthError } from './errors';
 import {
+  getSessionInactivityTimeoutMs,
+  isBusinessInactivityManagedPortal,
+  SESSION_COOKIE_MAX_AGE_SECONDS,
+} from './session-config';
+import {
   ALL_PERMISSIONS,
   isCeoAuthority,
   isManagementRole,
@@ -16,9 +21,14 @@ import {
 export { AuthError };
 export const SESSION_COOKIE_NAME = 'hos_session';
 
-export function sessionCookieOptions(req: NextRequest, maxAge = 72 * 3600) {
+export function sessionCookieOptions(
+  req: NextRequest,
+  maxAge = SESSION_COOKIE_MAX_AGE_SECONDS,
+  options?: { omitDomain?: boolean }
+) {
   const hostname = req.nextUrl.hostname.toLowerCase();
   const sharedDomain =
+    !options?.omitDomain &&
     process.env.NODE_ENV === 'production' &&
     (hostname === 'hospitalityos.ng' || hostname.endsWith('.hospitalityos.ng'))
       ? '.hospitalityos.ng'
@@ -52,6 +62,30 @@ export interface AuthSession {
   customerId: string | null;
   riderId: string | null;
   riderType: 'business_owned' | 'external_pool' | null;
+  expiresAt?: string;
+}
+
+async function resolveSessionTtlMs(
+  db: DbClient,
+  params: { userId: string; ttlHours?: number; ttlMs?: number; portalType?: string }
+): Promise<number> {
+  if (typeof params.ttlMs === 'number' && Number.isFinite(params.ttlMs) && params.ttlMs > 0) {
+    return params.ttlMs;
+  }
+  if (typeof params.ttlHours === 'number' && Number.isFinite(params.ttlHours) && params.ttlHours > 0) {
+    return params.ttlHours * 3600 * 1000;
+  }
+  let portalType = params.portalType;
+  if (!portalType) {
+    const u = (await db
+      .prepare(`SELECT portal_type FROM users WHERE id = ?`)
+      .get(params.userId)) as { portal_type?: string } | undefined;
+    portalType = u?.portal_type;
+  }
+  if (isBusinessInactivityManagedPortal(portalType)) {
+    return getSessionInactivityTimeoutMs();
+  }
+  return SESSION_COOKIE_MAX_AGE_SECONDS * 1000;
 }
 
 export async function createUserSession(params: {
@@ -61,12 +95,15 @@ export async function createUserSession(params: {
   deviceInfo?: string;
   ipAddress?: string;
   ttlHours?: number;
+  ttlMs?: number;
+  portalType?: 'customer' | 'staff' | 'ceo' | 'platform_admin';
 }): Promise<{ rawToken: string; signedCookie: string; expiresAt: string; sessionId: string }> {
   const db = await getDb();
   const rawToken = generateToken(32);
   const tokenHash = hashToken(rawToken);
   const sessionId = newId('sess');
-  const expiresAt = new Date(Date.now() + (params.ttlHours ?? 72) * 3600 * 1000).toISOString();
+  const ttlMs = await resolveSessionTtlMs(db, params);
+  const expiresAt = new Date(Date.now() + ttlMs).toISOString();
 
   await db
     .prepare(
@@ -159,27 +196,80 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
     customerId: (row.customer_id || null) as string | null,
     riderId: (row.rider_id || null) as string | null,
     riderType: (row.rider_type || null) as 'business_owned' | 'external_pool' | null,
+    expiresAt: String(row.expires_at),
   };
 }
 
-export async function getCurrentSession(req?: NextRequest): Promise<AuthSession | null> {
-  let cookieVal: string | undefined;
+async function resolveActiveSessionPair(
+  req?: NextRequest
+): Promise<{ session: AuthSession; rawToken: string } | null> {
+  const candidateCookies: string[] = [];
   if (req) {
-    cookieVal = req.cookies.get(SESSION_COOKIE_NAME)?.value;
-    if (!cookieVal) {
-      const authHeader = req.headers.get('authorization');
-      if (authHeader?.startsWith('Bearer ')) {
-        cookieVal = authHeader.slice(7).trim();
-      }
+    for (const c of req.cookies.getAll(SESSION_COOKIE_NAME)) {
+      if (c?.value) candidateCookies.push(c.value);
+    }
+    const authHeader = req.headers.get('authorization');
+    if (authHeader?.startsWith('Bearer ')) {
+      const bearer = authHeader.slice(7).trim();
+      if (bearer) candidateCookies.push(bearer);
     }
   } else {
     const cookieStore = await cookies();
-    cookieVal = cookieStore.get(SESSION_COOKIE_NAME)?.value;
+    for (const c of cookieStore.getAll(SESSION_COOKIE_NAME)) {
+      if (c?.value) candidateCookies.push(c.value);
+    }
   }
 
-  const rawToken = verifySessionCookie(cookieVal);
-  if (!rawToken) return null;
-  return resolveSessionFromRawToken(rawToken);
+  const seenTokens = new Set<string>();
+  for (const cookieVal of candidateCookies) {
+    const rawToken = verifySessionCookie(cookieVal);
+    if (!rawToken || seenTokens.has(rawToken)) continue;
+    seenTokens.add(rawToken);
+    const session = await resolveSessionFromRawToken(rawToken);
+    if (session) {
+      return { session, rawToken };
+    }
+  }
+  return null;
+}
+
+export async function getCurrentSession(req?: NextRequest): Promise<AuthSession | null> {
+  const resolved = await resolveActiveSessionPair(req);
+  return resolved ? resolved.session : null;
+}
+
+/**
+ * Slides an already-valid, unrevoked, unexpired session forward by the inactivity timeout window.
+ * Strictly refuses to extend expired, revoked, or inactive sessions.
+ */
+export async function refreshActiveSession(req?: NextRequest): Promise<{
+  session: AuthSession;
+  signedCookie: string;
+  expiresAt: string;
+} | null> {
+  const resolved = await resolveActiveSessionPair(req);
+  if (!resolved) return null;
+
+  const { session, rawToken } = resolved;
+  const ttlMs = isBusinessInactivityManagedPortal(session.portalType)
+    ? getSessionInactivityTimeoutMs()
+    : SESSION_COOKIE_MAX_AGE_SECONDS * 1000;
+  const nextExpiresAt = new Date(Date.now() + ttlMs).toISOString();
+
+  const db = await getDb();
+  const upd = await db
+    .prepare(`UPDATE sessions SET expires_at = ? WHERE id = ? AND revoked_at IS NULL`)
+    .run(nextExpiresAt, session.sessionId);
+
+  if (Number(upd.changes || 0) === 0) {
+    return null;
+  }
+
+  return {
+    session: { ...session, expiresAt: nextExpiresAt },
+    signedCookie: signSessionCookie(rawToken),
+    expiresAt: nextExpiresAt,
+  };
 }
 
 export async function requireSession(req?: NextRequest): Promise<AuthSession> {

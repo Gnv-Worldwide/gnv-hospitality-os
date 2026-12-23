@@ -21,6 +21,8 @@ import {
 import { PortalShell, NavItem } from '@/components/ui/PortalShell';
 import { BrandLoadingScreen } from '@/components/ui/BrandLoadingScreen';
 import { subscribeRealtimeChannels } from '@/lib/events/realtime-client';
+import { checkClientAuthMe, confirmSessionStillAuthenticated } from '@/lib/auth/client-session';
+import type { ClientSessionPolicy } from '@/lib/auth/session-config';
 import { formatMoney } from '@/lib/utils/format';
 
 interface RiderWorkspaceData {
@@ -61,6 +63,8 @@ interface RiderWorkspaceData {
 export default function RiderPortalPage() {
   const router = useRouter();
   const [data, setData] = useState<RiderWorkspaceData | null>(null);
+  const [sessionUserId, setSessionUserId] = useState<string | null>(null);
+  const [sessionPolicy, setSessionPolicy] = useState<ClientSessionPolicy | null>(null);
   const [activeTab, setActiveTab] = useState('active');
   const [gpsConsent, setGpsConsent] = useState(false);
   const [gpsStatus, setGpsStatus] = useState('Location tracking paused until you grant permission for active deliveries.');
@@ -77,15 +81,25 @@ export default function RiderPortalPage() {
 
   const loadWorkspace = useCallback(async () => {
     try {
-      const meRes = await fetch('/api/auth/me');
-      const meJson = meRes.ok ? await meRes.json() : { user: null };
-      if (!meJson.user) {
+      const authCheck = await checkClientAuthMe();
+      if (authCheck.status === 'unauthenticated') {
         router.push('/login?next=/rider');
         return;
       }
+      if (authCheck.status === 'transient_error') {
+        return;
+      }
+      setSessionUserId(String(authCheck.user.userId || authCheck.user.id || ''));
+      if (authCheck.sessionPolicy) {
+        setSessionPolicy(authCheck.sessionPolicy);
+      }
+
       const res = await fetch('/api/rider/workspace', { cache: 'no-store' });
       if (res.status === 401) {
-        router.push('/login?next=/rider');
+        const verified = await confirmSessionStillAuthenticated();
+        if (verified === 'invalid') {
+          router.push('/login?next=/rider');
+        }
         return;
       }
       if (res.status === 403) {
@@ -265,8 +279,11 @@ export default function RiderPortalPage() {
     <PortalShell
       portalTitle={`Rider Console — ${rider.full_name}`}
       subtitle={`${rider.rider_type === 'external_pool' ? 'GNV Shared Pool Rider' : rider.business_name || 'In-House Rider'} • ${rider.vehicle_type.toUpperCase()} ${rider.vehicle_plate || ''}`}
+      userId={sessionUserId || data.session.userId}
       userName={rider.full_name}
       userRoleLabel={`${rider.rider_ref} • ${rider.completed_deliveries} Completed`}
+      sessionPolicy={sessionPolicy}
+      logoutRedirectPath="/login"
       navItems={navItems}
       activeTab={activeTab}
       onSelectTab={setActiveTab}

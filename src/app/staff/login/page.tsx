@@ -6,6 +6,7 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { ShieldCheck, Lock, Mail } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
 import { PasswordInput } from '@/components/ui/PasswordInput';
+import { recordFreshLoginActivity } from '@/lib/auth/inactivity-session';
 
 function safeInternalNextPath(raw: string | null): string | null {
   if (!raw) return null;
@@ -20,6 +21,7 @@ function StaffLoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const nextUrl = safeInternalNextPath(searchParams.get('next'));
+  const inactivityTimeoutLogout = searchParams.get('reason') === 'inactivity';
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
@@ -47,6 +49,7 @@ function StaffLoginForm() {
         setError(data.error || 'Authentication failed');
         return;
       }
+      recordFreshLoginActivity(data.user?.id ? String(data.user.id) : null);
       router.push(nextUrl || data.redirectTo || '/staff');
     } finally {
       setLoading(false);
@@ -68,6 +71,12 @@ function StaffLoginForm() {
             Sign in with your personal employee credentials. All actions are logged to your individual account.
           </p>
         </div>
+
+        {inactivityTimeoutLogout && (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-300">
+            You were automatically signed out after 5 minutes of inactivity. Sign in to resume.
+          </div>
+        )}
 
         {error && (
           <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-400 space-y-2">

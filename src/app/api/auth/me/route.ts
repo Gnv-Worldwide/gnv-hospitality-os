@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
 import { getCurrentSession } from '@/lib/auth/session';
+import {
+  getSessionInactivityTimeoutMs,
+  getSessionWarningBeforeLogoutMs,
+  isBusinessInactivityManagedPortal,
+  SESSION_REFRESH_THROTTLE_MS,
+} from '@/lib/auth/session-config';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
@@ -31,7 +37,16 @@ export async function GET(req: NextRequest) {
         .get(session.branchId);
     }
 
-    return NextResponse.json({ user: session, business, branch });
+    const inactivityTimeoutMs = getSessionInactivityTimeoutMs();
+    const sessionPolicy = {
+      enforceInactivity: isBusinessInactivityManagedPortal(session.portalType),
+      inactivityTimeoutMs,
+      warningBeforeLogoutMs: getSessionWarningBeforeLogoutMs(inactivityTimeoutMs),
+      refreshThrottleMs: SESSION_REFRESH_THROTTLE_MS,
+      expiresAt: session.expiresAt || new Date(Date.now() + inactivityTimeoutMs).toISOString(),
+    };
+
+    return NextResponse.json({ user: session, business, branch, sessionPolicy });
   } catch (err) {
     return handleApiError(err);
   }

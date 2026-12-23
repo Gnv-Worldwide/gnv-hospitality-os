@@ -30,6 +30,7 @@ import {
 import { PortalShell, NavItem } from '@/components/ui/PortalShell';
 import { BrandLoadingScreen } from '@/components/ui/BrandLoadingScreen';
 import { PanelSkeleton } from '@/components/ui/PanelSkeleton';
+import { checkClientAuthMe } from '@/lib/auth/client-session';
 import { formatMoney } from '@/lib/utils/format';
 
 const HorizontalBarChart = dynamic(() => import('@/components/ui/Charts').then((m) => m.HorizontalBarChart), { loading: () => <PanelSkeleton /> });
@@ -126,17 +127,23 @@ export default function GnvSuperAdminPage() {
   }, []);
 
   const loadAll = useCallback(async () => {
-    const meRes = await fetch('/api/auth/me');
-    const meJson = await meRes.json();
-    if (!meJson.user) {
+    const authCheck = await checkClientAuthMe();
+    if (authCheck.status === 'unauthenticated') {
       router.push('/login?next=/super-admin');
       return;
     }
-    if (meJson.user.portalType !== 'platform_admin') {
-      router.push(meJson.user.portalType === 'customer' ? '/customer' : '/manager');
+    if (authCheck.status === 'transient_error') {
+      setErr('Temporary connection interruption while loading admin overview. Your session remains active.');
       return;
     }
-    setAdminUser({ fullName: meJson.user.fullName, platformRole: meJson.user.platformRole });
+    if (authCheck.user.portalType !== 'platform_admin') {
+      router.push(authCheck.user.portalType === 'customer' ? '/customer' : '/manager');
+      return;
+    }
+    setAdminUser({
+      fullName: String(authCheck.user.fullName || 'GNV Super Admin'),
+      platformRole: authCheck.user.platformRole ? String(authCheck.user.platformRole) : undefined,
+    });
 
     const qs = new URLSearchParams();
     if (filters.search) qs.set('search', filters.search);

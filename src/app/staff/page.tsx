@@ -25,6 +25,8 @@ import { PanelSkeleton } from '@/components/ui/PanelSkeleton';
 import { formatMoney } from '@/lib/utils/format';
 import { subscribeRealtimeChannels } from '@/lib/events/realtime-client';
 import { clearSensitiveOfflineCache, enqueueOfflineTx, loadAuthorizedCache, saveAuthorizedCache } from '@/lib/offline/idb';
+import { checkClientAuthMe, confirmSessionStillAuthenticated } from '@/lib/auth/client-session';
+import type { ClientSessionPolicy } from '@/lib/auth/session-config';
 
 const ReceptionPanel = dynamic(() => import('@/components/staff/ReceptionPanel').then((m) => m.ReceptionPanel), { loading: () => <PanelSkeleton /> });
 const ShiftClosingPanel = dynamic(() => import('@/components/staff/ShiftClosingPanel').then((m) => m.ShiftClosingPanel), { loading: () => <PanelSkeleton /> });
@@ -130,6 +132,8 @@ const NEXT_ORDER_STATUS: Record<string, string> = {
 export default function StaffPortalPage() {
   const router = useRouter();
   const [workspace, setWorkspace] = useState<StaffWorkspace | null>(null);
+  const [sessionUserId, setSessionUserId] = useState<string | null>(null);
+  const [sessionPolicy, setSessionPolicy] = useState<ClientSessionPolicy | null>(null);
   const [selectedDeptId, setSelectedDeptId] = useState<string>('');
   const [activeTab, setActiveTab] = useState('dashboard');
   const [feedback, setFeedback] = useState<string>('');
@@ -175,21 +179,37 @@ export default function StaffPortalPage() {
 
   const loadWorkspace = useCallback(async () => {
     try {
-      const meRes = await fetch('/api/auth/me');
-      const meJson = meRes.ok ? await meRes.json() : { user: null };
-      if (!meJson.user) {
+      const authCheck = await checkClientAuthMe();
+      if (authCheck.status === 'unauthenticated') {
         await clearSensitiveOfflineCache();
         router.push('/staff/login?next=/staff');
         return;
       }
+      if (authCheck.status === 'transient_error') {
+        const [cached, cachedMenu] = await Promise.all([
+          loadAuthorizedCache<StaffWorkspace>('staff_workspace_latest'),
+          loadAuthorizedCache<typeof staffMenu>('staff_menu_latest'),
+        ]);
+        if (cached) setWorkspace(cached);
+        if (cachedMenu) setStaffMenu(cachedMenu);
+        return;
+      }
+      setSessionUserId(String(authCheck.user.userId || authCheck.user.id || ''));
+      if (authCheck.sessionPolicy) {
+        setSessionPolicy(authCheck.sessionPolicy);
+      }
+
       const qs = selectedDeptId ? `?departmentId=${encodeURIComponent(selectedDeptId)}` : '';
       const [res, menuRes] = await Promise.all([
         fetch(`/api/staff/workspace${qs}`),
         fetch(`/api/staff/menu${qs}`),
       ]);
       if (res.status === 401) {
-        await clearSensitiveOfflineCache();
-        router.push('/staff/login?next=/staff');
+        const verified = await confirmSessionStillAuthenticated();
+        if (verified === 'invalid') {
+          await clearSensitiveOfflineCache();
+          router.push('/staff/login?next=/staff');
+        }
         return;
       }
       if (res.status === 403) {
@@ -206,8 +226,8 @@ export default function StaffPortalPage() {
         await saveAuthorizedCache('staff_menu_latest', menuJson);
       }
       await saveAuthorizedCache('staff_workspace_latest', json);
-      if (!stockForm.productId && json.products?.length > 0) {
-        setStockForm((p) => ({ ...p, productId: json.products[0].id }));
+      if (json.products?.length > 0) {
+        setStockForm((p) => (p.productId ? p : { ...p, productId: json.products[0].id }));
       }
     } catch {
       const [cached, cachedMenu] = await Promise.all([
@@ -217,7 +237,7 @@ export default function StaffPortalPage() {
       if (cached) setWorkspace(cached);
       if (cachedMenu) setStaffMenu(cachedMenu);
     }
-  }, [router, selectedDeptId, stockForm.productId]);
+  }, [router, selectedDeptId]);
 
   const hasWorkspace = Boolean(workspace);
 
@@ -451,8 +471,11 @@ export default function StaffPortalPage() {
       portalTitle={`${business.name} — ${department.name}`}
       subtitle={`${branch.name} • Shift Date: ${workspace.activeShift.business_date}`}
       businessLogoUrl={String(business.logo_url || '')}
+      userId={sessionUserId}
       userName={session.fullName}
       userRoleLabel={`${session.role?.toUpperCase()} • ${department.name}`}
+      sessionPolicy={sessionPolicy}
+      logoutRedirectPath="/staff/login"
       navItems={navItems}
       activeTab={activeTab}
       onSelectTab={setActiveTab}

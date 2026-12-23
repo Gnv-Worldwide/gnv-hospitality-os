@@ -6,6 +6,7 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { Lock, Mail } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
 import { PasswordInput } from '@/components/ui/PasswordInput';
+import { recordFreshLoginActivity } from '@/lib/auth/inactivity-session';
 
 function safeInternalNextPath(raw: string | null): string | null {
   if (!raw) return null;
@@ -21,6 +22,7 @@ function LoginForm() {
   const searchParams = useSearchParams();
   const nextUrl = safeInternalNextPath(searchParams.get('next'));
   const resetSuccess = searchParams.get('reset') === '1';
+  const inactivityTimeoutLogout = searchParams.get('reason') === 'inactivity';
   const resetEmailParam = (searchParams.get('email') || '').trim().toLowerCase();
 
   const [email, setEmail] = useState(resetEmailParam);
@@ -59,6 +61,7 @@ function LoginForm() {
         setError(data.error || 'Sign in failed');
         return;
       }
+      recordFreshLoginActivity(data.user?.id ? String(data.user.id) : null);
       router.push(nextUrl || data.redirectTo || '/customer');
     } finally {
       setLoading(false);
@@ -96,6 +99,12 @@ function LoginForm() {
             Customers, Managers & CEOs are automatically routed to their authorized portal.
           </p>
         </div>
+
+        {inactivityTimeoutLogout && (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-300">
+            You were automatically signed out after 5 minutes of inactivity. Sign in to resume.
+          </div>
+        )}
 
         {resetSuccess && (
           <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-400">

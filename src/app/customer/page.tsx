@@ -32,6 +32,7 @@ import { PortalShell, NavItem } from '@/components/ui/PortalShell';
 import { BrandLoadingScreen } from '@/components/ui/BrandLoadingScreen';
 import { PanelSkeleton } from '@/components/ui/PanelSkeleton';
 import { subscribeRealtimeChannels } from '@/lib/events/realtime-client';
+import { checkClientAuthMe } from '@/lib/auth/client-session';
 import {
   CartBusinessMeta,
   resolveMenuImage,
@@ -346,17 +347,23 @@ function CustomerPortalContent() {
   }, [searchParams]);
 
   const loadAll = useCallback(async () => {
-    const [meRes, mRes] = await Promise.all([fetch('/api/auth/me'), fetch('/api/customer/marketplace')]);
-    const meJson = await meRes.json();
-    if (!meJson.user) {
+    const [authCheck, mRes] = await Promise.all([checkClientAuthMe(), fetch('/api/customer/marketplace')]);
+    if (authCheck.status === 'unauthenticated') {
       router.push('/login?next=/customer');
       return;
     }
-    if (meJson.user.portalType !== 'customer') {
-      router.push(meJson.user.portalType === 'ceo' ? '/manager' : '/staff');
+    if (authCheck.status === 'transient_error') {
+      if (mRes.ok) {
+        setMarketplace(await mRes.json());
+      }
       return;
     }
-    setUser(meJson.user);
+    const meUser = authCheck.user;
+    if (meUser.portalType !== 'customer') {
+      router.push(meUser.portalType === 'ceo' ? '/manager' : '/staff');
+      return;
+    }
+    setUser(meUser as never);
 
     if (mRes.ok) {
       setMarketplace(await mRes.json());
@@ -374,7 +381,7 @@ function CustomerPortalContent() {
     if (pRes.ok) {
       const pJson = await pRes.json();
       setProfileForm({
-        fullName: pJson.user?.full_name || meJson.user.fullName,
+        fullName: pJson.user?.full_name || String(meUser.fullName || ''),
         phone: pJson.user?.phone || pJson.customer?.phone || '',
         address: pJson.customer?.address || '',
         loyaltyPoints: Number(pJson.customer?.loyalty_points || 0),
@@ -382,9 +389,9 @@ function CustomerPortalContent() {
       const c = pJson.customer || {};
       setGuestForm((prev) => ({
         ...prev,
-        fullName: prev.fullName || String(c.full_name || pJson.user?.full_name || meJson.user.fullName || ''),
+        fullName: prev.fullName || String(c.full_name || pJson.user?.full_name || meUser.fullName || ''),
         phone: prev.phone || String(c.phone || pJson.user?.phone || ''),
-        email: prev.email || String(c.email || pJson.user?.email || meJson.user.email || ''),
+        email: prev.email || String(c.email || pJson.user?.email || meUser.email || ''),
         address: prev.address || String(c.address || ''),
         city: prev.city || String(c.city || ''),
         stateRegion: prev.stateRegion || String(c.state_region || ''),
@@ -394,7 +401,7 @@ function CustomerPortalContent() {
         gender: prev.gender || String(c.gender || ''),
       }));
       setReturningGuestBanner(
-        `Returning customer profile loaded for ${c.full_name || meJson.user.fullName}. Confirm or edit your guest details.`
+        `Returning customer profile loaded for ${c.full_name || String(meUser.fullName || '')}. Confirm or edit your guest details.`
       );
       setSavedAddresses(
         (pJson.addresses || []).map((a: { delivery_address: string }) => a.delivery_address).filter(Boolean)

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import {
@@ -32,6 +32,8 @@ import { BrandLoadingScreen } from '@/components/ui/BrandLoadingScreen';
 import { PanelSkeleton } from '@/components/ui/PanelSkeleton';
 import { clearSensitiveOfflineCache, loadAuthorizedCache, saveAuthorizedCache } from '@/lib/offline/idb';
 import { subscribeRealtimeChannels } from '@/lib/events/realtime-client';
+import { checkClientAuthMe, confirmSessionStillAuthenticated } from '@/lib/auth/client-session';
+import type { ClientSessionPolicy } from '@/lib/auth/session-config';
 import { formatMoney } from '@/lib/utils/format';
 
 const ComparisonPairChart = dynamic(() => import('@/components/ui/Charts').then((m) => m.ComparisonPairChart), { loading: () => <PanelSkeleton /> });
@@ -70,7 +72,10 @@ export default function ManagerPortalPage() {
   } | null>(null);
   const [employees, setEmployees] = useState<Array<Record<string, unknown>>>([]);
   const [expenses, setExpenses] = useState<Array<Record<string, unknown>>>([]);
+  const [sessionUserId, setSessionUserId] = useState<string | null>(null);
+  const [sessionPolicy, setSessionPolicy] = useState<ClientSessionPolicy | null>(null);
   const [msg, setMsg] = useState('');
+  const seededDefaultBranchRef = useRef(false);
 
   // Forms
   const [branchForm, setBranchForm] = useState({ name: '', code: '', address: '', city: '', state: '', closingTime: '00:00' });
@@ -80,15 +85,36 @@ export default function ManagerPortalPage() {
 
   const loadAll = useCallback(async () => {
     try {
-      const meRes = await fetch('/api/auth/me');
-      const meJson = await meRes.json();
-      if (!meJson.user) {
+      const authCheck = await checkClientAuthMe();
+      if (authCheck.status === 'unauthenticated') {
+        await clearSensitiveOfflineCache();
         router.push('/login?next=/manager');
         return;
       }
-      if (meJson.user.portalType === 'customer') {
+      if (authCheck.status === 'transient_error') {
+        const cached = await loadAuthorizedCache<{
+          overview: Record<string, unknown>;
+          employees: Array<Record<string, unknown>>;
+          expenses: Array<Record<string, unknown>>;
+          subBanner: typeof subBanner;
+        }>(`ceo_dashboard_${branchFilter || 'all'}`);
+        if (cached?.overview) {
+          setOverview(cached.overview);
+          setEmployees(cached.employees || []);
+          setExpenses(cached.expenses || []);
+          setSubBanner(cached.subBanner || null);
+          setMsg('Connection interrupted while refreshing dashboard. Showing cached executive snapshot.');
+        }
+        return;
+      }
+
+      if (authCheck.user.portalType === 'customer') {
         router.push('/customer');
         return;
+      }
+      setSessionUserId(String(authCheck.user.userId || authCheck.user.id || ''));
+      if (authCheck.sessionPolicy) {
+        setSessionPolicy(authCheck.sessionPolicy);
       }
 
       const qs = branchFilter ? `?branchId=${encodeURIComponent(branchFilter)}` : '';
@@ -99,18 +125,21 @@ export default function ManagerPortalPage() {
         fetch('/api/manager/subscription'),
       ]);
       if (ovRes.status === 401) {
-        await clearSensitiveOfflineCache();
-        router.push('/staff');
+        const verified = await confirmSessionStillAuthenticated();
+        if (verified === 'invalid') {
+          await clearSensitiveOfflineCache();
+          router.push('/login?next=/manager');
+        }
         return;
       }
       if (ovRes.status === 403) {
         setMsg('Your account does not have permission to access the management overview.');
         return;
       }
-      let nextOv = overview;
-      let nextEmp = employees;
-      let nextExp = expenses;
-      let nextSub = subBanner;
+      let nextOv: Record<string, unknown> | null = null;
+      let nextEmp: Array<Record<string, unknown>> | null = null;
+      let nextExp: Array<Record<string, unknown>> | null = null;
+      let nextSub: typeof subBanner = null;
       if (subRes.ok) {
         const sj = await subRes.json();
         nextSub = {
@@ -132,26 +161,31 @@ export default function ManagerPortalPage() {
         const ov = await ovRes.json();
         nextOv = ov;
         setOverview(ov);
-        if (!deptForm.branchId && ov.branches?.[0]) {
+        if (!seededDefaultBranchRef.current && ov.branches?.[0]) {
+          seededDefaultBranchRef.current = true;
           const bId = ov.branches[0].id;
-          setDeptForm((d) => ({ ...d, branchId: bId }));
-          setEmpForm((e) => ({ ...e, branchId: bId, departmentId: ov.departments?.[0]?.id || '' }));
-          setExpForm((ex) => ({ ...ex, branchId: bId }));
+          setDeptForm((d) => ({ ...d, branchId: d.branchId || bId }));
+          setEmpForm((e) => ({
+            ...e,
+            branchId: e.branchId || bId,
+            departmentId: e.departmentId || ov.departments?.[0]?.id || '',
+          }));
+          setExpForm((ex) => ({ ...ex, branchId: ex.branchId || bId }));
         }
       }
       if (empRes.ok) {
         nextEmp = (await empRes.json()).employees || [];
-        setEmployees(nextEmp);
+        setEmployees(nextEmp || []);
       }
       if (expRes.ok) {
         nextExp = (await expRes.json()).expenses || [];
-        setExpenses(nextExp);
+        setExpenses(nextExp || []);
       }
       if (nextOv) {
         await saveAuthorizedCache(`ceo_dashboard_${branchFilter || 'all'}`, {
           overview: nextOv,
-          employees: nextEmp,
-          expenses: nextExp,
+          employees: nextEmp || [],
+          expenses: nextExp || [],
           subBanner: nextSub,
         });
       }
@@ -172,7 +206,7 @@ export default function ManagerPortalPage() {
         setMsg('Connection interrupted while refreshing dashboard. Please retry.');
       }
     }
-  }, [branchFilter, deptForm.branchId, employees, expenses, overview, router, subBanner]);
+  }, [branchFilter, router]);
 
   const hasOverview = Boolean(overview);
 
@@ -319,8 +353,11 @@ export default function ManagerPortalPage() {
       portalTitle={String(business?.name || 'CEO Portal')}
       subtitle="Executive Management • Multi-Branch Operations & Loss Prevention"
       businessLogoUrl={String(business?.logo_url || '')}
+      userId={sessionUserId}
       userName="Executive Management"
       userRoleLabel={String(business?.category || 'Hospitality')}
+      sessionPolicy={sessionPolicy}
+      logoutRedirectPath="/login"
       navItems={navItems}
       activeTab={activeTab}
       onSelectTab={setActiveTab}
