@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTransaction } from '@/lib/db/client';
+import { getDb, withTenantTransaction } from '@/lib/db/client';
 import { requireAccountantSession, requirePermission, requireSession } from '@/lib/auth/session';
-import { PERMISSIONS } from '@/lib/auth/permissions';
+import { AuthError } from '@/lib/auth/errors';
+import { isCentralAccountingAuthority, PERMISSIONS } from '@/lib/auth/permissions';
 import { applyPaymentToFolio } from '@/lib/domain/folios';
 import { createNotification, recordAuditLog } from '@/lib/domain/audit';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError } from '@/lib/utils/format';
+import { DomainError, handleApiError } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
   try {
@@ -14,8 +15,12 @@ export async function POST(req: NextRequest) {
     requirePermission(session, PERMISSIONS.POS_PAYMENTS_COLLECT);
 
     const body = await req.json();
-    const submissionId = String(body.submissionId || '');
-    const action = body.action === 'reject' ? 'reject' : 'approve';
+    const submissionId = String(body.submissionId || '').trim();
+    const rawAction = body.action === undefined || body.action === null ? 'approve' : String(body.action);
+    if (rawAction !== 'approve' && rawAction !== 'reject') {
+      return NextResponse.json({ error: 'Invalid review action. Must be approve or reject.' }, { status: 400 });
+    }
+    const action: 'approve' | 'reject' = rawAction;
     const reviewNotes = String(body.reviewNotes || '').trim();
 
     if (!submissionId) {
@@ -24,37 +29,101 @@ export async function POST(req: NextRequest) {
 
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
-    const sub = (await db
-      .prepare(`SELECT * FROM bank_transfer_submissions WHERE id = ? AND business_id = ?`)
-      .get(submissionId, session.businessId)) as Record<string, unknown> | undefined;
+    const centralAccess = isCentralAccountingAuthority(session);
 
-    if (!sub) {
-      return NextResponse.json({ error: 'Bank transfer submission not found for this business' }, { status: 404 });
-    }
-    if (sub.status !== 'awaiting_verification') {
-      return NextResponse.json({ error: `Transfer submission is already ${sub.status}` }, { status: 409 });
-    }
+    const result = await withTenantTransaction(session.businessId, async (tx) => {
+      const sub = (await tx
+        .prepare(
+          `SELECT * FROM bank_transfer_submissions WHERE id = ? AND business_id = ?${tx.dialect === 'postgres' ? ' FOR UPDATE' : ''}`
+        )
+        .get(submissionId, session.businessId)) as Record<string, unknown> | undefined;
 
-    const result = await withTransaction(async (tx) => {
-      if (action === 'reject') {
-        await tx
-          .prepare(
-            `UPDATE bank_transfer_submissions
-             SET status = 'rejected', reviewed_by_user_id = ?, reviewed_by_name = ?, review_notes = ?, reviewed_at = datetime('now')
-             WHERE id = ? AND business_id = ? AND status = 'awaiting_verification'`
-          )
-          .run(
-            session.userId,
-            session.fullName,
-            reviewNotes || 'Transfer could not be verified on bank statement.',
-            submissionId,
-            session.businessId
+      if (!sub) {
+        throw new DomainError('Bank transfer submission not found for this business', 404);
+      }
+
+      if (!centralAccess) {
+        if (!session.branchId || session.branchId !== String(sub.branch_id)) {
+          throw new AuthError(
+            'Cross-branch bank transfer verification is prohibited for branch-scoped roles.',
+            403,
+            'FORBIDDEN_BRANCH'
           );
+        }
+      }
 
+      if (sub.status !== 'awaiting_verification') {
+        throw new DomainError(`Transfer submission is already ${sub.status}`, 409, 'DUPLICATE_TRANSFER_REVIEW');
+      }
+
+      const folioId = String(sub.folio_id || '').trim();
+      const subBranchId = String(sub.branch_id || '');
+      if (folioId) {
+        const folio = (await tx
+          .prepare(`SELECT id, business_id, branch_id FROM customer_folios WHERE id = ? AND business_id = ?`)
+          .get(folioId, session.businessId)) as { id: string; business_id: string; branch_id: string } | undefined;
+        if (!folio || String(folio.branch_id) !== subBranchId) {
+          throw new AuthError('Linked customer folio does not belong to this business and branch.', 403, 'FORBIDDEN_TENANT');
+        }
+      }
+
+      if (sub.bank_account_id) {
+        const bankAcc = (await tx
+          .prepare(`SELECT id, branch_id FROM business_bank_accounts WHERE id = ? AND business_id = ?`)
+          .get(String(sub.bank_account_id), session.businessId)) as
+          | { id: string; branch_id: string | null }
+          | undefined;
+        if (!bankAcc || (bankAcc.branch_id && String(bankAcc.branch_id) !== subBranchId)) {
+          throw new AuthError('Receiving bank account does not belong to this business branch.', 403, 'FORBIDDEN_TENANT');
+        }
+      }
+
+      if (sub.order_id) {
+        const ord = (await tx
+          .prepare(`SELECT id, branch_id FROM orders WHERE id = ? AND business_id = ?`)
+          .get(String(sub.order_id), session.businessId)) as { id: string; branch_id: string } | undefined;
+        if (!ord || String(ord.branch_id) !== subBranchId) {
+          throw new AuthError('Linked order does not belong to this business and branch.', 403, 'FORBIDDEN_TENANT');
+        }
+      }
+
+      if (sub.reservation_id) {
+        const resv = (await tx
+          .prepare(`SELECT id, branch_id FROM reservations WHERE id = ? AND business_id = ?`)
+          .get(String(sub.reservation_id), session.businessId)) as { id: string; branch_id: string } | undefined;
+        if (!resv || String(resv.branch_id) !== subBranchId) {
+          throw new AuthError('Linked reservation does not belong to this business and branch.', 403, 'FORBIDDEN_TENANT');
+        }
+      }
+
+      const targetStatus = action === 'reject' ? 'rejected' : 'verified_paid';
+      const effectiveNotes =
+        action === 'reject'
+          ? reviewNotes || 'Transfer could not be verified on bank statement.'
+          : reviewNotes || 'Verified against business bank statement.';
+
+      // Atomically claim the transition before any payment/notification side effects; rolls back on error.
+      const claimRes = await tx
+        .prepare(
+          `UPDATE bank_transfer_submissions
+           SET status = ?, reviewed_by_user_id = ?, reviewed_by_name = ?, review_notes = ?, reviewed_at = datetime('now')
+           WHERE id = ? AND business_id = ? AND status = 'awaiting_verification'`
+        )
+        .run(targetStatus, session.userId, session.fullName, effectiveNotes, submissionId, session.businessId);
+
+      if (claimRes.changes !== 1) {
+        throw new DomainError(
+          'Transfer submission has already been reviewed by another request.',
+          409,
+          'DUPLICATE_TRANSFER_REVIEW'
+        );
+      }
+
+      if (action === 'reject') {
         if (sub.customer_id) {
-          const cust = (await tx.prepare(`SELECT user_id FROM customers WHERE id = ? AND business_id = ?`).get(String(sub.customer_id), session.businessId)) as
-            | { user_id: string | null }
-            | undefined;
+          const cust = (await tx
+            .prepare(`SELECT user_id FROM customers WHERE id = ? AND business_id = ?`)
+            .get(String(sub.customer_id), session.businessId)) as { user_id: string | null } | undefined;
           if (cust?.user_id) {
             await createNotification(tx, {
               businessId: session.businessId,
@@ -62,7 +131,8 @@ export async function POST(req: NextRequest) {
               recipientRole: 'customer',
               category: 'bank_transfer_rejected',
               title: `Transfer Verification Failed: ${sub.submission_ref}`,
-              message: reviewNotes || 'Your bank transfer could not be confirmed by our accountant. Please contact support.',
+              message:
+                reviewNotes || 'Your bank transfer could not be confirmed by our accountant. Please contact support.',
               linkUrl: '/customer?tab=orders',
             });
           }
@@ -70,7 +140,7 @@ export async function POST(req: NextRequest) {
 
         await recordAuditLog(tx, {
           businessId: session.businessId,
-          branchId: String(sub.branch_id),
+          branchId: subBranchId,
           actorUserId: session.userId,
           actorName: session.fullName,
           action: 'bank_transfer_rejected',
@@ -82,7 +152,6 @@ export async function POST(req: NextRequest) {
         return { status: 'rejected', paid: false };
       }
 
-      const folioId = String(sub.folio_id || '');
       let receiptNumber = '';
       if (folioId) {
         const applied = await applyPaymentToFolio(tx, {
@@ -104,24 +173,10 @@ export async function POST(req: NextRequest) {
         receiptNumber = applied.receiptNumber;
       }
 
-      await tx
-        .prepare(
-          `UPDATE bank_transfer_submissions
-           SET status = 'verified_paid', reviewed_by_user_id = ?, reviewed_by_name = ?, review_notes = ?, reviewed_at = datetime('now')
-           WHERE id = ? AND business_id = ? AND status = 'awaiting_verification'`
-        )
-        .run(
-          session.userId,
-          session.fullName,
-          reviewNotes || 'Verified against business bank statement.',
-          submissionId,
-          session.businessId
-        );
-
       if (sub.customer_id) {
-        const cust = (await tx.prepare(`SELECT user_id FROM customers WHERE id = ? AND business_id = ?`).get(String(sub.customer_id), session.businessId)) as
-          | { user_id: string | null }
-          | undefined;
+        const cust = (await tx
+          .prepare(`SELECT user_id FROM customers WHERE id = ? AND business_id = ?`)
+          .get(String(sub.customer_id), session.businessId)) as { user_id: string | null } | undefined;
         if (cust?.user_id) {
           await createNotification(tx, {
             businessId: session.businessId,
@@ -137,7 +192,7 @@ export async function POST(req: NextRequest) {
 
       await recordAuditLog(tx, {
         businessId: session.businessId,
-        branchId: String(sub.branch_id),
+        branchId: subBranchId,
         actorUserId: session.userId,
         actorName: session.fullName,
         action: 'bank_transfer_verified',

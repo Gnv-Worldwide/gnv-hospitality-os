@@ -317,6 +317,22 @@ export function isCompanyWideManagementRole(caller: {
 }
 
 /**
+ * Returns true when the caller holds company-wide executive or central accounting
+ * authority (CEO, general manager, or central accountant with explicit portal &
+ * accounting management permissions).
+ */
+export function isCentralAccountingAuthority(caller: {
+  portalType?: string | null;
+  role?: string | null;
+  permissions?: string[];
+}): boolean {
+  if (isCeoAuthority(caller)) return true;
+  const perms = Array.isArray(caller.permissions) ? caller.permissions : [];
+  if (caller.role !== 'manager' && caller.role !== 'accountant') return false;
+  return perms.includes(PERMISSIONS.ACCOUNTANT_PORTAL) && perms.includes(PERMISSIONS.ACCOUNTING_MANAGE);
+}
+
+/**
  * Returns the numeric privilege tier of a validated StaffRole.
  */
 export function getStaffRoleRank(role: StaffRole): number {

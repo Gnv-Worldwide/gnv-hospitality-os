@@ -1,7 +1,20 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { assertDepartmentAccessOrAlert, requireSession } from '@/lib/auth/session';
-import { isManagementRole } from '@/lib/auth/permissions';
+import { getDb } from '@/lib/db/client';
 import {
+  assertDepartmentAccessOrAlert,
+  assertSameBusinessOrAlert,
+  hasPermission,
+  requireSession,
+} from '@/lib/auth/session';
+import {
+  isCentralAccountingAuthority,
+  isCeoAuthority,
+  isCompanyWideManagementRole,
+  isManagementRole,
+  PERMISSIONS,
+} from '@/lib/auth/permissions';
+import {
+  getRealtimeTopicForBranch,
   getRealtimeTopicForBusiness,
   getRealtimeTopicForCustomer,
   getRealtimeTopicForDepartment,
@@ -11,7 +24,7 @@ import { handleApiError } from '@/lib/utils/format';
 
 /**
  * Issues strictly scoped, HMAC-signed opaque Realtime Broadcast topic names
- * for the authenticated user's authorized business, department, or customer scope.
+ * for the authenticated user's authorized business, branch, department, rider, or customer scope.
  * Never returns SUPABASE_SERVICE_ROLE_KEY or AUTH_SECRET.
  */
 export async function GET(req: NextRequest) {
@@ -35,11 +48,37 @@ export async function GET(req: NextRequest) {
     } else if (session.riderId) {
       topics.push(getRealtimeTopicForRider(session.riderId));
     } else if (session.businessId) {
-      const requestedDept = new URL(req.url).searchParams.get('departmentId') || session.departmentId || '';
-      if (isManagementRole(session.role || '') || session.role === 'accountant') {
+      const hasBusinessWideScope =
+        isCeoAuthority(session) ||
+        isCentralAccountingAuthority(session) ||
+        (isCompanyWideManagementRole(session) && hasPermission(session, PERMISSIONS.REPORTS_EXECUTIVE));
+      const isBranchScopedAuthority =
+        isManagementRole(session.role || '') ||
+        session.role === 'accountant' ||
+        session.permissions.includes('accountant.portal');
+
+      if (hasBusinessWideScope) {
         topics.push(getRealtimeTopicForBusiness(session.businessId));
+      } else if (isBranchScopedAuthority && session.branchId) {
+        topics.push(getRealtimeTopicForBranch(session.businessId, session.branchId));
       }
+
+      const requestedDept = new URL(req.url).searchParams.get('departmentId')?.trim() || session.departmentId || '';
       if (requestedDept) {
+        const db = await getDb();
+        const dept = (await db
+          .prepare(`SELECT id, business_id, branch_id FROM departments WHERE id = ?`)
+          .get(requestedDept)) as { id: string; business_id: string; branch_id: string } | undefined;
+        if (!dept) {
+          return NextResponse.json({ error: 'Department not found' }, { status: 404 });
+        }
+        await assertSameBusinessOrAlert(session, String(dept.business_id), 'realtime channel department');
+        if (!hasBusinessWideScope && (!session.branchId || String(dept.branch_id) !== session.branchId)) {
+          return NextResponse.json(
+            { error: 'Cross-branch department realtime subscription is prohibited.' },
+            { status: 403 }
+          );
+        }
         await assertDepartmentAccessOrAlert(session, requestedDept, 'realtime channel subscription');
         topics.push(getRealtimeTopicForDepartment(session.businessId, requestedDept));
       }

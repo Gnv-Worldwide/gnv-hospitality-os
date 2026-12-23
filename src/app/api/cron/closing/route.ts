@@ -4,6 +4,7 @@ import { authorizeCronOrSuperAdmin } from '@/lib/auth/cron';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { runAutoShiftClosingSweep } from '@/lib/domain/shifts';
 import { runDepartmentOrderEscalationSweep } from '@/lib/domain/order-workflow';
+import { recoverStaleRefundOperations } from '@/lib/domain/refund-recovery';
 import { handleApiError } from '@/lib/utils/format';
 
 async function executeClosingSweep(req: NextRequest) {
@@ -15,6 +16,11 @@ async function executeClosingSweep(req: NextRequest) {
   const db = await getDb();
   const closedShiftsCount = await runAutoShiftClosingSweep(db);
   const escalatedDeptOrdersCount = await runDepartmentOrderEscalationSweep(db);
+  const refundRecovery = await recoverStaleRefundOperations(db, {
+    includePendingReconciliation: true,
+    limit: 25,
+    maxExecutionMs: 25_000,
+  });
   const executedAt = new Date().toISOString();
 
   await recordAuditLog(db, {
@@ -24,7 +30,7 @@ async function executeClosingSweep(req: NextRequest) {
     action: 'cron_daily_sales_closing_executed',
     entityType: 'scheduler',
     entityId: 'closing',
-    newValue: { closedShiftsCount, escalatedDeptOrdersCount, executedAt },
+    newValue: { closedShiftsCount, escalatedDeptOrdersCount, refundRecovery, executedAt },
   });
 
   return NextResponse.json({
@@ -32,6 +38,7 @@ async function executeClosingSweep(req: NextRequest) {
     executedBy: auth.mode,
     closedShiftsCount,
     escalatedDeptOrdersCount,
+    refundRecovery,
     executedAt,
   });
 }

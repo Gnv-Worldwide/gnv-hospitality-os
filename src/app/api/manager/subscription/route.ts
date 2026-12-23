@@ -88,11 +88,15 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === 'verify_gateway') {
+      const allowSandboxFlags = process.env.NODE_ENV !== 'production';
       const verified = await verifyGnvSubscriptionGatewayPayment(db, {
         businessId: session.businessId,
         paymentRef: String(body.paymentRef || ''),
-        confirmSandbox: body.confirmSandbox === true,
-        simulatedSuccess: body.simulatedSuccess === undefined ? undefined : Boolean(body.simulatedSuccess),
+        confirmSandbox: allowSandboxFlags && body.confirmSandbox === true,
+        simulatedSuccess:
+          allowSandboxFlags && body.simulatedSuccess !== undefined
+            ? Boolean(body.simulatedSuccess)
+            : undefined,
         actorUserId: session.userId,
         actorName: session.fullName,
       });

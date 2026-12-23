@@ -163,9 +163,15 @@ export default function AccountantPortalPage() {
     });
 
     const es = new EventSource('/api/accountant/stream');
+    let hasConnectedOnce = false;
     es.addEventListener('connected', () => {
+      const isReconnect = hasConnectedOnce;
+      hasConnectedOnce = true;
       sseOpen = true;
       syncStatus();
+      if (isReconnect) {
+        scheduleRefresh();
+      }
     });
     es.addEventListener('financial_event', (ev) => {
       try {

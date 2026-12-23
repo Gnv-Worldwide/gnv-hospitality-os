@@ -1,6 +1,6 @@
 import type { DbClient } from '@/lib/db/client';
 import { newId } from '@/lib/db/client';
-import { DomainError, generateRef, roundMoney } from '@/lib/utils/format';
+import { DomainError, generateRef, roundMoney, safeJsonParse } from '@/lib/utils/format';
 import { emitBusinessEvent } from '@/lib/events/bus';
 import { notifyManagement, recordAuditLog } from './audit';
 import { findOpenCashierSessionId } from './cashier';
@@ -286,15 +286,51 @@ export async function applyPaymentToFolio(
 }> {
   if (params.clientTxId) {
     const existingSync = (await db
-      .prepare(`SELECT response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`)
-      .get(params.businessId, params.clientTxId)) as { response_json: string } | undefined;
+      .prepare(
+        `SELECT server_entity_id, entity_type, response_json
+         FROM sync_receipts
+         WHERE business_id = ? AND client_tx_id = ?`
+      )
+      .get(params.businessId, params.clientTxId)) as
+      | { server_entity_id: string; entity_type: string; response_json: string }
+      | undefined;
     if (existingSync) {
-      return { ...JSON.parse(existingSync.response_json), deduplicated: true };
+      const prev = safeJsonParse<Record<string, unknown>>(existingSync.response_json, {});
+      const requestedTotal = roundMoney(params.payments.reduce((acc, p) => acc + Math.max(0, p.amount), 0));
+      if (existingSync.server_entity_id !== params.folioId) {
+        throw new DomainError(
+          'Idempotency key collision: transaction reference already belongs to another folio.',
+          409,
+          'IDEMPOTENCY_COLLISION'
+        );
+      }
+      if (
+        typeof prev.amountCollected === 'number' &&
+        Math.abs(Number(prev.amountCollected) - requestedTotal) > 0.01
+      ) {
+        throw new DomainError(
+          'Idempotency key collision: payment amount does not match previously settled transaction.',
+          409,
+          'IDEMPOTENCY_AMOUNT_MISMATCH'
+        );
+      }
+      return {
+        ...(prev as {
+          receiptNumber: string;
+          paymentRefs: string[];
+          amountCollected: number;
+          balanceDue: number;
+          status: string;
+        }),
+        deduplicated: true,
+      };
     }
   }
 
   const folio = (await db
-    .prepare(`SELECT * FROM customer_folios WHERE id = ? AND business_id = ?`)
+    .prepare(
+      `SELECT * FROM customer_folios WHERE id = ? AND business_id = ?${db.dialect === 'postgres' ? ' FOR UPDATE' : ''}`
+    )
     .get(params.folioId, params.businessId)) as Record<string, unknown> | undefined;
 
   if (!folio) {
@@ -547,12 +583,16 @@ export async function refundFolioPayment(
     amount: number;
     reason: string;
     providerRef?: string;
+    clientTxId?: string | null;
+    existingPendingPaymentId?: string | null;
     actorUserId?: string | null;
     actorName: string;
   }
 ): Promise<{ refundRef: string; balanceDue: number; providerRef: string }> {
   const folio = (await db
-    .prepare(`SELECT * FROM customer_folios WHERE id = ? AND business_id = ?`)
+    .prepare(
+      `SELECT * FROM customer_folios WHERE id = ? AND business_id = ?${db.dialect === 'postgres' ? ' FOR UPDATE' : ''}`
+    )
     .get(params.folioId, params.businessId)) as Record<string, unknown> | undefined;
   if (!folio) throw new DomainError('Folio not found', 404);
 
@@ -570,17 +610,87 @@ export async function refundFolioPayment(
     : null;
 
   let deptId: string | null = null;
+  let remainingToReverse = amount;
+
+  const syncRefundedSourceRecord = async (
+    sourceType: string | null,
+    sourceId: string | null,
+    reversedAmt: number
+  ): Promise<void> => {
+    if (!sourceId || reversedAmt <= 0.001) return;
+    if (sourceType === 'order') {
+      const ord = (await db
+        .prepare(`SELECT amount_paid, total_amount FROM orders WHERE id = ? AND business_id = ?`)
+        .get(sourceId, params.businessId)) as { amount_paid: number; total_amount: number } | undefined;
+      if (ord) {
+        const nextOrdPaid = roundMoney(Math.max(0, Number(ord.amount_paid || 0) - reversedAmt));
+        const nextOrdStatus =
+          nextOrdPaid <= 0.01
+            ? 'refunded'
+            : nextOrdPaid + 0.01 >= Number(ord.total_amount || 0)
+              ? 'paid'
+              : 'partial';
+        await db
+          .prepare(`UPDATE orders SET amount_paid = ?, payment_status = ?, updated_at = datetime('now') WHERE id = ? AND business_id = ?`)
+          .run(nextOrdPaid, nextOrdStatus, sourceId, params.businessId);
+      }
+    } else if (sourceType === 'reservation') {
+      const resv = (await db
+        .prepare(`SELECT amount_paid, total_amount FROM reservations WHERE id = ? AND business_id = ?`)
+        .get(sourceId, params.businessId)) as { amount_paid: number; total_amount: number } | undefined;
+      if (resv) {
+        const nextResPaid = roundMoney(Math.max(0, Number(resv.amount_paid || 0) - reversedAmt));
+        const nextResBal = roundMoney(Math.max(0, Number(resv.total_amount || 0) - nextResPaid));
+        await db
+          .prepare(`UPDATE reservations SET amount_paid = ?, balance_due = ?, updated_at = datetime('now') WHERE id = ? AND business_id = ?`)
+          .run(nextResPaid, nextResBal, sourceId, params.businessId);
+      }
+    }
+  };
+
   if (params.folioChargeId) {
     const chg = (await db
-      .prepare(`SELECT * FROM folio_charges WHERE id = ? AND folio_id = ?`)
-      .get(params.folioChargeId, params.folioId)) as Record<string, unknown> | undefined;
+      .prepare(`SELECT * FROM folio_charges WHERE id = ? AND folio_id = ? AND business_id = ?`)
+      .get(params.folioChargeId, params.folioId, params.businessId)) as Record<string, unknown> | undefined;
     if (chg) {
       deptId = String(chg.department_id);
-      const nextPaid = roundMoney(Math.max(0, Number(chg.amount_paid) - amount));
-      const nextStatus = nextPaid <= 0 ? 'refunded' : 'partial';
+      const reversible = Math.min(amount, Math.max(0, Number(chg.amount_paid || 0)));
+      const nextPaid = roundMoney(Math.max(0, Number(chg.amount_paid) - reversible));
+      const nextStatus = nextPaid <= 0.01 ? 'refunded' : 'partial';
       await db
         .prepare(`UPDATE folio_charges SET amount_paid = ?, payment_status = ?, updated_at = datetime('now') WHERE id = ?`)
         .run(nextPaid, nextStatus, String(chg.id));
+      await syncRefundedSourceRecord(
+        chg.source_type ? String(chg.source_type) : null,
+        chg.source_id ? String(chg.source_id) : null,
+        reversible
+      );
+      remainingToReverse = roundMoney(Math.max(0, remainingToReverse - reversible));
+    }
+  } else {
+    const paidCharges = (await db
+      .prepare(
+        `SELECT * FROM folio_charges
+         WHERE folio_id = ? AND business_id = ? AND amount_paid > 0 AND payment_status != 'reversed'
+         ORDER BY created_at DESC`
+      )
+      .all(params.folioId, params.businessId)) as Array<Record<string, unknown>>;
+    for (const chg of paidCharges) {
+      if (remainingToReverse <= 0.001) break;
+      if (!deptId && chg.department_id) deptId = String(chg.department_id);
+      const reversible = roundMoney(Math.min(remainingToReverse, Number(chg.amount_paid || 0)));
+      if (reversible <= 0.001) continue;
+      const nextPaid = roundMoney(Math.max(0, Number(chg.amount_paid) - reversible));
+      const nextStatus = nextPaid <= 0.01 ? 'refunded' : 'partial';
+      await db
+        .prepare(`UPDATE folio_charges SET amount_paid = ?, payment_status = ?, updated_at = datetime('now') WHERE id = ?`)
+        .run(nextPaid, nextStatus, String(chg.id));
+      await syncRefundedSourceRecord(
+        chg.source_type ? String(chg.source_type) : null,
+        chg.source_id ? String(chg.source_id) : null,
+        reversible
+      );
+      remainingToReverse = roundMoney(Math.max(0, remainingToReverse - reversible));
     }
   }
 
@@ -593,12 +703,106 @@ export async function refundFolioPayment(
       })
     : null;
 
+  if (params.existingPendingPaymentId) {
+    const existingPending = (await db
+      .prepare(
+        `SELECT id, payment_ref, status FROM payments
+         WHERE id = ? AND business_id = ? AND folio_id = ? AND payment_type = 'refund'`
+      )
+      .get(params.existingPendingPaymentId, params.businessId, params.folioId)) as
+      | { id: string; payment_ref: string; status: string }
+      | undefined;
+
+    if (!existingPending) {
+      throw new DomainError('Pending refund record not found for reconciliation.', 404);
+    }
+    if (existingPending.status === 'completed') {
+      throw new DomainError('This pending refund has already been reconciled.', 409, 'DUPLICATE_REFUND');
+    }
+
+    const effectiveRefundRef = existingPending.payment_ref || refundRef;
+    const updPay = await db
+      .prepare(
+        `UPDATE payments
+         SET status = 'completed', reconciliation_status = 'successful',
+             provider_ref = CASE WHEN ? != '' THEN ? ELSE provider_ref END,
+             department_id = COALESCE(department_id, ?),
+             shift_id = COALESCE(shift_id, ?),
+             cashier_session_id = COALESCE(cashier_session_id, ?)
+         WHERE id = ? AND business_id = ? AND status = 'pending'`
+      )
+      .run(
+        params.providerRef ?? '',
+        params.providerRef ?? '',
+        deptId,
+        shift?.id ?? null,
+        cashierSessionId,
+        existingPending.id,
+        params.businessId
+      );
+
+    if (updPay.changes !== 1) {
+      throw new DomainError('Pending refund state changed concurrently.', 409, 'DUPLICATE_REFUND');
+    }
+
+    const updated = await recalculateFolioTotals(db, params.folioId);
+
+    if (params.actorUserId) {
+      await evaluateRefundFrequencyAlert(db, {
+        businessId: params.businessId,
+        branchId: String(folio.branch_id),
+        departmentId: deptId,
+        employeeUserId: params.actorUserId,
+        employeeName: params.actorName,
+        transactionRef: effectiveRefundRef,
+        refundAmount: amount,
+      });
+    }
+
+    await notifyManagement(db, params.businessId, {
+      category: 'refund',
+      title: `Folio Refund Reconciled: ${effectiveRefundRef}`,
+      message: `${params.actorName} reconciled refund of ${amount} on folio ${folio.folio_ref}. Reason: ${params.reason}`,
+      linkUrl: '/manager?tab=loss-prevention',
+    });
+
+    await recordAuditLog(db, {
+      businessId: params.businessId,
+      branchId: String(folio.branch_id),
+      departmentId: deptId,
+      actorUserId: params.actorUserId,
+      actorName: params.actorName,
+      action: 'folio_refund_issued',
+      entityType: 'customer_folio',
+      entityId: params.folioId,
+      newValue: {
+        refundRef: effectiveRefundRef,
+        amount,
+        providerRef: params.providerRef || undefined,
+        reason: params.reason,
+        reconciledPending: true,
+      },
+    });
+
+    emitBusinessEvent({
+      type: 'refund',
+      businessId: params.businessId,
+      branchId: String(folio.branch_id),
+      reference: effectiveRefundRef,
+      amount,
+      summary: `Refund ${effectiveRefundRef} (${amount}) reconciled by ${params.actorName}`,
+      timestamp: new Date().toISOString(),
+    });
+
+    return { refundRef: effectiveRefundRef, balanceDue: updated.balanceDue, providerRef: params.providerRef || '' };
+  }
+
   await db
     .prepare(
       `INSERT INTO payments
        (id, payment_ref, business_id, branch_id, department_id, shift_id, folio_id, folio_charge_id, receipt_number,
-        payment_method, payment_type, amount, status, provider_ref, notes, recorded_by_user_id, recorded_by_name, cashier_session_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'refund', ?, 'completed', ?, ?, ?, ?, ?)`
+        payment_method, payment_type, amount, status, provider_ref, notes, recorded_by_user_id, recorded_by_name, cashier_session_id, client_tx_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'refund', ?, 'completed', ?, ?, ?, ?, ?, ?)`
     )
     .run(
       newId('pay'),
@@ -616,7 +820,8 @@ export async function refundFolioPayment(
       params.reason.trim(),
       params.actorUserId ?? null,
       params.actorName,
-      cashierSessionId
+      cashierSessionId,
+      params.clientTxId ?? null
     );
 
   const updated = await recalculateFolioTotals(db, params.folioId);

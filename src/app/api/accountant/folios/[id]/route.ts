@@ -7,7 +7,7 @@ import {
   requireTenantStaffSession,
 } from '@/lib/auth/session';
 import { AuthError } from '@/lib/auth/errors';
-import { PERMISSIONS } from '@/lib/auth/permissions';
+import { isCentralAccountingAuthority, PERMISSIONS } from '@/lib/auth/permissions';
 import { getFolioFullDetails } from '@/lib/domain/folios';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
@@ -37,6 +37,11 @@ export async function GET(
       const res = await getFolioFullDetails(tx, session.businessId, id);
       if (res?.folio?.business_id) {
         await assertSameBusinessOrAlert(session, String(res.folio.business_id), 'view folio details');
+      }
+      if (res?.folio?.branch_id && !isCentralAccountingAuthority(session)) {
+        if (!session.branchId || session.branchId !== String(res.folio.branch_id)) {
+          throw new AuthError('Cross-branch folio access is prohibited for branch-scoped roles.', 403, 'FORBIDDEN_BRANCH');
+        }
       }
       return res;
     });

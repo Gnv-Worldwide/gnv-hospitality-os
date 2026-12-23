@@ -4,7 +4,7 @@ import { decryptSecret } from '@/lib/auth/crypto';
 import { applyPaymentToFolio, refundFolioPayment } from '@/lib/domain/folios';
 import { createNotification, notifyManagement, recordAuditLog } from '@/lib/domain/audit';
 import { GatewayConfigRow, GatewayProviderId, getPaymentGatewayAdapter } from '@/lib/payments/providers';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, roundMoney, safeJsonParse } from '@/lib/utils/format';
 
 function classifyBusinessWebhookEvent(
   eventName: string,
@@ -171,6 +171,38 @@ export async function POST(
             )
             .run(newId('whe'), provider, stateEventKey, businessId, state, rawBody.slice(0, 4000), nowIso());
         }
+
+        if (state === 'failed' && eventName.startsWith('refund.')) {
+          const providerRefundId = String(dataObj.id || reference || '');
+          const pendingRefund = providerRefundId
+            ? ((await tx
+                .prepare(
+                  `SELECT id, client_tx_id FROM payments
+                   WHERE business_id = ? AND payment_type = 'refund' AND status = 'pending' AND provider_ref = ?
+                   LIMIT 1`
+                )
+                .get(businessId, providerRefundId)) as { id: string; client_tx_id: string | null } | undefined)
+            : undefined;
+          if (pendingRefund) {
+            await tx
+              .prepare(
+                `UPDATE payments SET status = 'failed', reconciliation_status = 'failed' WHERE id = ? AND business_id = ? AND status = 'pending'`
+              )
+              .run(pendingRefund.id, businessId);
+            if (pendingRefund.client_tx_id) {
+              const sr = (await tx
+                .prepare(`SELECT id, response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`)
+                .get(businessId, pendingRefund.client_tx_id)) as { id: string; response_json: string } | undefined;
+              if (sr) {
+                const prev = safeJsonParse<Record<string, unknown>>(sr.response_json, {});
+                await tx
+                  .prepare(`UPDATE sync_receipts SET status = 'failed', response_json = ? WHERE id = ?`)
+                  .run(JSON.stringify({ ...prev, providerStatus: 'failed' }), sr.id);
+              }
+            }
+          }
+        }
+
         await recordAuditLog(tx, {
           businessId,
           actorName: `${provider.toUpperCase()} Webhook`,
@@ -238,24 +270,84 @@ export async function POST(
         const maxRefundable = Number(folioRow?.total_paid || 0);
         const refundAmt = amountMajor > 0 ? Math.min(amountMajor, maxRefundable) : maxRefundable;
 
-        let refundRef = '';
-        if (refundAmt > 0.009) {
+        const preOrdRow = orderId
+          ? ((await tx
+              .prepare(`SELECT amount_paid, total_amount FROM orders WHERE id = ? AND business_id = ?`)
+              .get(orderId, businessId)) as { amount_paid: number; total_amount: number } | undefined)
+          : undefined;
+
+        const providerRefundId = String(dataObj.id || reference || '');
+        const alreadyCompleted = providerRefundId
+          ? ((await tx
+              .prepare(
+                `SELECT id, payment_ref FROM payments
+                 WHERE business_id = ? AND folio_id = ? AND payment_type = 'refund' AND status = 'completed' AND provider_ref = ?
+                 LIMIT 1`
+              )
+              .get(businessId, folioId, providerRefundId)) as { id: string; payment_ref: string } | undefined)
+          : undefined;
+
+        const matchingPending = !alreadyCompleted
+          ? ((await tx
+              .prepare(
+                `SELECT id, client_tx_id, amount FROM payments
+                 WHERE business_id = ? AND folio_id = ? AND payment_type = 'refund' AND status = 'pending'
+                   AND (provider_ref = ? OR ABS(amount - ?) < 0.05)
+                 ORDER BY created_at DESC LIMIT 1`
+              )
+              .get(businessId, folioId, providerRefundId, refundAmt)) as
+              | { id: string; client_tx_id: string | null; amount: number }
+              | undefined)
+          : undefined;
+
+        let refundRef = alreadyCompleted?.payment_ref || '';
+        if (!alreadyCompleted && refundAmt > 0.009) {
           const rf = await refundFolioPayment(tx, {
             businessId,
             folioId,
             paymentMethod: provider,
-            amount: refundAmt,
+            amount: matchingPending ? Number(matchingPending.amount) : refundAmt,
             reason: `Gateway refund webhook (${provider.toUpperCase()} ${reference})`,
+            providerRef: providerRefundId,
+            existingPendingPaymentId: matchingPending?.id || null,
             actorUserId: null,
             actorName: `${provider.toUpperCase()} Verified Webhook`,
           });
           refundRef = rf.refundRef;
+
+          if (matchingPending?.client_tx_id) {
+            const syncRow = (await tx
+              .prepare(`SELECT id, response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`)
+              .get(businessId, matchingPending.client_tx_id)) as { id: string; response_json: string } | undefined;
+            if (syncRow) {
+              const prevMeta = safeJsonParse<Record<string, unknown>>(syncRow.response_json, {});
+              await tx
+                .prepare(`UPDATE sync_receipts SET status = 'committed', response_json = ? WHERE id = ?`)
+                .run(
+                  JSON.stringify({ ...prevMeta, providerStatus: 'processed', finalResult: rf }),
+                  syncRow.id
+                );
+            }
+          }
         }
 
-        if (orderId) {
-          await tx
-            .prepare(`UPDATE orders SET payment_status = 'refunded', updated_at = datetime('now') WHERE id = ? AND business_id = ?`)
-            .run(orderId, businessId);
+        if (orderId && preOrdRow) {
+          const postOrdRow = (await tx
+            .prepare(`SELECT amount_paid, total_amount FROM orders WHERE id = ? AND business_id = ?`)
+            .get(orderId, businessId)) as { amount_paid: number; total_amount: number } | undefined;
+          // Fallback only if refundFolioPayment did not already decrement this order via folio_charges
+          if (postOrdRow && Math.abs(Number(postOrdRow.amount_paid || 0) - Number(preOrdRow.amount_paid || 0)) < 0.01) {
+            const nextPaid = roundMoney(Math.max(0, Number(preOrdRow.amount_paid || 0) - refundAmt));
+            const nextStatus =
+              nextPaid <= 0.01
+                ? 'refunded'
+                : nextPaid + 0.01 >= Number(preOrdRow.total_amount || 0)
+                  ? 'paid'
+                  : 'partial';
+            await tx
+              .prepare(`UPDATE orders SET amount_paid = ?, payment_status = ?, updated_at = datetime('now') WHERE id = ? AND business_id = ?`)
+              .run(nextPaid, nextStatus, orderId, businessId);
+          }
         }
 
         await tx
@@ -276,26 +368,79 @@ export async function POST(
       return NextResponse.json({ error: 'Invalid webhook payment amount' }, { status: 400 });
     }
 
-    const idempotencyKey = `wh-${provider}-${reference}`;
+    const idempotencyKey = `gw-${provider}-${reference}`;
+    const settlementEventKey = `bus_cust:${provider}:${reference}`;
+    const alreadyEvent = (await db
+      .prepare(`SELECT business_id, payload_json FROM payment_webhook_events WHERE event_key = ? LIMIT 1`)
+      .get(settlementEventKey)) as { business_id: string | null; payload_json: string } | undefined;
+    if (alreadyEvent) {
+      if (alreadyEvent.business_id && alreadyEvent.business_id !== businessId) {
+        return NextResponse.json(
+          { error: 'Idempotency collision: webhook reference already belongs to another business.' },
+          { status: 409 }
+        );
+      }
+      const evData = safeJsonParse<Record<string, unknown>>(alreadyEvent.payload_json, {});
+      const evFolioId = String((evData.data as Record<string, unknown> | undefined)?.folioId || evData.folioId || '');
+      if (evFolioId && evFolioId !== folioId) {
+        return NextResponse.json(
+          { error: 'Idempotency collision: webhook reference already settled a different folio.' },
+          { status: 409 }
+        );
+      }
+    }
+
     const already = (await db
-      .prepare(`SELECT response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`)
-      .get(businessId, idempotencyKey)) as { response_json: string } | undefined;
+      .prepare(`SELECT server_entity_id, response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`)
+      .get(businessId, idempotencyKey)) as { server_entity_id: string; response_json: string } | undefined;
 
     if (already) {
+      if (already.server_entity_id !== folioId) {
+        return NextResponse.json(
+          { error: 'Idempotency collision: gateway reference already settled a different folio.' },
+          { status: 409 }
+        );
+      }
       return NextResponse.json({
         received: true,
         deduplicated: true,
         transactionStatus: 'successful',
-        ...JSON.parse(already.response_json),
+        ...safeJsonParse<Record<string, unknown>>(already.response_json, {}),
+      });
+    }
+    if (alreadyEvent) {
+      const evData = safeJsonParse<Record<string, unknown>>(alreadyEvent.payload_json, {});
+      return NextResponse.json({
+        received: true,
+        deduplicated: true,
+        transactionStatus: 'successful',
+        receiptNumber: evData.receiptNumber || '',
       });
     }
 
     const settled = await withTenantTransaction(businessId, async (tx) => {
+      const againEvent = (await tx
+        .prepare(`SELECT business_id, payload_json FROM payment_webhook_events WHERE event_key = ? LIMIT 1`)
+        .get(settlementEventKey)) as { business_id: string | null; payload_json: string } | undefined;
+      if (againEvent && againEvent.business_id && againEvent.business_id !== businessId) {
+        return { collisionError: true as const };
+      }
       const again = (await tx
-        .prepare(`SELECT response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`)
-        .get(businessId, idempotencyKey)) as { response_json: string } | undefined;
+        .prepare(`SELECT server_entity_id, response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`)
+        .get(businessId, idempotencyKey)) as { server_entity_id: string; response_json: string } | undefined;
       if (again) {
-        return { ...JSON.parse(again.response_json), deduplicated: true };
+        if (again.server_entity_id !== folioId) {
+          return { collisionError: true as const };
+        }
+        return { ...safeJsonParse<Record<string, unknown>>(again.response_json, {}), deduplicated: true as const };
+      }
+      if (againEvent) {
+        const evData = safeJsonParse<Record<string, unknown>>(againEvent.payload_json, {});
+        const evFolioId = String((evData.data as Record<string, unknown> | undefined)?.folioId || evData.folioId || '');
+        if (evFolioId && evFolioId !== folioId) {
+          return { collisionError: true as const };
+        }
+        return { deduplicated: true as const, receiptNumber: String(evData.receiptNumber || '') };
       }
 
       const folioRow = (await tx
@@ -333,7 +478,23 @@ export async function POST(
           `INSERT INTO payment_webhook_events (id, scope, provider, event_key, business_id, status, payload_json, processed_at)
            VALUES (?, 'business_customer', ?, ?, ?, 'processed', ?, ?)`
         )
-        .run(newId('whe'), provider, `bus_cust:${provider}:${reference}`, businessId, rawBody.slice(0, 4000), nowIso());
+        .run(
+          newId('whe'),
+          provider,
+          settlementEventKey,
+          businessId,
+          JSON.stringify({
+            source: 'paystack_webhook',
+            businessId,
+            folioId,
+            orderId,
+            reservationId,
+            reference,
+            amount: applyAmt,
+            receiptNumber: applied.receiptNumber,
+          }),
+          nowIso()
+        );
 
       if (orderId) {
         await tx
@@ -383,9 +544,16 @@ export async function POST(
       return applied;
     });
 
+    if ('collisionError' in settled && settled.collisionError) {
+      return NextResponse.json(
+        { error: 'Idempotency collision: gateway reference already settled a different folio.' },
+        { status: 409 }
+      );
+    }
+
     return NextResponse.json({
       received: true,
-      deduplicated: false,
+      deduplicated: Boolean((settled as { deduplicated?: boolean }).deduplicated),
       transactionStatus: 'successful',
       ...settled,
     });

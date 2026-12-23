@@ -1,13 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTenantTransaction, withTransaction } from '@/lib/db/client';
+import { getDb, withTenantTransaction } from '@/lib/db/client';
 import {
   assertDepartmentAccessOrAlert,
+  assertSameBusinessOrAlert,
   hasPermission,
   requirePermission,
   requireSession,
   requireTenantStaffSession,
 } from '@/lib/auth/session';
-import { PERMISSIONS } from '@/lib/auth/permissions';
+import {
+  isCentralAccountingAuthority,
+  isCompanyWideManagementRole,
+  PERMISSIONS,
+} from '@/lib/auth/permissions';
 import { createAndRouteOrder } from '@/lib/domain/orders';
 import { registerPropertyCustomer } from '@/lib/domain/customers';
 import { LocationType } from '@/lib/domain/folios';
@@ -72,11 +77,44 @@ export async function POST(req: NextRequest) {
         continue;
       }
 
+      const isCompanyWide =
+        isCompanyWideManagementRole(session) || isCentralAccountingAuthority(session);
+
+      const validateSyncBranch = async (candidateBranchId: string) => {
+        if (!candidateBranchId) {
+          throw new DomainError('A valid branch is required for offline sync.', 400);
+        }
+        const br = (await db
+          .prepare(`SELECT id, business_id, is_active FROM branches WHERE id = ?`)
+          .get(candidateBranchId)) as { id: string; business_id: string; is_active: number } | undefined;
+        if (!br) {
+          throw new DomainError('Branch not found for offline sync.', 404);
+        }
+        await assertSameBusinessOrAlert(session, String(br.business_id), `offline sync ${item.type} branch`);
+        if (Number(br.is_active) !== 1) {
+          throw new DomainError('Target branch is inactive.', 400);
+        }
+        if (!isCompanyWide && (!session.branchId || candidateBranchId !== session.branchId)) {
+          throw new DomainError('Cross-branch offline sync is prohibited.', 403, 'FORBIDDEN_BRANCH');
+        }
+      };
+
       try {
         if (item.type === 'pos_order' || item.type === 'customer_bill') {
           requirePermission(session, item.type === 'customer_bill' ? PERMISSIONS.BILLING_ADD_CHARGE : PERMISSIONS.POS_ORDERS_MANAGE);
           const payload = item.payload;
           const branchId = String(payload.branchId || session.branchId || '');
+          await validateSyncBranch(branchId);
+          if (payload.folioId) {
+            const folioRow = (await db
+              .prepare(`SELECT id, business_id, branch_id FROM customer_folios WHERE id = ?`)
+              .get(String(payload.folioId))) as { id: string; business_id: string; branch_id: string } | undefined;
+            if (!folioRow) throw new DomainError('Folio not found for offline sync.', 404);
+            await assertSameBusinessOrAlert(session, String(folioRow.business_id), 'offline sync folio');
+            if (String(folioRow.branch_id) !== branchId) {
+              throw new DomainError('Target folio belongs to another branch.', 403, 'FORBIDDEN_BRANCH');
+            }
+          }
           const discountAmount = Number(payload.discountAmount || 0);
           const isDiscountAuth = hasPermission(session, PERMISSIONS.POS_DISCOUNT_APPLY);
           const rawPayments = Array.isArray(payload.payments)
@@ -92,7 +130,7 @@ export async function POST(req: NextRequest) {
             requirePermission(session, PERMISSIONS.POS_PAYMENTS_COLLECT);
           }
 
-          const res = await withTransaction(async (tx) => {
+          const res = await withTenantTransaction(session.businessId, async (tx) => {
             let customerId = payload.customerId ? String(payload.customerId) : null;
             let customerName = String(payload.customerName || 'Offline Walk-in');
             const customerPhone = String(payload.customerPhone || '');
@@ -174,6 +212,8 @@ export async function POST(req: NextRequest) {
         } else if (item.type === 'walk_in_reservation') {
           requirePermission(session, PERMISSIONS.RESERVATIONS_MANAGE);
           const p = item.payload;
+          const resBranchId = String(p.branchId || session.branchId || '');
+          await validateSyncBranch(resBranchId);
           const rawMethod = String(p.paymentMethod || 'cash');
           const resDeposit = REQUIRES_ONLINE_VERIFICATION_METHODS.has(rawMethod) ? 0 : Number(p.depositAmount || 0);
           const res = await withTenantTransaction(session.businessId, async (tx) => {
@@ -235,17 +275,21 @@ export async function POST(req: NextRequest) {
           requirePermission(session, PERMISSIONS.INVENTORY_WASTAGE);
           const p = item.payload;
           const product = (await db
-            .prepare(`SELECT id, branch_id, department_id FROM products WHERE id = ? AND business_id = ?`)
-            .get(String(p.productId || ''), session.businessId)) as
-            | { id: string; branch_id: string; department_id: string }
+            .prepare(`SELECT id, business_id, branch_id, department_id FROM products WHERE id = ?`)
+            .get(String(p.productId || ''))) as
+            | { id: string; business_id: string; branch_id: string; department_id: string }
             | undefined;
 
           if (!product) {
             throw new DomainError('Product not found for offline stock entry', 404);
           }
+          await assertSameBusinessOrAlert(session, String(product.business_id), 'offline stock wastage product');
+          if (!isCompanyWide && (!session.branchId || String(product.branch_id) !== session.branchId)) {
+            throw new DomainError('Cross-branch offline stock adjustment is prohibited.', 403, 'FORBIDDEN_BRANCH');
+          }
           await assertDepartmentAccessOrAlert(session, product.department_id, 'offline stock wastage sync');
 
-          const movRes = await withTransaction(async (tx) => {
+          const movRes = await withTenantTransaction(session.businessId, async (tx) => {
             const shift = await getOrCreateOpenShift(tx, {
               businessId: session.businessId,
               branchId: product.branch_id,

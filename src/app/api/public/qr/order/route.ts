@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTransaction } from '@/lib/db/client';
+import { getDb, withTenantTransaction } from '@/lib/db/client';
 import { getCurrentSession } from '@/lib/auth/session';
 import { createAndRouteOrder } from '@/lib/domain/orders';
 import { initializePaymentWithProvider } from '@/lib/payments/providers';
@@ -63,15 +63,14 @@ export async function POST(req: NextRequest) {
     const isOnlineGateway = paymentMethod === 'paystack' || paymentMethod === 'online';
     const gatewayProvider = 'paystack';
     const gatewayRef = isOnlineGateway ? generateRef('GW') : '';
-    // Online gateways (Paystack) must NEVER mark an order PAID before verified gateway settlement
-    const payNow = body.payNow === true && paymentMethod !== 'cash' && !isOnlineGateway;
 
     const biz = (await db.prepare(`SELECT currency FROM businesses WHERE id = ?`).get(targetRow.business_id)) as {
       currency: string;
     };
 
-    const result = await withTransaction(async (tx) => {
-      const created = await createAndRouteOrder(tx, {
+    // Public QR orders ALWAYS begin unpaid/pending; settlement requires verified Paystack payment or authorized staff confirmation.
+    const result = await withTenantTransaction(targetRow.business_id, async (tx) => {
+      return createAndRouteOrder(tx, {
         businessId: targetRow!.business_id,
         branchId: targetRow!.branch_id,
         customerId: session?.customerId ?? null,
@@ -91,38 +90,6 @@ export async function POST(req: NextRequest) {
         createdByName: guestName,
         clientTxId: body.clientTxId || null,
       });
-
-      if (payNow && created.totalAmount > 0 && created.departmentOrders[0]) {
-        const firstDept = created.departmentOrders[0];
-        const shiftRow = (await tx
-          .prepare(`SELECT shift_id FROM department_orders WHERE id = ?`)
-          .get(firstDept.id)) as { shift_id: string };
-
-        await tx
-          .prepare(`UPDATE orders SET amount_paid = ?, payment_status = 'paid' WHERE id = ?`)
-          .run(created.totalAmount, created.orderId);
-        await tx
-          .prepare(
-            `INSERT INTO payments
-             (id, payment_ref, business_id, branch_id, department_id, shift_id, order_id, payment_method, payment_type, amount, status, recorded_by_user_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'payment', ?, 'completed', ?)`
-          )
-          .run(
-            `pay_${crypto.randomUUID()}`,
-            generateRef('PAY'),
-            targetRow!.business_id,
-            targetRow!.branch_id,
-            firstDept.departmentId,
-            shiftRow.shift_id,
-            created.orderId,
-            paymentMethod,
-            created.totalAmount,
-            session?.userId ?? null
-          );
-        created.amountPaid = created.totalAmount;
-      }
-
-      return created;
     });
 
     const appBase = (process.env.NEXT_PUBLIC_APP_URL || '').trim().replace(/\/$/, '') || req.nextUrl.origin;
@@ -144,6 +111,19 @@ export async function POST(req: NextRequest) {
       callbackUrl: `${appBase}/qr/${encodeURIComponent(qrToken)}?gatewayRef=${encodeURIComponent(effectiveRef)}`,
       requestedMode: body.requestedMode === 'live' ? 'live' : undefined,
     });
+
+    if (
+      isOnlineGateway &&
+      !('deduplicated' in result && result.deduplicated) &&
+      paymentGateway.reference &&
+      paymentGateway.reference !== gatewayRef
+    ) {
+      await withTenantTransaction(targetRow.business_id, (tx) =>
+        tx
+          .prepare(`UPDATE orders SET gateway_ref = ? WHERE id = ? AND business_id = ? AND payment_status != 'paid'`)
+          .run(paymentGateway.reference, result.orderId, targetRow.business_id)
+      );
+    }
 
     return NextResponse.json(
       {

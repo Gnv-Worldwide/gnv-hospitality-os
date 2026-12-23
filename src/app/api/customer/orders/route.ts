@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTransaction } from '@/lib/db/client';
+import { getDb, withTenantTransaction } from '@/lib/db/client';
 import { requireSession } from '@/lib/auth/session';
 import { createAndRouteOrder } from '@/lib/domain/orders';
 import { calculateDeliveryQuote } from '@/lib/domain/delivery';
@@ -300,7 +300,7 @@ export async function POST(req: NextRequest) {
       .prepare(`SELECT full_name, phone FROM customers WHERE id = ?`)
       .get(session.customerId)) as { full_name: string; phone: string } | undefined;
 
-    const result = await withTransaction((tx) =>
+    const result = await withTenantTransaction(businessId, (tx) =>
       createAndRouteOrder(tx, {
         businessId,
         branchId,
@@ -349,6 +349,19 @@ export async function POST(req: NextRequest) {
       callbackUrl: `${appBase}/customer?tab=orders&gatewayRef=${encodeURIComponent(effectiveRef)}&orderId=${encodeURIComponent(result.orderId)}`,
       requestedMode: body.requestedMode === 'live' ? 'live' : undefined,
     });
+
+    if (
+      isOnlineGateway &&
+      !('deduplicated' in result && result.deduplicated) &&
+      paymentGateway.reference &&
+      paymentGateway.reference !== gatewayRef
+    ) {
+      await withTenantTransaction(businessId, (tx) =>
+        tx
+          .prepare(`UPDATE orders SET gateway_ref = ? WHERE id = ? AND business_id = ? AND payment_status != 'paid'`)
+          .run(paymentGateway.reference, result.orderId, businessId)
+      );
+    }
 
     await sendOrderConfirmationEmail({
       to: session.email,

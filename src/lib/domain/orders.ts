@@ -1,6 +1,6 @@
 import type { DbClient } from '@/lib/db/client';
 import { newId } from '@/lib/db/client';
-import { DomainError, generateRef, roundMoney } from '@/lib/utils/format';
+import { DomainError, generateRef, roundMoney, safeJsonParse } from '@/lib/utils/format';
 import { createNotification, notifyDepartmentStaff, notifyManagement, recordAuditLog } from './audit';
 import { deductInventoryForSaleItem, ProductRow } from './inventory';
 import { evaluateMenuForBusiness } from '@/lib/menu/scheduler';
@@ -884,18 +884,92 @@ export async function processOrderPaymentOrRefund(
     actorUserId: string;
     actorName: string;
     notes?: string;
+    clientTxId?: string | null;
   }
-): Promise<{ paymentRef: string; newAmountPaid: number; paymentStatus: string }> {
-  if (params.amount <= 0) {
+): Promise<{ paymentRef: string; newAmountPaid: number; paymentStatus: string; deduplicated?: boolean }> {
+  const reqAmount = roundMoney(params.amount);
+  if (!Number.isFinite(reqAmount) || reqAmount <= 0) {
     throw new DomainError('Amount must be greater than zero', 400);
   }
 
+  if (params.clientTxId) {
+    const existingSync = (await db
+      .prepare(
+        `SELECT server_entity_id, entity_type, response_json
+         FROM sync_receipts
+         WHERE business_id = ? AND client_tx_id = ?`
+      )
+      .get(params.businessId, params.clientTxId)) as
+      | { server_entity_id: string; entity_type: string; response_json: string }
+      | undefined;
+    if (existingSync) {
+      const prev = safeJsonParse<Record<string, unknown>>(existingSync.response_json, {});
+      if (existingSync.server_entity_id !== params.orderId) {
+        throw new DomainError(
+          'Idempotency key collision: transaction already recorded for another order.',
+          409,
+          'IDEMPOTENCY_COLLISION'
+        );
+      }
+      if (
+        typeof prev.requestedAmount === 'number' &&
+        Math.abs(Number(prev.requestedAmount) - reqAmount) > 0.01
+      ) {
+        throw new DomainError(
+          'Idempotency key collision: payment amount mismatch for existing transaction.',
+          409,
+          'IDEMPOTENCY_AMOUNT_MISMATCH'
+        );
+      }
+      return {
+        paymentRef: String(prev.paymentRef || ''),
+        newAmountPaid: Number(prev.newAmountPaid || 0),
+        paymentStatus: String(prev.paymentStatus || 'paid'),
+        deduplicated: true,
+      };
+    }
+  }
+
+  const lockSuffix = db.dialect === 'postgres' ? ' FOR UPDATE' : '';
   const order = (await db
-    .prepare(`SELECT * FROM orders WHERE id = ? AND business_id = ?`)
+    .prepare(`SELECT * FROM orders WHERE id = ? AND business_id = ?${lockSuffix}`)
     .get(params.orderId, params.businessId)) as Record<string, unknown> | undefined;
 
   if (!order) {
     throw new DomainError('Order not found', 404);
+  }
+  const orderStatus = String(order.status || '');
+  if (params.paymentType === 'payment' && (orderStatus === 'cancelled' || orderStatus === 'rejected')) {
+    throw new DomainError(`Cannot collect payment on a ${orderStatus} order.`, 409, 'ORDER_NOT_PAYABLE');
+  }
+
+  const totalAmount = roundMoney(Number(order.total_amount || 0));
+  const currentPaid = roundMoney(Number(order.amount_paid || 0));
+  const remainingBalance = roundMoney(Math.max(0, totalAmount - currentPaid));
+
+  if (params.paymentType === 'payment') {
+    if (String(order.payment_status) === 'paid' || remainingBalance <= 0.01) {
+      throw new DomainError(
+        'This order is already fully PAID. Duplicate collection blocked.',
+        409,
+        'ALREADY_PAID'
+      );
+    }
+    if (reqAmount > remainingBalance + 0.01) {
+      throw new DomainError(
+        `Payment (${reqAmount}) exceeds outstanding order balance (${remainingBalance}).`,
+        400,
+        'OVERPAYMENT_BLOCKED'
+      );
+    }
+  } else {
+    if (reqAmount > currentPaid + 0.01) {
+      throw new DomainError(
+        `Refund (${reqAmount}) cannot exceed total paid on this order (${currentPaid}).`,
+        400,
+        'REFUND_EXCEEDS_PAID'
+      );
+    }
   }
 
   const shift = await getOrCreateOpenShift(db, {
@@ -906,16 +980,39 @@ export async function processOrderPaymentOrRefund(
   });
 
   const paymentRef = generateRef(params.paymentType === 'refund' ? 'RFD' : 'PAY');
-  const signedAmount = params.paymentType === 'refund' ? -roundMoney(params.amount) : roundMoney(params.amount);
+  const signedAmount = params.paymentType === 'refund' ? -reqAmount : reqAmount;
   const cashierSessionId = await findOpenCashierSessionId(db, params.businessId, params.actorUserId, params.departmentId);
   const orderFolioId = order.folio_id ? String(order.folio_id) : null;
   const receiptNum = generateRef('RCP');
 
+  const newAmountPaid = roundMoney(Math.max(0, currentPaid + signedAmount));
+  const paymentStatus =
+    params.paymentType === 'refund' && newAmountPaid <= 0.01
+      ? 'refunded'
+      : newAmountPaid + 0.01 >= totalAmount
+        ? 'paid'
+        : newAmountPaid > 0
+          ? 'partial'
+          : 'unpaid';
+
+  // Conditional atomic update guards against concurrent settlement/refund races across both SQLite & PostgreSQL
+  const updRes = await db
+    .prepare(
+      `UPDATE orders
+       SET amount_paid = ?, payment_status = ?, updated_at = datetime('now')
+       WHERE id = ? AND business_id = ? AND ABS(COALESCE(amount_paid, 0) - ?) < 0.01`
+    )
+    .run(newAmountPaid, paymentStatus, params.orderId, params.businessId, currentPaid);
+
+  if (Number(updRes.changes || 0) === 0) {
+    throw new DomainError('Concurrent order payment conflict detected; please refresh and retry.', 409, 'CONCURRENT_PAYMENT_CONFLICT');
+  }
+
   await db
     .prepare(
       `INSERT INTO payments
-       (id, payment_ref, business_id, branch_id, department_id, shift_id, order_id, folio_id, receipt_number, payment_method, payment_type, amount, status, notes, recorded_by_user_id, recorded_by_name, cashier_session_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?)`
+       (id, payment_ref, business_id, branch_id, department_id, shift_id, order_id, folio_id, receipt_number, payment_method, payment_type, amount, status, notes, recorded_by_user_id, recorded_by_name, cashier_session_id, client_tx_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?)`
     )
     .run(
       newId('pay'),
@@ -933,23 +1030,9 @@ export async function processOrderPaymentOrRefund(
       params.notes ?? '',
       params.actorUserId,
       params.actorName,
-      cashierSessionId
+      cashierSessionId,
+      params.clientTxId ?? null
     );
-
-  const newAmountPaid = roundMoney(Math.max(0, Number(order.amount_paid) + signedAmount));
-  const totalAmount = Number(order.total_amount);
-  const paymentStatus =
-    params.paymentType === 'refund' && newAmountPaid === 0
-      ? 'refunded'
-      : newAmountPaid + 0.01 >= totalAmount
-        ? 'paid'
-        : newAmountPaid > 0
-          ? 'partial'
-          : 'unpaid';
-
-  await db
-    .prepare(`UPDATE orders SET amount_paid = ?, payment_status = ?, updated_at = datetime('now') WHERE id = ?`)
-    .run(newAmountPaid, paymentStatus, params.orderId);
 
   if (orderFolioId) {
     const chgs = (await db
@@ -1010,6 +1093,22 @@ export async function processOrderPaymentOrRefund(
     previousValue: { amountPaid: order.amount_paid, paymentStatus: order.payment_status },
     newValue: { amountPaid: newAmountPaid, paymentStatus, paymentRef },
   });
+
+  if (params.clientTxId) {
+    await db
+      .prepare(
+        `INSERT INTO sync_receipts (id, business_id, client_tx_id, entity_type, server_entity_id, response_json)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        newId('syn'),
+        params.businessId,
+        params.clientTxId,
+        params.paymentType === 'refund' ? 'order_refund' : 'order_payment',
+        params.orderId,
+        JSON.stringify({ paymentRef, newAmountPaid, paymentStatus, requestedAmount: reqAmount })
+      );
+  }
 
   return { paymentRef, newAmountPaid, paymentStatus };
 }

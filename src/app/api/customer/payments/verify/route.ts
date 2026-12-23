@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTenantTransaction } from '@/lib/db/client';
+import { getDb, newId, nowIso, withTenantTransaction } from '@/lib/db/client';
 import { requireSession } from '@/lib/auth/session';
 import { verifyPaymentWithProvider } from '@/lib/payments/providers';
 import { applyPaymentToFolio } from '@/lib/domain/folios';
 import { createNotification, recordAuditLog } from '@/lib/domain/audit';
 import { sendPaymentConfirmationEmail } from '@/lib/email/transactional-notices';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, safeJsonParse } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
   try {
@@ -24,12 +24,16 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
-    const provider = rawProvider as 'paystack' | 'online';
+    const provider = 'paystack' as const;
     const gatewayRef = String(body.gatewayRef || '').trim();
-    const confirmSandbox = Boolean(body.confirmSandbox);
+    const allowSandboxFlags = process.env.NODE_ENV !== 'production';
+    const confirmSandbox = allowSandboxFlags && Boolean(body.confirmSandbox);
 
     if ((!orderId && !reservationId) || !gatewayRef) {
       return NextResponse.json({ error: 'orderId or reservationId and gatewayRef are required' }, { status: 400 });
+    }
+    if (orderId && reservationId) {
+      return NextResponse.json({ error: 'Specify either orderId or reservationId, not both.' }, { status: 400 });
     }
 
     const db = await getDb();
@@ -37,6 +41,7 @@ export async function POST(req: NextRequest) {
     let folioId = '';
     let expectedAmount = 0;
     let entityRef = '';
+    let storedGatewayRef = '';
     let folioChargeId: string | null = null;
 
     if (orderId) {
@@ -58,6 +63,7 @@ export async function POST(req: NextRequest) {
       }
       businessId = String(ord.business_id);
       folioId = String(ord.folio_id || '');
+      storedGatewayRef = String(ord.gateway_ref || '').trim();
       expectedAmount = Math.max(0, Number(ord.total_amount) - Number(ord.amount_paid || 0));
       entityRef = String(ord.order_ref);
     } else if (reservationId) {
@@ -79,12 +85,119 @@ export async function POST(req: NextRequest) {
       }
       businessId = String(resv.business_id);
       folioId = String(resv.folio_id || '');
+      storedGatewayRef = String(resv.gateway_ref || '').trim();
       expectedAmount = Number(resv.balance_due);
       entityRef = String(resv.booking_ref);
       const resCharge = (await db
         .prepare(`SELECT id FROM folio_charges WHERE folio_id = ? AND source_type = 'reservation' AND source_id = ? LIMIT 1`)
         .get(folioId, reservationId)) as { id: string } | undefined;
       folioChargeId = resCharge?.id || null;
+    }
+
+    // F-01A: Enforce strict gateway reference binding to this exact order/reservation and business
+    const matchingVa = (await db
+      .prepare(
+        `SELECT id FROM virtual_payment_accounts
+         WHERE transaction_ref = ? AND business_id = ?
+           AND ((CAST(? AS TEXT) IS NOT NULL AND order_id = ?) OR (CAST(? AS TEXT) IS NOT NULL AND reservation_id = ?))
+         LIMIT 1`
+      )
+      .get(gatewayRef, businessId, orderId, orderId, reservationId, reservationId)) as { id: string } | undefined;
+
+    if (storedGatewayRef) {
+      if (storedGatewayRef !== gatewayRef && !matchingVa) {
+        return NextResponse.json(
+          { error: 'Gateway reference does not match the transaction initialized for this record.' },
+          { status: 403 }
+        );
+      }
+    } else if (!matchingVa) {
+      return NextResponse.json(
+        { error: 'No online gateway reference is initialized for this order or reservation.' },
+        { status: 400 }
+      );
+    }
+
+    // Reject reference reuse across any other order, reservation, virtual account, payment, or subscription
+    const foreignOrder = (await db
+      .prepare(
+        `SELECT id, business_id FROM orders
+         WHERE (gateway_ref = ? OR order_ref = ?) AND (id != ? OR business_id != ?)
+         LIMIT 1`
+      )
+      .get(gatewayRef, gatewayRef, orderId || '', businessId)) as { id: string; business_id: string } | undefined;
+    if (foreignOrder) {
+      return NextResponse.json(
+        { error: 'Gateway reference belongs to another order and cannot be reused.' },
+        { status: 409 }
+      );
+    }
+
+    const foreignResv = (await db
+      .prepare(
+        `SELECT id, business_id FROM reservations
+         WHERE (gateway_ref = ? OR booking_ref = ?) AND (id != ? OR business_id != ?)
+         LIMIT 1`
+      )
+      .get(gatewayRef, gatewayRef, reservationId || '', businessId)) as { id: string; business_id: string } | undefined;
+    if (foreignResv) {
+      return NextResponse.json(
+        { error: 'Gateway reference belongs to another reservation and cannot be reused.' },
+        { status: 409 }
+      );
+    }
+
+    const foreignSub = await db
+      .prepare(`SELECT id FROM subscription_payments WHERE payment_ref = ? LIMIT 1`)
+      .get(gatewayRef);
+    if (foreignSub) {
+      return NextResponse.json(
+        { error: 'Gateway reference belongs to a platform subscription and cannot settle customer orders.' },
+        { status: 403 }
+      );
+    }
+
+    // F-01B: Unified idempotency pre-check across both verify route and webhook settlement
+    const canonicalSyncKey = `gw-${provider}-${gatewayRef}`;
+    const settlementEventKey = `bus_cust:${provider}:${gatewayRef}`;
+
+    const existingEvent = (await db
+      .prepare(`SELECT business_id, payload_json FROM payment_webhook_events WHERE event_key = ? LIMIT 1`)
+      .get(settlementEventKey)) as { business_id: string | null; payload_json: string } | undefined;
+    if (existingEvent) {
+      const evMeta = safeJsonParse<Record<string, unknown>>(existingEvent.payload_json, {});
+      const evData = (evMeta.data || evMeta) as Record<string, unknown>;
+      const evSubMeta = (evData.metadata || evMeta) as Record<string, unknown>;
+      const evFolioId = String(evSubMeta.folioId || evMeta.folioId || '');
+      if (
+        (existingEvent.business_id && existingEvent.business_id !== businessId) ||
+        (evFolioId && folioId && evFolioId !== folioId)
+      ) {
+        return NextResponse.json(
+          { error: 'Idempotency collision: gateway reference already belongs to another folio or business.' },
+          { status: 409 }
+        );
+      }
+      const existingSync = (await db
+        .prepare(`SELECT server_entity_id, response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`)
+        .get(businessId, canonicalSyncKey)) as { server_entity_id: string; response_json: string } | undefined;
+      if (existingSync) {
+        if (existingSync.server_entity_id !== folioId) {
+          return NextResponse.json(
+            { error: 'Idempotency collision: gateway reference already settled a different folio.' },
+            { status: 409 }
+          );
+        }
+        const prev = safeJsonParse<Record<string, unknown>>(existingSync.response_json, {});
+        return NextResponse.json({
+          verified: true,
+          deduplicated: true,
+          transactionStatus: 'successful',
+          providerRef: gatewayRef,
+          entityRef,
+          ...prev,
+        });
+      }
     }
 
     const biz = (await db
@@ -102,8 +215,14 @@ export async function POST(req: NextRequest) {
       reference: gatewayRef,
       expectedAmount,
       expectedCurrency: biz?.currency || 'NGN',
+      expectedMetadata: {
+        scope: 'business_customer',
+        businessId,
+        orderId,
+        reservationId,
+      },
       confirmSandbox,
-      simulatedSuccess: body.simulatedSuccess,
+      simulatedSuccess: allowSandboxFlags ? body.simulatedSuccess : undefined,
       requestedMode: body.requestedMode === 'live' ? 'live' : undefined,
     });
 
@@ -138,6 +257,24 @@ export async function POST(req: NextRequest) {
     const paymentMethod = 'paystack';
 
     const settled = await withTenantTransaction(businessId, async (tx) => {
+      const txEvent = (await tx
+        .prepare(`SELECT business_id, payload_json FROM payment_webhook_events WHERE event_key = ? LIMIT 1`)
+        .get(settlementEventKey)) as { business_id: string | null; payload_json: string } | undefined;
+      if (txEvent) {
+        if (txEvent.business_id && txEvent.business_id !== businessId) {
+          throw new Error('Idempotency collision across businesses.');
+        }
+        const txSync = (await tx
+          .prepare(`SELECT server_entity_id, response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`)
+          .get(businessId, canonicalSyncKey)) as { server_entity_id: string; response_json: string } | undefined;
+        if (txSync) {
+          if (txSync.server_entity_id !== folioId) {
+            return { collisionError: true as const };
+          }
+          return { ...safeJsonParse<Record<string, unknown>>(txSync.response_json, {}), deduplicated: true as const };
+        }
+      }
+
       let targetChargeId = folioChargeId;
       if (!targetChargeId && orderId) {
         const ordCharge = (await tx
@@ -159,53 +296,94 @@ export async function POST(req: NextRequest) {
         actorUserId: session.userId,
         actorName: session.fullName,
         notes: `Verified online payment (${verification.providerRef}) for ${entityRef}`,
-        clientTxId: `verify-${verification.providerRef}`,
+        clientTxId: canonicalSyncKey,
       });
+
+      const dupEventCheck = await tx
+        .prepare(`SELECT id FROM payment_webhook_events WHERE event_key = ?`)
+        .get(settlementEventKey);
+      if (!dupEventCheck) {
+        await tx
+          .prepare(
+            `INSERT INTO payment_webhook_events (id, scope, provider, event_key, business_id, status, payload_json, processed_at)
+             VALUES (?, 'business_customer', ?, ?, ?, 'processed', ?, ?)`
+          )
+          .run(
+            newId('whe'),
+            provider,
+            settlementEventKey,
+            businessId,
+            JSON.stringify({
+              source: 'customer_verify',
+              businessId,
+              folioId,
+              orderId,
+              reservationId,
+              gatewayRef,
+              providerRef: verification.providerRef,
+              amount: applied.amountCollected,
+              receiptNumber: applied.receiptNumber,
+            }),
+            nowIso()
+          );
+      }
 
       if (orderId) {
         await tx
-          .prepare(`UPDATE orders SET gateway_ref = ?, gateway_provider = ?, updated_at = datetime('now') WHERE id = ? AND business_id = ?`)
-          .run(verification.providerRef, paymentMethod, orderId, businessId);
+          .prepare(`UPDATE orders SET gateway_ref = COALESCE(NULLIF(gateway_ref, ''), ?), gateway_provider = ?, updated_at = datetime('now') WHERE id = ? AND business_id = ?`)
+          .run(gatewayRef, paymentMethod, orderId, businessId);
       }
       if (reservationId) {
         await tx
-          .prepare(`UPDATE reservations SET gateway_ref = ?, updated_at = datetime('now') WHERE id = ? AND business_id = ?`)
-          .run(verification.providerRef, reservationId, businessId);
+          .prepare(`UPDATE reservations SET gateway_ref = COALESCE(NULLIF(gateway_ref, ''), ?), updated_at = datetime('now') WHERE id = ? AND business_id = ?`)
+          .run(gatewayRef, reservationId, businessId);
       }
 
-      await createNotification(tx, {
-        businessId,
-        recipientUserId: session.userId,
-        recipientRole: 'customer',
-        category: 'payment_confirmed',
-        title: `Payment Confirmed: ${entityRef}`,
-        message: `Verified ${paymentMethod.toUpperCase()} payment of ${expectedAmount} (Receipt ${applied.receiptNumber}).`,
-        linkUrl: orderId ? '/customer?tab=orders' : '/customer?tab=bookings',
-      });
+      if (!('deduplicated' in applied && applied.deduplicated)) {
+        await createNotification(tx, {
+          businessId,
+          recipientUserId: session.userId,
+          recipientRole: 'customer',
+          category: 'payment_confirmed',
+          title: `Payment Confirmed: ${entityRef}`,
+          message: `Verified ${paymentMethod.toUpperCase()} payment of ${expectedAmount} (Receipt ${applied.receiptNumber}).`,
+          linkUrl: orderId ? '/customer?tab=orders' : '/customer?tab=bookings',
+        });
+      }
 
       return applied;
     });
 
-    await sendPaymentConfirmationEmail({
-      to: session.email,
-      customerName: session.fullName,
-      businessName: biz?.name || 'HOSPITALITY OS Partner',
-      businessEmail: biz?.business_email || undefined,
-      entityRef,
-      receiptNumber: settled.receiptNumber,
-      amountPaid: expectedAmount,
-      currency: biz?.currency || 'NGN',
-      paymentMethod,
-    });
+    if ('collisionError' in settled && settled.collisionError) {
+      return NextResponse.json(
+        { error: 'Idempotency collision: gateway reference already settled a different folio.' },
+        { status: 409 }
+      );
+    }
+
+    if (!('deduplicated' in settled && settled.deduplicated)) {
+      await sendPaymentConfirmationEmail({
+        to: session.email,
+        customerName: session.fullName,
+        businessName: biz?.name || 'HOSPITALITY OS Partner',
+        businessEmail: biz?.business_email || undefined,
+        entityRef,
+        receiptNumber: String((settled as { receiptNumber?: string }).receiptNumber || ''),
+        amountPaid: expectedAmount,
+        currency: biz?.currency || 'NGN',
+        paymentMethod,
+      });
+    }
 
     return NextResponse.json({
       verified: true,
       transactionStatus: verification.status,
       mode: verification.mode,
       providerRef: verification.providerRef,
-      receiptNumber: settled.receiptNumber,
-      balanceDue: settled.balanceDue,
-      status: settled.status,
+      receiptNumber: (settled as { receiptNumber?: string }).receiptNumber,
+      balanceDue: (settled as { balanceDue?: number }).balanceDue,
+      status: (settled as { status?: string }).status,
+      deduplicated: Boolean((settled as { deduplicated?: boolean }).deduplicated),
       entityRef,
     });
   } catch (err) {

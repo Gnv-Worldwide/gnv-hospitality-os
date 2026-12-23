@@ -251,8 +251,14 @@ export default function StaffPortalPage() {
 
     const qs = selectedDeptId ? `?departmentId=${encodeURIComponent(selectedDeptId)}` : '';
     const es = new EventSource(`/api/staff/orders/stream${qs}`);
+    let hasConnectedOnce = false;
     es.addEventListener('connected', () => {
+      const isReconnect = hasConnectedOnce;
+      hasConnectedOnce = true;
       sseOpen = true;
+      if (isReconnect) {
+        scheduleRefresh();
+      }
     });
     es.addEventListener('department_event', () => {
       scheduleRefresh();

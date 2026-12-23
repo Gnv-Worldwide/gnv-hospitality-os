@@ -1,10 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTransaction } from '@/lib/db/client';
+import { getDb, withTenantTransaction } from '@/lib/db/client';
 import {
   assertDepartmentAccessOrAlert,
+  assertSameBusinessOrAlert,
   requireSession,
   requireTenantStaffSession,
 } from '@/lib/auth/session';
+import {
+  isCentralAccountingAuthority,
+  isCompanyWideManagementRole,
+} from '@/lib/auth/permissions';
 import {
   closeCashierSession,
   computeCashierDrawerMetrics,
@@ -24,29 +29,45 @@ export async function GET(req: NextRequest) {
     if (!departmentId) {
       return NextResponse.json({ error: 'Department ID required' }, { status: 400 });
     }
-    await assertDepartmentAccessOrAlert(session, departmentId, 'view cashier drawer');
 
     const db = await getDb();
-    const openRow = (await db
-      .prepare(
-        `SELECT * FROM cashier_sessions
-         WHERE business_id = ? AND department_id = ? AND cashier_user_id = ? AND status = 'open'
-         ORDER BY opened_at DESC LIMIT 1`
-      )
-      .get(session.businessId, departmentId, session.userId)) as Record<string, unknown> | undefined;
+    const dept = (await db
+      .prepare(`SELECT id, business_id, branch_id FROM departments WHERE id = ?`)
+      .get(departmentId)) as { id: string; business_id: string; branch_id: string } | undefined;
+    if (!dept) {
+      return NextResponse.json({ error: 'Department not found' }, { status: 404 });
+    }
+    await assertSameBusinessOrAlert(session, String(dept.business_id), 'view cashier drawer');
+    const isCompanyWide = isCompanyWideManagementRole(session) || isCentralAccountingAuthority(session);
+    if (!isCompanyWide && (!session.branchId || String(dept.branch_id) !== session.branchId)) {
+      return NextResponse.json({ error: 'Cross-branch cashier access is prohibited.' }, { status: 403 });
+    }
+    await assertDepartmentAccessOrAlert(session, departmentId, 'view cashier drawer');
 
-    const historyRows = (await db
-      .prepare(
-        `SELECT * FROM cashier_sessions
-         WHERE business_id = ? AND department_id = ? AND cashier_user_id = ?
-         ORDER BY opened_at DESC LIMIT 20`
-      )
-      .all(session.businessId, departmentId, session.userId)) as Array<Record<string, unknown>>;
+    const result = await withTenantTransaction(session.businessId, async (tx) => {
+      const openRow = (await tx
+        .prepare(
+          `SELECT * FROM cashier_sessions
+           WHERE business_id = ? AND department_id = ? AND cashier_user_id = ? AND status = 'open'
+           ORDER BY opened_at DESC LIMIT 1`
+        )
+        .get(session.businessId, departmentId, session.userId)) as Record<string, unknown> | undefined;
 
-    return NextResponse.json({
-      activeDrawer: openRow ? await computeCashierDrawerMetrics(db, openRow) : null,
-      history: await Promise.all(historyRows.map((r) => computeCashierDrawerMetrics(db, r))),
+      const historyRows = (await tx
+        .prepare(
+          `SELECT * FROM cashier_sessions
+           WHERE business_id = ? AND department_id = ? AND cashier_user_id = ?
+           ORDER BY opened_at DESC LIMIT 20`
+        )
+        .all(session.businessId, departmentId, session.userId)) as Array<Record<string, unknown>>;
+
+      return {
+        activeDrawer: openRow ? await computeCashierDrawerMetrics(tx, openRow) : null,
+        history: await Promise.all(historyRows.map((r) => computeCashierDrawerMetrics(tx, r))),
+      };
     });
+
+    return NextResponse.json(result);
   } catch (err) {
     return handleApiError(err);
   }
@@ -63,19 +84,24 @@ export async function POST(req: NextRequest) {
     if (!departmentId) {
       return NextResponse.json({ error: 'Department ID required' }, { status: 400 });
     }
-    await assertDepartmentAccessOrAlert(session, departmentId, `cashier drawer ${action}`);
 
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
     const dept = (await db
-      .prepare(`SELECT id, branch_id FROM departments WHERE id = ? AND business_id = ?`)
-      .get(departmentId, session.businessId)) as { id: string; branch_id: string } | undefined;
+      .prepare(`SELECT id, business_id, branch_id FROM departments WHERE id = ?`)
+      .get(departmentId)) as { id: string; business_id: string; branch_id: string } | undefined;
     if (!dept) {
       return NextResponse.json({ error: 'Department not found' }, { status: 404 });
     }
+    await assertSameBusinessOrAlert(session, String(dept.business_id), `cashier drawer ${action}`);
+    const isCompanyWide = isCompanyWideManagementRole(session) || isCentralAccountingAuthority(session);
+    if (!isCompanyWide && (!session.branchId || String(dept.branch_id) !== session.branchId)) {
+      return NextResponse.json({ error: 'Cross-branch cashier operation is prohibited.' }, { status: 403 });
+    }
+    await assertDepartmentAccessOrAlert(session, departmentId, `cashier drawer ${action}`);
 
     if (action === 'open') {
-      const result = await withTransaction((tx) =>
+      const result = await withTenantTransaction(session.businessId, (tx) =>
         openCashierSession(tx, {
           businessId: session.businessId,
           branchId: dept.branch_id,
@@ -89,7 +115,7 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === 'expense') {
-      const expId = await withTransaction((tx) =>
+      const expId = await withTenantTransaction(session.businessId, (tx) =>
         recordCashierDrawerExpense(tx, {
           businessId: session.businessId,
           branchId: dept.branch_id,
@@ -106,7 +132,7 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === 'close') {
-      const closed = await withTransaction((tx) =>
+      const closed = await withTenantTransaction(session.businessId, (tx) =>
         closeCashierSession(tx, {
           businessId: session.businessId,
           cashierSessionId: String(body.cashierSessionId || ''),

@@ -54,15 +54,33 @@ export interface GatewayVerifyResult {
   providerRef: string;
   amount: number;
   currency?: string;
+  metadata?: Record<string, unknown>;
   message: string;
+}
+
+export interface ExpectedVerificationMetadata {
+  scope?: PaymentOwnershipScope;
+  businessId?: string;
+  orderId?: string | null;
+  reservationId?: string | null;
 }
 
 export interface GatewayRefundResult {
   refunded: boolean;
+  pending?: boolean;
+  providerStatus?: 'processed' | 'pending' | 'failed' | 'uncertain';
   mode: 'live' | 'test';
   refundRef: string;
   originalReference: string;
   amount: number;
+  message: string;
+}
+
+export interface GatewayRefundReconcileResult {
+  state: 'confirmed' | 'pending' | 'failed' | 'uncertain';
+  refundRef: string;
+  amount?: number;
+  providerStatus: string;
   message: string;
 }
 
@@ -80,6 +98,7 @@ export interface PaymentGatewayAdapter {
       reference: string;
       expectedAmount: number;
       expectedCurrency?: string;
+      expectedMetadata?: ExpectedVerificationMetadata;
       confirmSandbox?: boolean;
       simulatedSuccess?: boolean;
       requestedMode?: 'test' | 'live';
@@ -132,6 +151,18 @@ function deterministicAccountNumber(seed: string): string {
 function isDemoPlaceholderSecret(secret: string): boolean {
   const sk = secret.trim();
   return !sk || sk.includes('demo') || sk.includes('sandbox') || sk.length < 24;
+}
+
+function isProductionGatewayEnvironment(): boolean {
+  return process.env.NODE_ENV === 'production';
+}
+
+function isSandboxSimulationPermitted(config: GatewayConfigRow | undefined, secret: string): boolean {
+  // Production, live-mode gateway configs, live sk_live_ keys, and fetch-enabled tests must NEVER use sandbox bypasses.
+  if (isProductionGatewayEnvironment()) return false;
+  if (config?.mode === 'live' || secret.trim().startsWith('sk_live_')) return false;
+  if (process.env.ENABLE_GATEWAY_FETCH_IN_TESTS === 'true') return false;
+  return process.env.NODE_ENV === 'test' || process.env.ALLOW_PAYMENT_SANDBOX_SIMULATION === 'true';
 }
 
 function canExecuteRemoteGatewayApi(secret: string): boolean {
@@ -334,6 +365,7 @@ class PaystackAdapter implements PaymentGatewayAdapter {
       reference: string;
       expectedAmount: number;
       expectedCurrency?: string;
+      expectedMetadata?: ExpectedVerificationMetadata;
       confirmSandbox?: boolean;
       simulatedSuccess?: boolean;
       requestedMode?: 'test' | 'live';
@@ -343,7 +375,12 @@ class PaystackAdapter implements PaymentGatewayAdapter {
     if (req.requestedMode === 'live' && mode === 'test') {
       throw new DomainError('Test-mode Paystack account cannot verify live payments.', 400, 'TEST_MODE_LIVE_BLOCKED');
     }
-    if (req.simulatedSuccess === false) {
+
+    const secret = resolveTenantSecret(config, 'paystack', config?.business_id || '');
+    const sandboxPermitted = isSandboxSimulationPermitted(config, secret);
+    const remoteApiExecutable = canExecuteRemoteGatewayApi(secret);
+
+    if (sandboxPermitted && req.simulatedSuccess === false) {
       return {
         verified: false,
         status: 'failed',
@@ -354,10 +391,14 @@ class PaystackAdapter implements PaymentGatewayAdapter {
       };
     }
 
-    const secret = resolveTenantSecret(config, 'paystack', config?.business_id || '');
-    const useRemoteApi = canExecuteRemoteGatewayApi(secret) && !req.confirmSandbox;
-
-    if (!useRemoteApi) {
+    if (!remoteApiExecutable) {
+      if (!sandboxPermitted) {
+        throw new DomainError(
+          'Paystack merchant credentials are not configured for server-side payment verification.',
+          503,
+          'BUSINESS_GATEWAY_NOT_CONFIGURED'
+        );
+      }
       if (!req.confirmSandbox) {
         return {
           verified: false,
@@ -379,6 +420,19 @@ class PaystackAdapter implements PaymentGatewayAdapter {
       };
     }
 
+    if (sandboxPermitted && req.confirmSandbox && !isProductionGatewayEnvironment()) {
+      // Sandbox-only helper when remote API fetch is disabled; unreachable in production/live mode/fetch-enabled tests.
+      return {
+        verified: true,
+        status: 'successful',
+        mode: 'test',
+        providerRef: `PAYSTACK-VER-${req.reference}`,
+        amount: req.expectedAmount,
+        currency: req.expectedCurrency || 'NGN',
+        message: 'Paystack test payment verified cleanly.',
+      };
+    }
+
     const resp = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(req.reference)}`, {
       headers: { Authorization: `Bearer ${secret}` },
       signal: AbortSignal.timeout(10000),
@@ -386,7 +440,13 @@ class PaystackAdapter implements PaymentGatewayAdapter {
     const json = (await resp.json().catch(() => ({}))) as {
       status?: boolean;
       message?: string;
-      data?: { status?: string; amount?: number; currency?: string; reference?: string };
+      data?: {
+        status?: string;
+        amount?: number;
+        currency?: string;
+        reference?: string;
+        metadata?: Record<string, unknown>;
+      };
     };
 
     if (!resp.ok || !json.status || !json.data) {
@@ -400,23 +460,107 @@ class PaystackAdapter implements PaymentGatewayAdapter {
       };
     }
 
+    const returnedRef = String(json.data.reference || '').trim();
+    if (returnedRef && returnedRef !== req.reference.trim()) {
+      return {
+        verified: false,
+        status: 'failed',
+        mode,
+        providerRef: returnedRef,
+        amount: 0,
+        message: 'Paystack transaction reference mismatch.',
+      };
+    }
+
+    const retMeta =
+      json.data.metadata && typeof json.data.metadata === 'object' ? json.data.metadata : undefined;
+    const expMeta = req.expectedMetadata;
+    if (expMeta && retMeta) {
+      if (expMeta.scope && retMeta.scope !== undefined && String(retMeta.scope) !== expMeta.scope) {
+        return {
+          verified: false,
+          status: 'failed',
+          mode,
+          providerRef: returnedRef || req.reference,
+          amount: 0,
+          metadata: retMeta,
+          message: 'Paystack transaction scope metadata mismatch.',
+        };
+      }
+      if (
+        expMeta.businessId &&
+        retMeta.businessId !== undefined &&
+        String(retMeta.businessId) !== expMeta.businessId
+      ) {
+        return {
+          verified: false,
+          status: 'failed',
+          mode,
+          providerRef: returnedRef || req.reference,
+          amount: 0,
+          metadata: retMeta,
+          message: 'Paystack transaction business metadata mismatch.',
+        };
+      }
+      if (expMeta.orderId) {
+        if (
+          (retMeta.orderId !== undefined && String(retMeta.orderId) !== expMeta.orderId) ||
+          (retMeta.reservationId !== undefined && String(retMeta.reservationId) !== '')
+        ) {
+          return {
+            verified: false,
+            status: 'failed',
+            mode,
+            providerRef: returnedRef || req.reference,
+            amount: 0,
+            metadata: retMeta,
+            message: 'Paystack transaction metadata does not match this order.',
+          };
+        }
+      }
+      if (expMeta.reservationId) {
+        if (
+          (retMeta.reservationId !== undefined && String(retMeta.reservationId) !== expMeta.reservationId) ||
+          (retMeta.orderId !== undefined && String(retMeta.orderId) !== '')
+        ) {
+          return {
+            verified: false,
+            status: 'failed',
+            mode,
+            providerRef: returnedRef || req.reference,
+            amount: 0,
+            metadata: retMeta,
+            message: 'Paystack transaction metadata does not match this reservation.',
+          };
+        }
+      }
+    }
+
     const mappedStatus = mapPaystackStatus(json.data.status);
     const paidKobo = Number(json.data.amount || 0);
     const paidMajor = paidKobo / 100;
     const expectedKobo = Math.round(req.expectedAmount * 100);
     const currencyMatch =
       !req.expectedCurrency ||
-      !json.data.currency ||
-      json.data.currency.toUpperCase() === req.expectedCurrency.toUpperCase();
+      (Boolean(json.data.currency) &&
+        String(json.data.currency).toUpperCase() === req.expectedCurrency.toUpperCase());
 
-    if (mappedStatus === 'successful' && currencyMatch && paidKobo + 1 >= expectedKobo) {
+    if (
+      mappedStatus === 'successful' &&
+      currencyMatch &&
+      Number.isFinite(paidKobo) &&
+      paidKobo > 0 &&
+      expectedKobo > 0 &&
+      paidKobo + 1 >= expectedKobo
+    ) {
       return {
         verified: true,
         status: 'successful',
         mode,
-        providerRef: json.data.reference || req.reference,
+        providerRef: returnedRef || req.reference,
         amount: paidMajor,
         currency: json.data.currency,
+        metadata: retMeta,
         message: `Paystack ${mode} payment verified cleanly.`,
       };
     }
@@ -425,9 +569,10 @@ class PaystackAdapter implements PaymentGatewayAdapter {
       verified: false,
       status: mappedStatus === 'successful' ? 'failed' : mappedStatus,
       mode,
-      providerRef: json.data.reference || req.reference,
+      providerRef: returnedRef || req.reference,
       amount: paidMajor,
       currency: json.data.currency,
+      metadata: retMeta,
       message:
         mappedStatus === 'successful'
           ? 'Paystack paid amount or currency did not match expected invoice total.'
@@ -447,11 +592,21 @@ class PaystackAdapter implements PaymentGatewayAdapter {
   ): Promise<GatewayRefundResult> {
     const mode = (config?.mode as 'test' | 'live') || 'test';
     const secret = resolveTenantSecret(config, 'paystack', config?.business_id || '');
-    const useRemoteApi = canExecuteRemoteGatewayApi(secret) && !req.confirmSandbox;
+    const sandboxPermitted = isSandboxSimulationPermitted(config, secret);
+    const remoteApiExecutable = canExecuteRemoteGatewayApi(secret);
 
-    if (!useRemoteApi) {
+    if (!remoteApiExecutable) {
+      if (!sandboxPermitted || !req.confirmSandbox) {
+        throw new DomainError(
+          'Business has not configured active PAYSTACK merchant credentials for online refunds.',
+          400,
+          'BUSINESS_GATEWAY_NOT_CONFIGURED'
+        );
+      }
       return {
         refunded: true,
+        pending: false,
+        providerStatus: 'processed',
         mode: 'test',
         refundRef: `PSK-RFD-${generateRef('TX')}`,
         originalReference: req.originalReference,
@@ -460,25 +615,55 @@ class PaystackAdapter implements PaymentGatewayAdapter {
       };
     }
 
-    const resp = await fetch('https://api.paystack.co/refund', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${secret}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        transaction: req.originalReference,
-        amount: Math.max(100, Math.round(req.amount * 100)),
-        currency: req.currency || 'NGN',
-        customer_note: req.reason.slice(0, 200),
-      }),
-      signal: AbortSignal.timeout(10000),
-    });
+    let resp: Response;
+    try {
+      resp = await fetch('https://api.paystack.co/refund', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${secret}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          transaction: req.originalReference,
+          amount: Math.max(100, Math.round(req.amount * 100)),
+          currency: req.currency || 'NGN',
+          customer_note: req.reason.slice(0, 200),
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+    } catch {
+      // Never assume a timeout or network error means the refund failed.
+      return {
+        refunded: false,
+        pending: true,
+        providerStatus: 'uncertain',
+        mode,
+        refundRef: '',
+        originalReference: req.originalReference,
+        amount: req.amount,
+        message: 'Paystack refund request timed out or encountered a network error; reconciliation is required before retrying.',
+      };
+    }
+
     const json = (await resp.json().catch(() => ({}))) as {
       status?: boolean;
       message?: string;
       data?: { id?: string | number; status?: string };
     };
+
+    if (resp.status >= 500 || resp.status === 429) {
+      return {
+        refunded: false,
+        pending: true,
+        providerStatus: 'uncertain',
+        mode,
+        refundRef: json.data?.id ? String(json.data.id) : '',
+        originalReference: req.originalReference,
+        amount: req.amount,
+        message: json.message || `Paystack returned uncertain status HTTP ${resp.status}; reconciliation is required.`,
+      };
+    }
+
     if (!resp.ok || !json.status) {
       throw new DomainError(
         json.message || `Paystack refund failed via business merchant account (HTTP ${resp.status}).`,
@@ -486,14 +671,212 @@ class PaystackAdapter implements PaymentGatewayAdapter {
         'PAYSTACK_REFUND_FAILED'
       );
     }
+
+    const rawProviderStatus = String(json.data?.status || 'processed').toLowerCase();
+    const refundId = json.data?.id ? String(json.data.id) : '';
+    if (
+      rawProviderStatus === 'pending' ||
+      rawProviderStatus === 'processing' ||
+      rawProviderStatus === 'needs-attention' ||
+      rawProviderStatus === 'queued'
+    ) {
+      return {
+        refunded: false,
+        pending: true,
+        providerStatus: 'pending',
+        mode,
+        refundRef: refundId,
+        originalReference: req.originalReference,
+        amount: req.amount,
+        message: `Paystack refund is ${rawProviderStatus}; awaiting provider confirmation.`,
+      };
+    }
+
+    if (rawProviderStatus === 'failed') {
+      throw new DomainError(
+        json.message || 'Paystack reported refund status as failed.',
+        502,
+        'PAYSTACK_REFUND_FAILED'
+      );
+    }
+
     return {
       refunded: true,
+      pending: false,
+      providerStatus: 'processed',
       mode,
-      refundRef: String(json.data?.id || generateRef('PSK-RFD')),
+      refundRef: refundId || generateRef('PSK-RFD'),
       originalReference: req.originalReference,
       amount: req.amount,
       message: 'Paystack refund initiated directly via business merchant account.',
     };
+  }
+
+  async reconcileRefundTransaction(
+    config: GatewayConfigRow | undefined,
+    req: {
+      originalReference: string;
+      refundRef?: string;
+      amount: number;
+      confirmSandbox?: boolean;
+    }
+  ): Promise<GatewayRefundReconcileResult> {
+    const secret = resolveTenantSecret(config, 'paystack', config?.business_id || '');
+    const sandboxPermitted = isSandboxSimulationPermitted(config, secret);
+    const remoteApiExecutable = canExecuteRemoteGatewayApi(secret);
+
+    if (!remoteApiExecutable) {
+      if (sandboxPermitted && req.confirmSandbox) {
+        return {
+          state: 'confirmed',
+          refundRef: req.refundRef || `PSK-RFD-${generateRef('TX')}`,
+          amount: req.amount,
+          providerStatus: 'processed',
+          message: 'Paystack sandbox refund confirmed on reconciliation.',
+        };
+      }
+      return {
+        state: 'uncertain',
+        refundRef: req.refundRef || '',
+        providerStatus: 'unconfigured',
+        message: 'Paystack merchant credentials are not configured for remote refund reconciliation.',
+      };
+    }
+
+    try {
+      if (req.refundRef) {
+        const res = await fetch(`https://api.paystack.co/refund/${encodeURIComponent(req.refundRef)}`, {
+          headers: { Authorization: `Bearer ${secret}` },
+          signal: AbortSignal.timeout(10000),
+        });
+        if (res.status >= 500 || res.status === 429) {
+          return {
+            state: 'uncertain',
+            refundRef: req.refundRef,
+            providerStatus: `http_${res.status}`,
+            message: `Paystack refund status check returned HTTP ${res.status}.`,
+          };
+        }
+        const json = (await res.json().catch(() => ({}))) as {
+          status?: boolean;
+          message?: string;
+          data?: { id?: string | number; status?: string; amount?: number };
+        };
+        if (res.ok && json.status && json.data) {
+          const st = String(json.data.status || '').toLowerCase();
+          if (st === 'processed') {
+            return {
+              state: 'confirmed',
+              refundRef: String(json.data.id || req.refundRef),
+              amount: json.data.amount ? Number(json.data.amount) / 100 : req.amount,
+              providerStatus: st,
+              message: 'Paystack confirmed refund is processed.',
+            };
+          }
+          if (st === 'failed') {
+            return {
+              state: 'failed',
+              refundRef: String(json.data.id || req.refundRef),
+              providerStatus: st,
+              message: json.message || 'Paystack reported refund failed.',
+            };
+          }
+          return {
+            state: 'pending',
+            refundRef: String(json.data.id || req.refundRef),
+            providerStatus: st || 'pending',
+            message: `Paystack refund status is ${st || 'pending'}.`,
+          };
+        }
+      }
+
+      const listRes = await fetch(
+        `https://api.paystack.co/refund?transaction=${encodeURIComponent(req.originalReference)}`,
+        {
+          headers: { Authorization: `Bearer ${secret}` },
+          signal: AbortSignal.timeout(10000),
+        }
+      );
+      if (listRes.ok) {
+        const listJson = (await listRes.json().catch(() => ({}))) as {
+          status?: boolean;
+          data?: Array<{ id?: string | number; status?: string; amount?: number }>;
+        };
+        if (listJson.status && Array.isArray(listJson.data) && listJson.data.length > 0) {
+          const expectedKobo = Math.round(req.amount * 100);
+          const matched =
+            listJson.data.find(
+              (r) =>
+                (!req.refundRef || String(r.id || '') === req.refundRef) &&
+                (!r.amount || Math.abs(Number(r.amount) - expectedKobo) <= 5)
+            ) || listJson.data[0];
+          const st = String(matched?.status || '').toLowerCase();
+          const matchedId = matched?.id ? String(matched.id) : req.refundRef || generateRef('PSK-RFD');
+          if (st === 'processed') {
+            return {
+              state: 'confirmed',
+              refundRef: matchedId,
+              amount: matched.amount ? Number(matched.amount) / 100 : req.amount,
+              providerStatus: st,
+              message: 'Paystack refund confirmed via transaction refund lookup.',
+            };
+          }
+          if (st === 'failed') {
+            return {
+              state: 'failed',
+              refundRef: matchedId,
+              providerStatus: st,
+              message: 'Paystack reported refund failed.',
+            };
+          }
+          return {
+            state: 'pending',
+            refundRef: matchedId,
+            providerStatus: st || 'pending',
+            message: `Paystack refund status is ${st || 'pending'}.`,
+          };
+        }
+      }
+
+      // Fallback: inspect underlying Paystack transaction status in case it is already reversed
+      const verRes = await fetch(
+        `https://api.paystack.co/transaction/verify/${encodeURIComponent(req.originalReference)}`,
+        {
+          headers: { Authorization: `Bearer ${secret}` },
+          signal: AbortSignal.timeout(10000),
+        }
+      );
+      if (verRes.ok) {
+        const verJson = (await verRes.json().catch(() => ({}))) as {
+          status?: boolean;
+          data?: { status?: string; amount?: number };
+        };
+        const txStatus = String(verJson.data?.status || '').toLowerCase();
+        if (verJson.status && txStatus === 'reversed') {
+          return {
+            state: 'confirmed',
+            refundRef: req.refundRef || `PSK-RFD-${req.originalReference}`,
+            amount: req.amount,
+            providerStatus: 'reversed',
+            message: 'Paystack transaction verified as reversed.',
+          };
+        }
+      }
+
+      return {
+        state: 'uncertain',
+        refundRef: req.refundRef || '',
+        providerStatus: 'unconfirmed',
+        message: 'Paystack has not yet confirmed the refund outcome; keeping pending reconciliation.',
+      };
+    } catch {
+      return {
+        state: 'uncertain',
+        refundRef: req.refundRef || '',
+        providerStatus: 'timeout',
+        message: 'Paystack reconciliation timed out; refund remains pending confirmation.',
+      };
+    }
   }
 
   createVirtualAccount(params: {
@@ -553,6 +936,7 @@ export async function verifyPaymentWithProvider(
     reference: string;
     expectedAmount: number;
     expectedCurrency?: string;
+    expectedMetadata?: ExpectedVerificationMetadata;
     confirmSandbox?: boolean;
     simulatedSuccess?: boolean;
     requestedMode?: 'test' | 'live';
@@ -581,8 +965,10 @@ export async function refundPaymentWithProvider(
   }
 ): Promise<GatewayRefundResult> {
   const config = await loadBusinessGatewayConfig(db, req.businessId, 'paystack');
-  if (!config || !decryptSecret(config.secret_key_encrypted)) {
-    if (process.env.NODE_ENV === 'production' && !req.confirmSandbox) {
+  const secret = resolveTenantSecret(config, 'paystack', req.businessId);
+  const sandboxPermitted = isSandboxSimulationPermitted(config, secret);
+  if (!config || isDemoPlaceholderSecret(secret)) {
+    if (isProductionGatewayEnvironment() || !sandboxPermitted || !req.confirmSandbox) {
       throw new DomainError(
         'Business has not configured active PAYSTACK merchant credentials for online refunds.',
         400,
@@ -595,6 +981,28 @@ export async function refundPaymentWithProvider(
     amount: req.amount,
     currency: req.currency,
     reason: req.reason,
-    confirmSandbox: req.confirmSandbox,
+    confirmSandbox: sandboxPermitted && Boolean(req.confirmSandbox),
+  });
+}
+
+export async function reconcileRefundWithProvider(
+  db: DbClient,
+  req: {
+    businessId: string;
+    provider?: 'paystack' | 'online';
+    originalReference: string;
+    refundRef?: string;
+    amount: number;
+    confirmSandbox?: boolean;
+  }
+): Promise<GatewayRefundReconcileResult> {
+  const config = await loadBusinessGatewayConfig(db, req.businessId, 'paystack');
+  const secret = resolveTenantSecret(config, 'paystack', req.businessId);
+  const sandboxPermitted = isSandboxSimulationPermitted(config, secret);
+  return PAYSTACK_ADAPTER.reconcileRefundTransaction(config, {
+    originalReference: req.originalReference,
+    refundRef: req.refundRef,
+    amount: req.amount,
+    confirmSandbox: sandboxPermitted && Boolean(req.confirmSandbox),
   });
 }

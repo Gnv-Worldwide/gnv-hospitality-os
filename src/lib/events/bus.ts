@@ -42,6 +42,10 @@ export function getRealtimeTopicForBusiness(businessId: string): string {
   return `hos-biz-${hmacTopicToken(`biz:${businessId}`)}`;
 }
 
+export function getRealtimeTopicForBranch(businessId: string, branchId: string): string {
+  return `hos-br-${hmacTopicToken(`br:${businessId}:${branchId}`)}`;
+}
+
 export function getRealtimeTopicForDepartment(businessId: string, departmentId: string): string {
   return `hos-dept-${hmacTopicToken(`dept:${businessId}:${departmentId}`)}`;
 }
@@ -65,6 +69,9 @@ function publishToSupabaseRealtimeBroadcast(event: LiveFinancialEvent): void {
   }
 
   const topics = new Set<string>([getRealtimeTopicForBusiness(event.businessId)]);
+  if (event.branchId) {
+    topics.add(getRealtimeTopicForBranch(event.businessId, event.branchId));
+  }
   if (event.departmentId) {
     topics.add(getRealtimeTopicForDepartment(event.businessId, event.departmentId));
   }

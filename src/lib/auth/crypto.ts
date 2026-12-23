@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 const DEV_DEFAULT_AUTH_SECRET = 'hospitality-os-dev-secret-change-in-production';
 const PLACEHOLDER_PREFIXES = ['replace-with-', 'paste-your-', 'changeme', 'example-'];
 
-function isWeakOrPlaceholderSecret(val: string | undefined): boolean {
+export function isWeakOrPlaceholderSecret(val: string | undefined): boolean {
   if (!val) return true;
   const trimmed = val.trim();
   if (trimmed.length < 16) return true;

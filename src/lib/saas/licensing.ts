@@ -1,10 +1,66 @@
 import crypto from 'node:crypto';
 import type { DbClient } from '@/lib/db/client';
 import { newId, nowIso } from '@/lib/db/client';
+import { getAuthSecret, isWeakOrPlaceholderSecret } from '@/lib/auth/crypto';
 import { DomainError, safeJsonParse } from '@/lib/utils/format';
 
-const LICENCE_SIGNING_SECRET =
-  process.env.AUTH_SECRET || 'gnv-hospitality-licence-signing-key-change-in-production';
+function isBuildPhase(): boolean {
+  return process.env.NEXT_PHASE === 'phase-production-build';
+}
+
+function getLicenceSigningSecret(): string {
+  const dedicated = process.env.LICENCE_SIGNING_SECRET?.trim();
+  if (dedicated) {
+    if (
+      process.env.NODE_ENV === 'production' &&
+      !isBuildPhase() &&
+      (isWeakOrPlaceholderSecret(dedicated) ||
+        dedicated === 'gnv-hospitality-licence-signing-key-change-in-production')
+    ) {
+      throw new Error(
+        'SECURITY ERROR: LICENCE_SIGNING_SECRET must be set to a strong non-default secret (>=16 chars) in production.'
+      );
+    }
+    return dedicated;
+  }
+  return getAuthSecret();
+}
+
+function getPreviousLicenceSigningSecret(): string | null {
+  const prev = process.env.LICENCE_SIGNING_SECRET_PREVIOUS?.trim();
+  if (!prev || isWeakOrPlaceholderSecret(prev)) return null;
+  if (prev === 'gnv-hospitality-licence-signing-key-change-in-production') return null;
+  return prev;
+}
+
+function computeDigestWithSecret(
+  params: {
+    businessId: string;
+    subscriptionId: string;
+    licenceNumber: string;
+    expiresAt: string | null;
+    authorizedStaff: number;
+    authorizedBranches: number;
+  },
+  secret: string
+): string {
+  const payload = [
+    params.businessId,
+    params.subscriptionId,
+    params.licenceNumber,
+    params.expiresAt || 'none',
+    String(params.authorizedStaff),
+    String(params.authorizedBranches),
+  ].join('|');
+  return crypto.createHmac('sha256', secret).update(payload).digest('hex');
+}
+
+function hexDigestsMatch(actual: string, expected: string): boolean {
+  const a = Buffer.from(String(actual || '').trim().toLowerCase(), 'utf8');
+  const b = Buffer.from(String(expected || '').trim().toLowerCase(), 'utf8');
+  if (a.length === 0 || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
 
 export type LicenceStatus =
   | 'pending'
@@ -23,15 +79,7 @@ export function computeLicenceVerificationHash(params: {
   authorizedStaff: number;
   authorizedBranches: number;
 }): string {
-  const payload = [
-    params.businessId,
-    params.subscriptionId,
-    params.licenceNumber,
-    params.expiresAt || 'none',
-    String(params.authorizedStaff),
-    String(params.authorizedBranches),
-  ].join('|');
-  return crypto.createHmac('sha256', LICENCE_SIGNING_SECRET).update(payload).digest('hex');
+  return computeDigestWithSecret(params, getLicenceSigningSecret());
 }
 
 export async function generateNextLicenceNumber(db: DbClient, year?: number): Promise<string> {
@@ -170,16 +218,26 @@ export async function verifyBusinessLicenceServerSide(
     return { valid: false, reason: 'Associated subscription record missing.', licence, subscription: null };
   }
 
-  const expectedDigest = computeLicenceVerificationHash({
+  const licenceParams = {
     businessId,
     subscriptionId: String(sub.id),
     licenceNumber: String(licence.licence_number),
     expiresAt: licence.expires_at ? String(licence.expires_at) : null,
     authorizedStaff: Number(licence.authorized_staff || 0),
     authorizedBranches: Number(licence.authorized_branches || 0),
-  });
+  };
+  const expectedDigest = computeLicenceVerificationHash(licenceParams);
+  const actualDigest = String(licence.verification_hash || '');
+  let digestValid = hexDigestsMatch(actualDigest, expectedDigest);
+  if (!digestValid) {
+    const previousSecret = getPreviousLicenceSigningSecret();
+    if (previousSecret) {
+      const prevDigest = computeDigestWithSecret(licenceParams, previousSecret);
+      digestValid = hexDigestsMatch(actualDigest, prevDigest);
+    }
+  }
 
-  if (String(licence.verification_hash) !== expectedDigest) {
+  if (!digestValid) {
     return { valid: false, reason: 'Licence cryptographic integrity verification failed.', licence, subscription: sub };
   }
 

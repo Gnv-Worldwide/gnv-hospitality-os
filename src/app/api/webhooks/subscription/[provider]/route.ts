@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, newId, nowIso, withTransaction } from '@/lib/db/client';
+import { getDb, newId, nowIso, withTenantTransaction } from '@/lib/db/client';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { GatewayProviderId, getPaymentGatewayAdapter } from '@/lib/payments/providers';
 import {
@@ -92,31 +92,35 @@ export async function POST(
     const state = classifySubscriptionWebhookState(eventName, String(dataObj.status || ''));
 
     if (state === 'pending') {
-      await recordAuditLog(db, {
-        businessId,
-        actorName: `GNV ${provider.toUpperCase()} Webhook`,
-        action: 'subscription_webhook_pending',
-        entityType: 'subscription_payment',
-        entityId: String(payment.id),
-        newValue: { reference, eventName, status: 'pending' },
-      });
+      await withTenantTransaction(businessId, (tx) =>
+        recordAuditLog(tx, {
+          businessId,
+          actorName: `GNV ${provider.toUpperCase()} Webhook`,
+          action: 'subscription_webhook_pending',
+          entityType: 'subscription_payment',
+          entityId: String(payment.id),
+          newValue: { reference, eventName, status: 'pending' },
+        })
+      );
       return NextResponse.json({ received: true, paid: false, status: 'pending' });
     }
 
     if (state === 'failed' || state === 'abandoned') {
-      await db
-        .prepare(`UPDATE subscription_payments SET status = 'failed', rejection_reason = ? WHERE id = ? AND status != 'paid'`)
-        .run(`Webhook ${state.toUpperCase()}: ${eventName || state}`, String(payment.id));
-      await db
-        .prepare(`UPDATE subscription_invoices SET status = 'failed' WHERE id = ? AND status = 'unpaid'`)
-        .run(String(payment.invoice_id));
-      await recordAuditLog(db, {
-        businessId,
-        actorName: `GNV ${provider.toUpperCase()} Webhook`,
-        action: `subscription_webhook_${state}`,
-        entityType: 'subscription_payment',
-        entityId: String(payment.id),
-        newValue: { reference, eventName, status: state },
+      await withTenantTransaction(businessId, async (tx) => {
+        await tx
+          .prepare(`UPDATE subscription_payments SET status = 'failed', rejection_reason = ? WHERE id = ? AND status != 'paid'`)
+          .run(`Webhook ${state.toUpperCase()}: ${eventName || state}`, String(payment.id));
+        await tx
+          .prepare(`UPDATE subscription_invoices SET status = 'failed' WHERE id = ? AND status = 'unpaid'`)
+          .run(String(payment.invoice_id));
+        await recordAuditLog(tx, {
+          businessId,
+          actorName: `GNV ${provider.toUpperCase()} Webhook`,
+          action: `subscription_webhook_${state}`,
+          entityType: 'subscription_payment',
+          entityId: String(payment.id),
+          newValue: { reference, eventName, status: state },
+        });
       });
       return NextResponse.json({ received: true, paid: false, status: state });
     }
@@ -127,7 +131,7 @@ export async function POST(
       if (seenRefund) {
         return NextResponse.json({ received: true, deduplicated: true, status: 'refunded' });
       }
-      await withTransaction(async (tx) => {
+      await withTenantTransaction(businessId, async (tx) => {
         const again = await tx.prepare(`SELECT id FROM payment_webhook_events WHERE event_key = ?`).get(refundKey);
         if (again) return;
         await tx
@@ -167,7 +171,7 @@ export async function POST(
     }
     const paidAmount = rawAmount / 100;
 
-    const activation = await withTransaction(async (tx) => {
+    const activation = await withTenantTransaction(businessId, async (tx) => {
       const doubleCheck = await tx
         .prepare(`SELECT id FROM payment_webhook_events WHERE event_key = ?`)
         .get(eventKey);

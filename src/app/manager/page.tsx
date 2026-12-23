@@ -186,8 +186,12 @@ export default function ManagerPortalPage() {
 
   useEffect(() => {
     if (!hasOverview) return;
+    let rtOpen = false;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     const unsubRealtime = subscribeRealtimeChannels({
+      onConnectionChange: (ok) => {
+        rtOpen = ok;
+      },
       onEvent: () => {
         if (debounceTimer) clearTimeout(debounceTimer);
         debounceTimer = setTimeout(() => {
@@ -197,6 +201,11 @@ export default function ManagerPortalPage() {
         }, 500);
       },
     });
+    const pollTimer = setInterval(() => {
+      if (!rtOpen && typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        loadAll();
+      }
+    }, 30_000);
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
         loadAll();
@@ -206,6 +215,7 @@ export default function ManagerPortalPage() {
 
     return () => {
       unsubRealtime();
+      clearInterval(pollTimer);
       if (debounceTimer) clearTimeout(debounceTimer);
       document.removeEventListener('visibilitychange', onVisibility);
     };

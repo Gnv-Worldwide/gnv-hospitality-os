@@ -1,7 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, newId, withTransaction } from '@/lib/db/client';
-import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
-import { PERMISSIONS } from '@/lib/auth/permissions';
+import { getDb, newId, withTenantTransaction } from '@/lib/db/client';
+import {
+  assertSameBusinessOrAlert,
+  requireManagementSession,
+  requirePermission,
+  requireSession,
+} from '@/lib/auth/session';
+import { isCompanyWideManagementRole, PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
 import {
   disconnectGatewayConfig,
@@ -14,6 +19,95 @@ import { GatewayProviderId } from '@/lib/payments/providers';
 import { SAAS_FEATURES } from '@/lib/saas/plans';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { generateRef, handleApiError } from '@/lib/utils/format';
+
+async function validateBankAccountBranchAssignment(
+  session: ReturnType<typeof requireManagementSession>,
+  rawBranchId: unknown,
+  contextAction: string
+): Promise<
+  | { valid: true; branchId: string | null }
+  | { valid: false; error: string; status: number }
+> {
+  if (rawBranchId === undefined || rawBranchId === null || String(rawBranchId).trim() === '') {
+    return { valid: true, branchId: null };
+  }
+  const branchId = String(rawBranchId).trim();
+  const db = await getDb();
+  const branch = (await db
+    .prepare(`SELECT id, business_id, is_active FROM branches WHERE id = ?`)
+    .get(branchId)) as { id: string; business_id: string; is_active: number } | undefined;
+
+  if (!branch) {
+    await withTenantTransaction(session.businessId, (tx) =>
+      recordAuditLog(tx, {
+        businessId: session.businessId,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+        action: 'bank_account_invalid_branch_rejected',
+        entityType: 'business_bank_account',
+        entityId: branchId,
+        newValue: { contextAction, suppliedBranchId: branchId },
+      })
+    ).catch(() => {});
+    return { valid: false, error: 'Selected branch was not found.', status: 400 };
+  }
+
+  if (String(branch.business_id) !== session.businessId) {
+    await withTenantTransaction(session.businessId, (tx) =>
+      recordAuditLog(tx, {
+        businessId: session.businessId,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+        action: 'bank_account_cross_business_branch_rejected',
+        entityType: 'business_bank_account',
+        entityId: branchId,
+        newValue: {
+          contextAction,
+          suppliedBranchId: branchId,
+          targetBusinessId: branch.business_id,
+        },
+      })
+    ).catch(() => {});
+    await assertSameBusinessOrAlert(session, String(branch.business_id), `bank account ${contextAction}`);
+  }
+
+  if (Number(branch.is_active) !== 1) {
+    await withTenantTransaction(session.businessId, (tx) =>
+      recordAuditLog(tx, {
+        businessId: session.businessId,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+        action: 'bank_account_inactive_branch_rejected',
+        entityType: 'business_bank_account',
+        entityId: branchId,
+        newValue: { contextAction, suppliedBranchId: branchId },
+      })
+    ).catch(() => {});
+    return { valid: false, error: 'Cannot assign bank account to an inactive branch.', status: 400 };
+  }
+
+  if (!isCompanyWideManagementRole(session) && (!session.branchId || branchId !== session.branchId)) {
+    await withTenantTransaction(session.businessId, (tx) =>
+      recordAuditLog(tx, {
+        businessId: session.businessId,
+        branchId: session.branchId,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+        action: 'bank_account_cross_branch_rejected',
+        entityType: 'business_bank_account',
+        entityId: branchId,
+        newValue: { contextAction, suppliedBranchId: branchId, callerBranchId: session.branchId },
+      })
+    ).catch(() => {});
+    return {
+      valid: false,
+      error: 'Cross-branch bank account assignment is prohibited.',
+      status: 403,
+    };
+  }
+
+  return { valid: true, branchId };
+}
 
 export async function GET(req: NextRequest) {
   try {
@@ -68,7 +162,7 @@ export async function POST(req: NextRequest) {
       if (provider !== 'paystack') {
         return NextResponse.json({ error: 'Unsupported payment gateway provider. Only Paystack is supported.' }, { status: 400 });
       }
-      await withTransaction((tx) =>
+      await withTenantTransaction(session.businessId, (tx) =>
         disconnectGatewayConfig(tx, {
           businessId: session.businessId,
           provider,
@@ -89,14 +183,20 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
+
+      const branchCheck = await validateBankAccountBranchAssignment(session, body.branchId, 'add_bank_account');
+      if (!branchCheck.valid) {
+        return NextResponse.json({ error: branchCheck.error }, { status: branchCheck.status });
+      }
+
       const purpose = (body.purpose || 'main') as 'main' | 'accommodation' | 'restaurant' | 'bar' | 'operational';
       const accountType = (body.accountType || 'current') as 'current' | 'savings' | 'corporate' | 'domiciliary';
       const currency = String(body.currency || 'NGN').trim().toUpperCase();
-      const branchId = body.branchId ? String(body.branchId) : null;
+      const branchId = branchCheck.branchId;
       const isDefault = Boolean(body.isDefault);
 
       const id = newId('bnk');
-      await withTransaction(async (tx) => {
+      await withTenantTransaction(session.businessId, async (tx) => {
         const count = (
           (await tx.prepare(`SELECT COUNT(*) AS cnt FROM business_bank_accounts WHERE business_id = ? AND is_active = 1`).get(
             session.businessId
@@ -134,7 +234,14 @@ export async function POST(req: NextRequest) {
           action: 'bank_account_added',
           entityType: 'business_bank_account',
           entityId: id,
-          newValue: { bankName, accountName, accountNumberLast4: accountNumber.slice(-4), purpose, isDefault: shouldBeDefault },
+          newValue: {
+            bankName,
+            accountName,
+            accountNumberLast4: accountNumber.slice(-4),
+            purpose,
+            branchId,
+            isDefault: shouldBeDefault,
+          },
         });
       });
 
@@ -148,7 +255,23 @@ export async function POST(req: NextRequest) {
         .get(id, session.businessId)) as Record<string, unknown> | undefined;
       if (!existing) return NextResponse.json({ error: 'Bank account not found' }, { status: 404 });
 
-      await withTransaction(async (tx) => {
+      let nextBranchId: string | null = (existing.branch_id as string | null) ?? null;
+      if (body.branchId !== undefined) {
+        const branchCheck = await validateBankAccountBranchAssignment(session, body.branchId, 'edit_bank_account');
+        if (!branchCheck.valid) {
+          return NextResponse.json({ error: branchCheck.error }, { status: branchCheck.status });
+        }
+        nextBranchId = branchCheck.branchId;
+      }
+
+      if (body.accountNumber !== undefined && body.accountNumber !== null) {
+        const cleanedNum = String(body.accountNumber).replace(/\s+/g, '').trim();
+        if (!/^\d{8,16}$/.test(cleanedNum)) {
+          return NextResponse.json({ error: 'Valid account number (8-16 digits) is required.' }, { status: 400 });
+        }
+      }
+
+      await withTenantTransaction(session.businessId, async (tx) => {
         await tx
           .prepare(
             `UPDATE business_bank_accounts SET
@@ -158,30 +281,35 @@ export async function POST(req: NextRequest) {
                account_type = COALESCE(?, account_type),
                currency = COALESCE(?, currency),
                purpose = COALESCE(?, purpose),
-               branch_id = COALESCE(?, branch_id),
+               branch_id = ?,
                updated_at = datetime('now')
              WHERE id = ? AND business_id = ?`
           )
           .run(
             body.bankName ?? null,
             body.accountName ?? null,
-            body.accountNumber ?? null,
+            body.accountNumber ? String(body.accountNumber).replace(/\s+/g, '').trim() : null,
             body.accountType ?? null,
             body.currency ?? null,
             body.purpose ?? null,
-            body.branchId ?? null,
+            nextBranchId,
             id,
             session.businessId
           );
         await recordAuditLog(tx, {
           businessId: session.businessId,
+          branchId: nextBranchId,
           actorUserId: session.userId,
           actorName: session.fullName,
           action: 'bank_account_updated',
           entityType: 'business_bank_account',
           entityId: id,
-          previousValue: { bankName: existing.bank_name, purpose: existing.purpose },
-          newValue: { bankName: body.bankName || existing.bank_name, purpose: body.purpose || existing.purpose },
+          previousValue: { bankName: existing.bank_name, purpose: existing.purpose, branchId: existing.branch_id },
+          newValue: {
+            bankName: body.bankName || existing.bank_name,
+            purpose: body.purpose || existing.purpose,
+            branchId: nextBranchId,
+          },
         });
       });
       return NextResponse.json({ ok: true, settings: await getManagerPaymentSettings(db, session.businessId) });
@@ -194,7 +322,7 @@ export async function POST(req: NextRequest) {
         .get(id, session.businessId)) as Record<string, unknown> | undefined;
       if (!existing) return NextResponse.json({ error: 'Active bank account not found' }, { status: 404 });
 
-      await withTransaction(async (tx) => {
+      await withTenantTransaction(session.businessId, async (tx) => {
         await tx.prepare(`UPDATE business_bank_accounts SET is_default = 0 WHERE business_id = ?`).run(session.businessId);
         await tx
           .prepare(`UPDATE business_bank_accounts SET is_default = 1, updated_at = datetime('now') WHERE id = ? AND business_id = ?`)
@@ -209,7 +337,7 @@ export async function POST(req: NextRequest) {
           newValue: { bankName: existing.bank_name, accountNumberLast4: String(existing.account_number).slice(-4) },
         });
       });
-      return NextResponse.json({ ok: true, settings: getManagerPaymentSettings(db, session.businessId) });
+      return NextResponse.json({ ok: true, settings: await getManagerPaymentSettings(db, session.businessId) });
     }
 
     if (action === 'verify_bank_account') {
@@ -219,11 +347,13 @@ export async function POST(req: NextRequest) {
         .get(id, session.businessId);
       if (!existing) return NextResponse.json({ error: 'Bank account not found' }, { status: 404 });
 
-      await db
-        .prepare(
-          `UPDATE business_bank_accounts SET verification_status = 'verified', verified_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND business_id = ?`
-        )
-        .run(id, session.businessId);
+      await withTenantTransaction(session.businessId, (tx) =>
+        tx
+          .prepare(
+            `UPDATE business_bank_accounts SET verification_status = 'verified', verified_at = datetime('now'), updated_at = datetime('now') WHERE id = ? AND business_id = ?`
+          )
+          .run(id, session.businessId)
+      );
       return NextResponse.json({ ok: true, settings: await getManagerPaymentSettings(db, session.businessId) });
     }
 
@@ -234,7 +364,7 @@ export async function POST(req: NextRequest) {
         .get(id, session.businessId);
       if (!existing) return NextResponse.json({ error: 'Bank account not found' }, { status: 404 });
 
-      await withTransaction(async (tx) => {
+      await withTenantTransaction(session.businessId, async (tx) => {
         await tx
           .prepare(
             `UPDATE business_bank_accounts SET is_active = 0, is_default = 0, updated_at = datetime('now') WHERE id = ? AND business_id = ?`
@@ -265,7 +395,7 @@ export async function POST(req: NextRequest) {
       if (!validKeys.includes(methodKey)) {
         return NextResponse.json({ error: 'Invalid payment method key' }, { status: 400 });
       }
-      await withTransaction(async (tx) => {
+      await withTenantTransaction(session.businessId, async (tx) => {
         await ensureDefaultBusinessPaymentMethods(tx, session.businessId);
         await tx
           .prepare(
@@ -306,21 +436,23 @@ export async function POST(req: NextRequest) {
     if (action === 'record_platform_subscription') {
       const id = newId('sub');
       const invoiceRef = generateRef('SUB');
-      await db
-        .prepare(
-          `INSERT INTO platform_subscription_ledger (id, invoice_ref, business_id, plan_name, billing_period, amount, currency, status, payment_ref)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'paid', ?)`
-        )
-        .run(
-          id,
-          invoiceRef,
-          session.businessId,
-          String(body.planName || 'Hospitality OS Commercial SaaS'),
-          String(body.billingPeriod || 'monthly'),
-          Number(body.amount || 0),
-          String(body.currency || 'NGN'),
-          generateRef('PLT')
-        );
+      await withTenantTransaction(session.businessId, (tx) =>
+        tx
+          .prepare(
+            `INSERT INTO platform_subscription_ledger (id, invoice_ref, business_id, plan_name, billing_period, amount, currency, status, payment_ref)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'paid', ?)`
+          )
+          .run(
+            id,
+            invoiceRef,
+            session.businessId,
+            String(body.planName || 'Hospitality OS Commercial SaaS'),
+            String(body.billingPeriod || 'monthly'),
+            Number(body.amount || 0),
+            String(body.currency || 'NGN'),
+            generateRef('PLT')
+          )
+      );
       return NextResponse.json({ ok: true, invoiceRef, settings: await getManagerPaymentSettings(db, session.businessId) }, { status: 201 });
     }
 

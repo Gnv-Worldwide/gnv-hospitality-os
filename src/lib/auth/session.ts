@@ -231,14 +231,12 @@ export function requireRiderSession(
 
 export function requireAccountantSession(session: AuthSession): AuthSession & { businessId: string } {
   const tenantSession = requireTenantStaffSession(session);
-  const allowed =
-    isCeoAuthority(session) ||
-    (session.role !== 'ceo' && isManagementRole(session.role)) ||
-    session.role === 'accountant' ||
+  const hasExplicitAccountingPerm =
     session.permissions.includes(PERMISSIONS.ACCOUNTANT_PORTAL) ||
     session.permissions.includes(PERMISSIONS.ACCOUNTING_MANAGE);
+  const allowed = isCeoAuthority(session) || hasExplicitAccountingPerm;
   if (!allowed) {
-    throw new AuthError('Accountant or management authorization required', 403, 'FORBIDDEN_PORTAL');
+    throw new AuthError('Accountant or executive management authorization required', 403, 'FORBIDDEN_PORTAL');
   }
   return tenantSession;
 }

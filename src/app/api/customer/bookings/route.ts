@@ -220,6 +220,20 @@ export async function POST(req: NextRequest) {
       requestedMode: body.requestedMode === 'live' ? 'live' : undefined,
     });
 
+    if (
+      isOnlineGateway &&
+      paymentGateway.reference &&
+      paymentGateway.reference !== gatewayRef
+    ) {
+      await withTenantTransaction(businessId, (tx) =>
+        tx
+          .prepare(
+            `UPDATE reservations SET gateway_ref = ? WHERE id = ? AND business_id = ? AND COALESCE(amount_paid, 0) = 0`
+          )
+          .run(paymentGateway.reference, result.reservationId, businessId)
+      );
+    }
+
     await sendBookingConfirmationEmail({
       to: guestData.email || session.email,
       guestName: guestData.fullName,

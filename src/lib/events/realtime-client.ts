@@ -43,7 +43,10 @@ export function subscribeRealtimeChannels(options: {
     try {
       const qs = options.departmentId ? `?departmentId=${encodeURIComponent(options.departmentId)}` : '';
       const res = await fetch(`/api/realtime/token${qs}`);
-      if (!res.ok || closed) return;
+      if (!res.ok || closed) {
+        options.onConnectionChange?.(false);
+        return;
+      }
       const cfg = (await res.json()) as {
         enabled?: boolean;
         wsUrl?: string;
@@ -51,6 +54,7 @@ export function subscribeRealtimeChannels(options: {
         topics?: string[];
       };
       if (!cfg.enabled || !cfg.wsUrl || !cfg.anonKey || !cfg.topics?.length || closed) {
+        options.onConnectionChange?.(false);
         return;
       }
 

@@ -1,5 +1,5 @@
 import type { DbClient } from '@/lib/db/client';
-import { newId, nowIso, withTransaction } from '@/lib/db/client';
+import { newId, nowIso, withTenantTransaction } from '@/lib/db/client';
 import { encryptSecret, maskSecret, decryptSecret } from '@/lib/auth/crypto';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { DomainError } from '@/lib/utils/format';
@@ -59,24 +59,30 @@ export async function isBusinessPaymentMethodEnabled(
 export async function resolveDestinationBankAccount(
   db: DbClient,
   businessId: string,
-  purpose: 'main' | 'accommodation' | 'restaurant' | 'bar' | 'operational' = 'main'
+  purpose: 'main' | 'accommodation' | 'restaurant' | 'bar' | 'operational' = 'main',
+  branchId?: string | null
 ): Promise<Record<string, unknown> | undefined> {
+  const branchClause = branchId ? `AND (branch_id = ? OR branch_id IS NULL)` : '';
+  const branchOrder = branchId ? `CASE WHEN branch_id = ? THEN 0 ELSE 1 END, ` : '';
+
+  const exactArgs: unknown[] = branchId ? [businessId, purpose, branchId, branchId] : [businessId, purpose];
   const exactPurpose = (await db
     .prepare(
       `SELECT * FROM business_bank_accounts
-       WHERE business_id = ? AND is_active = 1 AND purpose = ?
-       ORDER BY is_default DESC, created_at ASC LIMIT 1`
+       WHERE business_id = ? AND is_active = 1 AND purpose = ? ${branchClause}
+       ORDER BY ${branchOrder}is_default DESC, created_at ASC LIMIT 1`
     )
-    .get(businessId, purpose)) as Record<string, unknown> | undefined;
+    .get(...exactArgs)) as Record<string, unknown> | undefined;
   if (exactPurpose) return exactPurpose;
 
+  const fallbackArgs: unknown[] = branchId ? [businessId, branchId, branchId] : [businessId];
   return (await db
     .prepare(
       `SELECT * FROM business_bank_accounts
-       WHERE business_id = ? AND is_active = 1
-       ORDER BY is_default DESC, (CASE WHEN purpose = 'main' THEN 0 ELSE 1 END), created_at ASC LIMIT 1`
+       WHERE business_id = ? AND is_active = 1 ${branchClause}
+       ORDER BY ${branchOrder}is_default DESC, (CASE WHEN purpose = 'main' THEN 0 ELSE 1 END), created_at ASC LIMIT 1`
     )
-    .get(businessId)) as Record<string, unknown> | undefined;
+    .get(...fallbackArgs)) as Record<string, unknown> | undefined;
 }
 
 export async function getPublicCheckoutPaymentConfig(db: DbClient, businessId: string) {
@@ -298,7 +304,7 @@ export async function saveGatewayConfiguration(
   const isEnabled = params.isEnabled !== undefined ? (params.isEnabled ? 1 : 0) : 1;
   const now = nowIso();
 
-  await withTransaction(async (tx) => {
+  await withTenantTransaction(params.businessId, async (tx) => {
     if (existing) {
       await tx
         .prepare(
