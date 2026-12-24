@@ -17,6 +17,7 @@ import { closeDbForTest, getDb, newId } from '@/lib/db/client';
 import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
 import { setWorkforceTestObserver } from '@/lib/domain/workforce';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
+import { POST as changePasswordRoute } from '@/app/api/auth/change-password/route';
 import { GET as authMeRoute } from '@/app/api/auth/me/route';
 import { POST as registerCustomerRoute } from '@/app/api/auth/register/route';
 import { GET as acceptInviteGetRoute, POST as acceptInvitePostRoute } from '@/app/api/auth/accept-invite/route';
@@ -71,16 +72,34 @@ function makeJsonReq(url: string, method: string, body?: unknown, cookie?: strin
   });
 }
 
+const activatedTestPasswords = new Map<string, string>();
+
 async function loginAs(email: string, password: string, portal?: 'customer' | 'staff' | 'ceo') {
+  const actualPw = activatedTestPasswords.get(email.trim().toLowerCase()) || password;
   const res = await loginRoute(
     makeJsonReq('http://localhost/api/auth/login', 'POST', {
       email,
-      password,
+      password: actualPw,
       ...(portal ? { portal } : {}),
     })
   );
-  const cookie = res.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+  let cookie = res.cookies.get(SESSION_COOKIE_NAME)?.value || '';
   const body = await res.json();
+  if (res.status === 200 && body.requiresPasswordChange && cookie) {
+    const nextPw = `${password}#Active`;
+    const chg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: actualPw, newPassword: nextPw, confirmPassword: nextPw },
+        cookie
+      )
+    );
+    if (chg.status === 200) {
+      cookie = chg.cookies.get(SESSION_COOKIE_NAME)?.value || cookie;
+      activatedTestPasswords.set(email.trim().toLowerCase(), nextPw);
+    }
+  }
   return { status: res.status, cookie, body };
 }
 
@@ -705,7 +724,8 @@ describe('Phase C: Enterprise CEO, Manager Authority, Individual Workforce & Sub
     expect(rec2Login.status).toBe(200);
     expect(acc1Login.status).toBe(200);
     expect(rec1Login.body.user.id).not.toBe(rec2Login.body.user.id);
-    expect(acc1Login.body.redirectTo).toBe('/accountant');
+    expect(acc1Login.body.redirectTo).toBe('/change-password');
+    expect(acc1Login.body.authorizedPortal).toBe('/accountant');
 
     // PHC-AUD-05: Email Invitation Onboarding Flow: send (no raw token leaked in API!) -> resend rotates token -> inspect -> accept -> replay rejected -> revoke another
     const capturedInviteTokens = new Map<string, string>();

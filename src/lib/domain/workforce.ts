@@ -22,6 +22,7 @@ import {
   revokeAllSessionsForUser,
   TrustedEmployeeAuthority,
 } from '@/lib/auth/session';
+import { notifyCeoWorkforceEvent } from '@/lib/auth/employee-authority';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { assertBranchOperational } from '@/lib/domain/branches';
 import { getBrandContactConfig } from '@/lib/config/brand-contact';
@@ -255,8 +256,28 @@ export async function createEmployeeInvitation(params: {
       action: 'employee_invitation_sent',
       entityType: 'employee_invitation',
       entityId: inviteId,
-      newValue: { email, fullName, role: params.role, branchId: params.branchId, expiresAt },
+      newValue: {
+        email,
+        fullName,
+        role: params.role,
+        branchId: params.branchId,
+        departmentId: params.departmentId,
+        delegatedBranchIds: params.delegatedBranchIds,
+        permissionsGranted: params.permissions,
+        recruitedByManager: !params.caller.isCeo,
+        actorRole: params.caller.role,
+        expiresAt,
+      },
     });
+
+    if (!params.caller.isCeo) {
+      await notifyCeoWorkforceEvent(tx, {
+        businessId: params.session.businessId!,
+        title: 'Employee Invitation Sent by Manager',
+        message: `${params.session.fullName} invited ${fullName} (${email}) as ${params.role}.`,
+        linkUrl: '/ceo',
+      });
+    }
   });
 
   const baseUrl = params.originUrl || getBrandContactConfig().websiteUrl;
@@ -515,8 +536,8 @@ export async function acceptEmployeeInvitation(params: {
     await tx
       .prepare(
         `INSERT INTO employees
-         (id, user_id, business_id, branch_id, department_id, role, employee_code, permissions_json, permission_overrides_json, delegated_branches_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, user_id, business_id, branch_id, department_id, role, employee_code, permissions_json, permission_overrides_json, delegated_branches_json, created_by_user_id, activated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         employeeId,
@@ -528,7 +549,9 @@ export async function acceptEmployeeInvitation(params: {
         employeeCode,
         String(inv.permissions_json || '[]'),
         String(inv.permission_overrides_json || '{"grants":[],"revokes":[]}'),
-        String(inv.delegated_branches_json || '[]')
+        String(inv.delegated_branches_json || '[]'),
+        inv.invited_by_user_id ? String(inv.invited_by_user_id) : null,
+        now
       );
 
     await tx
@@ -548,7 +571,22 @@ export async function acceptEmployeeInvitation(params: {
       action: 'employee_invitation_accepted',
       entityType: 'employee',
       entityId: employeeId,
-      newValue: { invitationId: lookup.id, email, role, branchId },
+      newValue: {
+        invitationId: lookup.id,
+        email,
+        role,
+        branchId,
+        invitedByUserId: inv.invited_by_user_id || null,
+        invitedByName: inv.invited_by_name || null,
+        activatedAt: now,
+      },
+    });
+
+    await notifyCeoWorkforceEvent(tx, {
+      businessId: lookup.business_id,
+      title: 'Invited Employee Account Activated',
+      message: `${fullName} (${role}) accepted their invitation${inv.invited_by_name ? ` from ${String(inv.invited_by_name)}` : ''} and activated their account.`,
+      linkUrl: '/ceo',
     });
 
     createdMeta = { userId, employeeId, businessId: lookup.business_id, branchId, role, email };

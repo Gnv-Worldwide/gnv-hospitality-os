@@ -62,6 +62,10 @@ function LoginForm() {
         return;
       }
       recordFreshLoginActivity(data.user?.id ? String(data.user.id) : null);
+      if (data.requiresPasswordChange || data.redirectTo === '/change-password') {
+        router.push('/change-password');
+        return;
+      }
       router.push(nextUrl || data.redirectTo || '/customer');
     } finally {
       setLoading(false);

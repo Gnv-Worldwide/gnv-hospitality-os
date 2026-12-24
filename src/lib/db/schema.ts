@@ -122,6 +122,8 @@ CREATE TABLE IF NOT EXISTS users (
   email_verified INTEGER NOT NULL DEFAULT 1,
   email_verified_at TEXT,
   is_active INTEGER NOT NULL DEFAULT 1,
+  must_change_password INTEGER NOT NULL DEFAULT 0 CHECK(must_change_password IN (0, 1)),
+  password_changed_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -246,6 +248,8 @@ CREATE TABLE IF NOT EXISTS employees (
   permission_overrides_json TEXT NOT NULL DEFAULT '{"grants":[],"revokes":[]}',
   archived_at TEXT,
   archived_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  activated_at TEXT,
   status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended', 'terminated', 'archived')),
   hired_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),

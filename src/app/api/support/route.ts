@@ -26,7 +26,7 @@ export async function GET(req: NextRequest) {
     ]);
 
     let tickets: Array<Record<string, unknown>> = [];
-    if (session) {
+    if (session && !session.mustChangePassword) {
       if (session.businessId && isManagementRole(session.role)) {
         tickets = (await db
           .prepare(

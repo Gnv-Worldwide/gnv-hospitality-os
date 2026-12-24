@@ -137,6 +137,10 @@ export default function GnvSuperAdminPage() {
       setErr('Temporary connection interruption while loading admin overview. Your session remains active.');
       return;
     }
+    if (authCheck.user.mustChangePassword) {
+      router.replace('/change-password');
+      return;
+    }
     if (authCheck.user.portalType !== 'platform_admin') {
       router.push(resolveAuthorizedPortalPath(authCheck.user));
       return;

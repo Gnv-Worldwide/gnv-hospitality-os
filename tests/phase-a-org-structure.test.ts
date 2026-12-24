@@ -18,6 +18,7 @@ import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
 import { registerRider } from '@/lib/domain/delivery';
 import { countBillableActiveStaff, getBusinessSubscriptionSummary } from '@/lib/saas/subscriptions';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
+import { POST as changePasswordRoute } from '@/app/api/auth/change-password/route';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
 import { GET as riderWorkspaceRoute } from '@/app/api/rider/workspace/route';
 import { POST as createBranchRoute } from '@/app/api/manager/branches/route';
@@ -330,7 +331,7 @@ describe('Phase A: Single-Owner Governance, Canonical Seats, Lifecycle Triggers,
     expect(extraRider.status).toBe(403);
     expect((await extraRider.json()).code).toBe('STAFF_LIMIT_REACHED');
 
-    // Rider logs in cleanly; archiving rider via employees revokes sessions, frees seat, and suspends rider row
+    // Rider logs in cleanly and completes mandatory first-login activation; archiving rider revokes sessions
     const riderLogin = await loginRoute(
       makeJsonReq('http://localhost/api/auth/login', 'POST', {
         email: 'musa.rider@savannabistro.test',
@@ -338,7 +339,16 @@ describe('Phase A: Single-Owner Governance, Canonical Seats, Lifecycle Triggers,
       })
     );
     expect(riderLogin.status).toBe(200);
-    const riderCookie = riderLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const riderChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        riderLogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    expect(riderChg.status).toBe(200);
+    const riderCookie = riderChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
     const beforeSess = (await db
       .prepare(`SELECT COUNT(*) AS cnt FROM sessions WHERE user_id = ? AND revoked_at IS NULL`)
       .get(riderUserId)) as { cnt: number };
@@ -431,7 +441,7 @@ describe('Phase A: Single-Owner Governance, Canonical Seats, Lifecycle Triggers,
     const loginBefore = await loginRoute(
       makeJsonReq('http://localhost/api/auth/login', 'POST', {
         email: 'musa.rider@savannabistro.test',
-        password: 'Password123!',
+        password: 'ActivePassword123!',
       })
     );
     expect(loginBefore.status).toBe(200);
@@ -500,7 +510,7 @@ describe('Phase A: Single-Owner Governance, Canonical Seats, Lifecycle Triggers,
     const loginAfter = await loginRoute(
       makeJsonReq('http://localhost/api/auth/login', 'POST', {
         email: 'musa.rider@savannabistro.test',
-        password: 'Password123!',
+        password: 'ActivePassword123!',
       })
     );
     expect(loginAfter.status).toBe(200);

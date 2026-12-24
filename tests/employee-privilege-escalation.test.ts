@@ -17,6 +17,7 @@ import { GET as authMeGet } from '@/app/api/auth/me/route';
 import { GET as staffWorkspaceGet } from '@/app/api/staff/workspace/route';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
+import { POST as changePasswordRoute } from '@/app/api/auth/change-password/route';
 import { PATCH as superAdminBizPatch } from '@/app/api/super-admin/businesses/[id]/route';
 import {
   GET as managerEmpGet,
@@ -156,7 +157,15 @@ describe('C-1 Security Remediation: Employee Management Privilege Escalation', (
         password: 'Password123!',
       })
     );
-    bizAManagerCookie = mgrLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const mgrChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        mgrLogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    bizAManagerCookie = mgrChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
     expect(bizAManagerCookie).toBeTruthy();
 
     // CEO creates a Branch Manager for Branch 1
@@ -183,7 +192,15 @@ describe('C-1 Security Remediation: Employee Management Privilege Escalation', (
         password: 'Password123!',
       })
     );
-    bizABranch1MgrCookie = bmLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const bmChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        bmLogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    bizABranch1MgrCookie = bmChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
     expect(bizABranch1MgrCookie).toBeTruthy();
 
     // CEO creates waiters in Branch 1 and Branch 2
@@ -658,7 +675,15 @@ describe('C-1 Security Remediation: Employee Management Privilege Escalation', (
         password: 'Password123!',
       })
     );
-    const targetCookie = targetLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const targetChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        targetLogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    const targetCookie = targetChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
     expect(targetCookie).toBeTruthy();
 
     // Verify token works before demotion
@@ -705,7 +730,15 @@ describe('C-1 Security Remediation: Employee Management Privilege Escalation', (
         password: 'Password123!',
       })
     );
-    const w1Cookie = w1Login.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const w1Chg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        w1Login.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    const w1Cookie = w1Chg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
     expect(w1Cookie).toBeTruthy();
 
     const permRevokeRes = await managerEmpPatch(

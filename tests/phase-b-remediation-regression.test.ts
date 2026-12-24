@@ -21,6 +21,7 @@ import { createAndRouteOrder } from '@/lib/domain/orders';
 import { createReservation } from '@/lib/domain/reservations';
 import { evaluateMenuForBusiness } from '@/lib/menu/scheduler';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
+import { POST as changePasswordRoute } from '@/app/api/auth/change-password/route';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
 import { GET as listSessionsRoute, DELETE as deleteSessionRoute } from '@/app/api/auth/sessions/route';
 import { POST as createBranchRoute } from '@/app/api/manager/branches/route';
@@ -163,7 +164,15 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         password: 'Password123!',
       })
     );
-    gmCookie = gmLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const gmChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        gmLogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    gmCookie = gmChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
     // Create Branch B & Department B
     const bCreate = await createBranchRoute(
@@ -219,7 +228,15 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         password: 'Password123!',
       })
     );
-    bmACookie = bmALogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const bmAChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        bmALogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    bmACookie = bmAChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
     const bmBRes = await createEmployeeRoute(
       makeJsonReq(
@@ -242,7 +259,15 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         password: 'Password123!',
       })
     );
-    bmBCookie = bmBLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const bmBChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        bmBLogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    bmBCookie = bmBChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
     // Products A & B
     const pARes = await managerProductsPostRoute(
@@ -894,7 +919,15 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         password: 'Password123!',
       })
     );
-    const rCookie = rLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const rChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        rLogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    const rCookie = rChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
     const rOnline = await riderWorkspacePatchRoute(
       makeJsonReq('http://localhost/api/rider/workspace', 'PATCH', { availabilityStatus: 'available' }, rCookie)
     );
@@ -1160,7 +1193,15 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         password: 'Password123!',
       })
     );
-    const delCookie = delLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const delChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        delLogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    const delCookie = delChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
     // Create Branch C (not delegated to Ngozi) for cross_branch_attempt alert check
     const cCreate = await createBranchRoute(
@@ -1333,7 +1374,15 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         password: 'Password123!',
       })
     );
-    const opsCookie = opsLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const opsChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        opsLogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    const opsCookie = opsChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
     // 1. HIGH: Denied cross-branch alert inside failing withTenantTransaction persists after caller rollback
     const alertsBefore = (await db
@@ -1589,7 +1638,15 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         password: 'Password123!',
       })
     );
-    const refundStaffCookie = refundLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const refundChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        refundLogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    const refundStaffCookie = refundChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
     const mixedFolioId = newId('fol');
     const ownChargeId = newId('chg');

@@ -40,6 +40,8 @@ export async function GET(req: NextRequest) {
       alerts,
       pendingApprovalsRow,
       recentAuditLogs,
+      workforceActivity,
+      workforceNotifications,
       pendingTransfer,
     ] = await Promise.all([
       getBusinessWorkforceSummary(db, session.businessId),
@@ -79,6 +81,32 @@ export async function GET(req: NextRequest) {
       withTenantTransaction(session.businessId, (tx) =>
         tx
           .prepare(
+            `SELECT a.*, br.name AS branch_name
+             FROM audit_logs a
+             LEFT JOIN branches br ON br.id = a.branch_id
+             WHERE a.business_id = ?
+               AND (a.entity_type IN ('employee', 'employee_invitation', 'ownership_transfer', 'user')
+                    OR a.action LIKE 'employee_%'
+                    OR a.action LIKE 'password_%')
+             ORDER BY a.created_at DESC
+             LIMIT 30`
+          )
+          .all(session.businessId)
+      ),
+      withTenantTransaction(session.businessId, (tx) =>
+        tx
+          .prepare(
+            `SELECT id, category, title, message, link_url, is_read, created_at
+             FROM notifications
+             WHERE business_id = ? AND recipient_user_id = ? AND category = 'workforce'
+             ORDER BY created_at DESC
+             LIMIT 20`
+          )
+          .all(session.businessId, session.userId)
+      ),
+      withTenantTransaction(session.businessId, (tx) =>
+        tx
+          .prepare(
             `SELECT ot.id, ot.from_user_id, ot.to_user_id, ot.to_employee_id, ot.status, ot.reason,
                     ot.expires_at, ot.created_at, u.full_name AS target_name, u.email AS target_email
              FROM ownership_transfers ot
@@ -101,6 +129,8 @@ export async function GET(req: NextRequest) {
       alerts: alerts.slice(0, 15),
       pendingApprovalsCount: Number(pendingApprovalsRow?.cnt || 0),
       recentAuditLogs,
+      workforceActivity,
+      workforceNotifications,
       pendingOwnershipTransfer: pendingTransfer || null,
     });
   } catch (err) {

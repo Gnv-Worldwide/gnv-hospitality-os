@@ -28,8 +28,10 @@ import {
 import {
   ALL_PERMISSIONS,
   getStaffRoleRank,
+  isManagementRole,
   isValidStaffRole,
   PERMISSIONS,
+  RECRUITMENT_PERMISSION_CONTROLS,
   ROLE_DEFAULT_PERMISSIONS,
   StaffRole,
   VALID_STAFF_ROLES,
@@ -74,6 +76,11 @@ export interface WorkforceEmployeeRow {
   permissionOverrides?: { grants: string[]; revokes: string[] };
   effectivePermissions?: string[];
   delegatedBranchIds?: string[];
+  mustChangePassword?: boolean;
+  activatedAt?: string | null;
+  createdByUserId?: string | null;
+  createdByName?: string | null;
+  createdByEmail?: string | null;
 }
 
 export interface WorkforceSummaryData {
@@ -267,6 +274,7 @@ export function WorkforceManagementPanel({
     return VALID_STAFF_ROLES.filter((r) => {
       if (r === 'ceo') return false;
       if (isCeo) return true;
+      if (isManagementRole(r)) return false;
       return getStaffRoleRank(r) < callerRank;
     });
   }, [isCeo, callerRole]);
@@ -280,6 +288,14 @@ export function WorkforceManagementPanel({
 
   const canDelegateBranches = isCeo || callerRole === 'manager';
   const canManageStaff = isCeo || callerPermissions.includes(PERMISSIONS.STAFF_MANAGE);
+  const canCreateEmployee = isCeo || (canManageStaff && callerPermissions.includes(PERMISSIONS.CREATE_EMPLOYEE));
+  const canInviteEmployee = isCeo || (canManageStaff && callerPermissions.includes(PERMISSIONS.INVITE_EMPLOYEE));
+  const canEditEmployee = isCeo || (canManageStaff && callerPermissions.includes(PERMISSIONS.EDIT_EMPLOYEE));
+  const canAssignBranch = isCeo || (canManageStaff && callerPermissions.includes(PERMISSIONS.ASSIGN_EMPLOYEE_BRANCH));
+  const canAssignDepartment = isCeo || (canManageStaff && callerPermissions.includes(PERMISSIONS.ASSIGN_EMPLOYEE_DEPARTMENT));
+  const canSuspendEmployee = isCeo || (canManageStaff && callerPermissions.includes(PERMISSIONS.SUSPEND_EMPLOYEE));
+  const canReactivateEmployee = isCeo || (canManageStaff && callerPermissions.includes(PERMISSIONS.REACTIVATE_EMPLOYEE));
+  const canArchiveEmployee = isCeo || (canManageStaff && callerPermissions.includes(PERMISSIONS.ARCHIVE_EMPLOYEE));
 
   const loadWorkforce = useCallback(async () => {
     setLoading(true);
@@ -386,7 +402,9 @@ export function WorkforceManagementPanel({
           fullName: createForm.fullName,
           email: createForm.email,
           phone: createForm.phone,
-          ...(createMode === 'direct' ? { password: createForm.password } : {}),
+          ...(createMode === 'direct'
+            ? { temporaryPassword: createForm.password, password: createForm.password }
+            : {}),
           role: createForm.role,
           branchId: targetBranch,
           departmentId: createForm.departmentId || null,
@@ -411,7 +429,7 @@ export function WorkforceManagementPanel({
       } else {
         setFeedback({
           tone: 'ok',
-          text: `Individual account activated for ${createForm.fullName} (${ROLE_LABELS[createForm.role] || createForm.role}).`,
+          text: `Employee account created for ${createForm.fullName} (${ROLE_LABELS[createForm.role] || createForm.role}) with a temporary password. They will be prompted to create a new password on first login.`,
         });
       }
       setCreateForm({
@@ -753,20 +771,24 @@ export function WorkforceManagementPanel({
           </div>
           {canManageStaff && (
             <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={() => setCreateMode(createMode === 'invite' ? 'none' : 'invite')}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 px-3.5 py-2 text-xs font-semibold"
-              >
-                <Mail className="w-3.5 h-3.5" /> Invite by Email
-              </button>
-              <button
-                type="button"
-                onClick={() => setCreateMode(createMode === 'direct' ? 'none' : 'direct')}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white px-3.5 py-2 text-xs font-semibold"
-              >
-                <UserPlus className="w-3.5 h-3.5" /> Create Employee Account
-              </button>
+              {canInviteEmployee && (
+                <button
+                  type="button"
+                  onClick={() => setCreateMode(createMode === 'invite' ? 'none' : 'invite')}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 px-3.5 py-2 text-xs font-semibold"
+                >
+                  <Mail className="w-3.5 h-3.5" /> Invite by Email
+                </button>
+              )}
+              {canCreateEmployee && (
+                <button
+                  type="button"
+                  onClick={() => setCreateMode(createMode === 'direct' ? 'none' : 'direct')}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white px-3.5 py-2 text-xs font-semibold"
+                >
+                  <UserPlus className="w-3.5 h-3.5" /> Create Employee Account
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -810,23 +832,28 @@ export function WorkforceManagementPanel({
                 className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
               />
               {createMode === 'direct' && (
-                <div className="relative">
-                  <input
-                    required
-                    type={showCreatePassword ? 'text' : 'password'}
-                    value={createForm.password}
-                    onChange={(e) => setCreateForm({ ...createForm, password: e.target.value })}
-                    placeholder="Initial password (min 6 chars)"
-                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 pr-9"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowCreatePassword((v) => !v)}
-                    aria-label={showCreatePassword ? 'Hide password' : 'Show password'}
-                    className="absolute right-2.5 top-2.5 text-[var(--text-secondary)]"
-                  >
-                    {showCreatePassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
+                <div className="space-y-1">
+                  <label className="text-[11px] font-semibold text-amber-300 block">
+                    Temporary Password (First-Login Reset Required) *
+                  </label>
+                  <div className="relative">
+                    <input
+                      required
+                      type={showCreatePassword ? 'text' : 'password'}
+                      value={createForm.password}
+                      onChange={(e) => setCreateForm({ ...createForm, password: e.target.value })}
+                      placeholder="Temporary password (min 6 chars)"
+                      className="w-full rounded-xl border border-amber-500/40 bg-[var(--bg-app)] px-3 py-2 pr-9"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowCreatePassword((v) => !v)}
+                      aria-label={showCreatePassword ? 'Hide temporary password' : 'Show temporary password'}
+                      className="absolute right-2.5 top-2.5 text-[var(--text-secondary)]"
+                    >
+                      {showCreatePassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
               )}
               <select
@@ -841,6 +868,7 @@ export function WorkforceManagementPanel({
                 ))}
               </select>
               <select
+                disabled={!canAssignBranch}
                 value={createForm.branchId || nonArchivedBranches[0]?.id || ''}
                 onChange={(e) =>
                   setCreateForm({
@@ -850,7 +878,7 @@ export function WorkforceManagementPanel({
                     delegatedBranchIds: createForm.delegatedBranchIds.filter((id) => id !== e.target.value),
                   })
                 }
-                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 disabled:opacity-60"
               >
                 {nonArchivedBranches.map((b) => (
                   <option key={b.id} value={b.id}>
@@ -859,10 +887,11 @@ export function WorkforceManagementPanel({
                 ))}
               </select>
               <select
+                disabled={!canAssignDepartment}
                 value={createForm.departmentId}
                 onChange={(e) => setCreateForm({ ...createForm, departmentId: e.target.value })}
                 aria-label="Department Assignment"
-                className={`rounded-xl border bg-[var(--bg-app)] px-3 py-2 ${
+                className={`rounded-xl border bg-[var(--bg-app)] px-3 py-2 disabled:opacity-60 ${
                   isDepartmentRequiredForRole(createForm.role) && !createForm.departmentId
                     ? 'border-amber-500/60'
                     : 'border-[var(--border-subtle)]'
@@ -999,16 +1028,29 @@ export function WorkforceManagementPanel({
                   return (
                     <tr key={emp.id} className="border-b border-[var(--border-subtle)]/50 hover:bg-white/[0.02]">
                       <td className="py-2.5 pr-3">
-                        <div className="font-semibold flex items-center gap-1.5">
+                        <div className="font-semibold flex items-center gap-1.5 flex-wrap">
                           <span>{emp.full_name}</span>
                           {isOwnerAccount && (
                             <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px]">
                               Verified Owner
                             </span>
                           )}
+                          {emp.mustChangePassword && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[10px]">
+                              Password Reset Pending
+                            </span>
+                          )}
+                          {!emp.mustChangePassword && emp.activatedAt && !isOwnerAccount && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px]">
+                              Activated
+                            </span>
+                          )}
                         </div>
                         <div className="text-[11px] text-[var(--text-secondary)]">{emp.email}</div>
-                        <div className="text-[10px] text-[var(--text-secondary)] font-mono">{emp.employee_code}</div>
+                        <div className="text-[10px] text-[var(--text-secondary)] font-mono">
+                          {emp.employee_code}
+                          {emp.createdByName ? ` • Recruited by ${emp.createdByName}` : ''}
+                        </div>
                       </td>
                       <td className="py-2.5 pr-3">
                         <div className="font-medium">{ROLE_LABELS[emp.role] || emp.role}</div>
@@ -1057,27 +1099,31 @@ export function WorkforceManagementPanel({
                           {canEditTarget && !isOwnerAccount && (
                             <>
                               {emp.status === 'active' ? (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setStatusModal({ employee: emp, nextStatus: 'suspended', reason: '' })
-                                  }
-                                  className="px-2.5 py-1 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px] inline-flex items-center gap-1"
-                                >
-                                  <PauseCircle className="w-3 h-3" /> Suspend
-                                </button>
+                                canSuspendEmployee && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setStatusModal({ employee: emp, nextStatus: 'suspended', reason: '' })
+                                    }
+                                    className="px-2.5 py-1 rounded-lg border border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px] inline-flex items-center gap-1"
+                                  >
+                                    <PauseCircle className="w-3 h-3" /> Suspend
+                                  </button>
+                                )
                               ) : (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setStatusModal({ employee: emp, nextStatus: 'active', reason: '' })
-                                  }
-                                  className="px-2.5 py-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 text-[11px] inline-flex items-center gap-1"
-                                >
-                                  <PlayCircle className="w-3 h-3" /> Reactivate
-                                </button>
+                                canReactivateEmployee && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setStatusModal({ employee: emp, nextStatus: 'active', reason: '' })
+                                    }
+                                    className="px-2.5 py-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 text-[11px] inline-flex items-center gap-1"
+                                  >
+                                    <PlayCircle className="w-3 h-3" /> Reactivate
+                                  </button>
+                                )
                               )}
-                              {emp.status !== 'archived' && (
+                              {emp.status !== 'archived' && canArchiveEmployee && (
                                 <button
                                   type="button"
                                   onClick={() =>
@@ -1246,7 +1292,7 @@ export function WorkforceManagementPanel({
                     <div>
                       <label className="text-[var(--text-secondary)] block mb-1">Job Role</label>
                       <select
-                        disabled={selectedEmployee.role === 'ceo'}
+                        disabled={selectedEmployee.role === 'ceo' || !canEditEmployee}
                         value={editForm.role}
                         onChange={(e) => setEditForm({ ...editForm, role: e.target.value })}
                         className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 disabled:opacity-50"
@@ -1265,6 +1311,7 @@ export function WorkforceManagementPanel({
                     <div>
                       <label className="text-[var(--text-secondary)] block mb-1">Primary Branch</label>
                       <select
+                        disabled={!canAssignBranch}
                         value={editForm.branchId}
                         onChange={(e) =>
                           setEditForm({
@@ -1274,7 +1321,7 @@ export function WorkforceManagementPanel({
                             delegatedBranchIds: editForm.delegatedBranchIds.filter((id) => id !== e.target.value),
                           })
                         }
-                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 disabled:opacity-50"
                       >
                         {nonArchivedBranches.map((b) => (
                           <option key={b.id} value={b.id}>
@@ -1291,9 +1338,10 @@ export function WorkforceManagementPanel({
                         )}
                       </label>
                       <select
+                        disabled={!canAssignDepartment}
                         value={editForm.departmentId}
                         onChange={(e) => setEditForm({ ...editForm, departmentId: e.target.value })}
-                        className={`w-full rounded-xl border bg-[var(--bg-app)] px-3 py-2 ${
+                        className={`w-full rounded-xl border bg-[var(--bg-app)] px-3 py-2 disabled:opacity-50 ${
                           isDepartmentRequiredForRole(editForm.role) && !editForm.departmentId
                             ? 'border-amber-500/60'
                             : 'border-[var(--border-subtle)]'
@@ -1359,6 +1407,59 @@ export function WorkforceManagementPanel({
 
               {drawerTab === 'permissions' && (
                 <div className="space-y-3">
+                  {isCeo &&
+                    (editForm.role === 'manager' ||
+                      editForm.role === 'branch_manager' ||
+                      editForm.role === 'delivery_manager') && (
+                      <div className="rounded-xl border border-sky-500/35 bg-sky-500/5 p-3 space-y-2">
+                        <div className="text-xs font-semibold text-sky-300 flex items-center gap-1.5">
+                          <Shield className="w-3.5 h-3.5" /> Manager Recruitment &amp; Workforce Delegation Controls
+                        </div>
+                        <p className="text-[11px] text-[var(--text-secondary)]">
+                          Toggle each workforce recruitment capability independently for this manager. Disabling a control
+                          immediately revokes that action server-side and in their manager portal.
+                        </p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {RECRUITMENT_PERMISSION_CONTROLS.map((ctrl) => {
+                            const inDefault = (
+                              ROLE_DEFAULT_PERMISSIONS[editForm.role as StaffRole] || []
+                            ).includes(ctrl.permission);
+                            const isGranted = editForm.grantOverrides.includes(ctrl.permission);
+                            const isRevoked = editForm.revokeOverrides.includes(ctrl.permission);
+                            const effective = (inDefault || isGranted) && !isRevoked;
+
+                            return (
+                              <label
+                                key={ctrl.permission}
+                                className="flex items-start justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] p-2 cursor-pointer"
+                              >
+                                <div>
+                                  <div className="text-xs font-semibold">{ctrl.label}</div>
+                                  <div className="text-[10px] text-[var(--text-secondary)]">{ctrl.description}</div>
+                                </div>
+                                <input
+                                  type="checkbox"
+                                  checked={effective}
+                                  onChange={(e) => {
+                                    const nextChecked = e.target.checked;
+                                    let nextGrants = editForm.grantOverrides.filter((p) => p !== ctrl.permission);
+                                    let nextRevokes = editForm.revokeOverrides.filter((p) => p !== ctrl.permission);
+                                    if (nextChecked && !inDefault) nextGrants = [...nextGrants, ctrl.permission];
+                                    if (!nextChecked && inDefault) nextRevokes = [...nextRevokes, ctrl.permission];
+                                    setEditForm({
+                                      ...editForm,
+                                      grantOverrides: nextGrants,
+                                      revokeOverrides: nextRevokes,
+                                    });
+                                  }}
+                                />
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
                   <div className="rounded-xl border border-[var(--border-subtle)] p-3 text-[11px] text-[var(--text-secondary)] flex items-center gap-2">
                     <KeyRound className="w-4 h-4 text-sky-400 shrink-0" />
                     <span>
@@ -1383,7 +1484,7 @@ export function WorkforceManagementPanel({
                           <span className="font-mono text-[11px]">{perm}</span>
                           <input
                             type="checkbox"
-                            disabled={selectedEmployee.role === 'ceo'}
+                            disabled={selectedEmployee.role === 'ceo' || !canEditEmployee}
                             checked={effective}
                             onChange={(e) => {
                               const nextChecked = e.target.checked;
@@ -1438,7 +1539,9 @@ export function WorkforceManagementPanel({
                 >
                   Close
                 </button>
-                {canManageStaff && selectedEmployee.user_id !== callerUserId && selectedEmployee.role !== 'ceo' && (
+                {(isCeo || (canManageStaff && (canEditEmployee || canAssignBranch || canAssignDepartment))) &&
+                  selectedEmployee.user_id !== callerUserId &&
+                  selectedEmployee.role !== 'ceo' && (
                   <button
                     type="submit"
                     disabled={submitting}

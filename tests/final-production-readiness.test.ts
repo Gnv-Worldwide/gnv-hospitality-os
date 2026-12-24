@@ -18,6 +18,7 @@ import { saveGuestIdDocumentToPrivateStorage } from '@/lib/domain/guest-registra
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
 import { POST as authRegisterRoute } from '@/app/api/auth/register/route';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
+import { POST as changePasswordRoute } from '@/app/api/auth/change-password/route';
 import { PATCH as superAdminBizPatch } from '@/app/api/super-admin/businesses/[id]/route';
 import { POST as managerEmpPost } from '@/app/api/manager/employees/route';
 import { POST as customerOrdersPost } from '@/app/api/customer/orders/route';
@@ -146,7 +147,7 @@ describe('HOSPITALITY OS — Final Security Hardening & Production Readiness', (
       )
     );
 
-    bizAKitchenCookie =
+    const kitPreCookie =
       (
         await loginRoute(
           makeJsonReq('http://localhost/api/auth/login', 'POST', {
@@ -155,14 +156,36 @@ describe('HOSPITALITY OS — Final Security Hardening & Production Readiness', (
           })
         )
       ).cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    bizAKitchenCookie =
+      (
+        await changePasswordRoute(
+          makeJsonReq(
+            'http://localhost/api/auth/change-password',
+            'POST',
+            { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+            kitPreCookie
+          )
+        )
+      ).cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
-    bizAAccountantCookie =
+    const accPreCookie =
       (
         await loginRoute(
           makeJsonReq('http://localhost/api/auth/login', 'POST', {
             email: 'acc@transcorpsec.test',
             password: 'Password123!',
           })
+        )
+      ).cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    bizAAccountantCookie =
+      (
+        await changePasswordRoute(
+          makeJsonReq(
+            'http://localhost/api/auth/change-password',
+            'POST',
+            { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+            accPreCookie
+          )
         )
       ).cookies.get(SESSION_COOKIE_NAME)?.value || '';
 

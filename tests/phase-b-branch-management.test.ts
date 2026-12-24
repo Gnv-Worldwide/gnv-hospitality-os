@@ -15,6 +15,7 @@ import { getBusinessSubscriptionSummary } from '@/lib/saas/subscriptions';
 import { setRiderAvailability } from '@/lib/domain/delivery';
 import { subscribeBusinessEvents } from '@/lib/events/bus';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
+import { POST as changePasswordRoute } from '@/app/api/auth/change-password/route';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
 import { GET as listBranchesRoute, POST as createBranchRoute, PATCH as patchBranchRoute } from '@/app/api/manager/branches/route';
 import { GET as getBranchDetailRoute, PATCH as patchBranchDetailRoute, DELETE as deleteBranchRoute } from '@/app/api/manager/branches/[id]/route';
@@ -725,7 +726,15 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
         password: 'Password123!',
       })
     );
-    const bmCookie = bmLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const bmChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        bmLogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    const bmCookie = bmChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
     // Branch manager CANNOT create or temporarily close branches -> 403
     const bmCreateBr = await createBranchRoute(
@@ -802,7 +811,7 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
     const bmLogin2 = await loginRoute(
       makeJsonReq('http://localhost/api/auth/login', 'POST', {
         email: 'tunde.bm@royalpalm.test',
-        password: 'Password123!',
+        password: 'ActivePassword123!',
       })
     );
     const bmCookie2 = bmLogin2.cookies.get(SESSION_COOKIE_NAME)?.value || '';
@@ -846,7 +855,15 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
         password: 'Password123!',
       })
     );
-    const accCookie = accLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const accChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        accLogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    const accCookie = accChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
     const accIkoyi = await accountantDashboardRoute(
       makeJsonReq(`http://localhost/api/accountant/dashboard?branchId=${ikoyiBranch.id}`, 'GET', undefined, accCookie)

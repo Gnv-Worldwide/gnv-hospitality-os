@@ -70,6 +70,7 @@ export interface AuthSession {
   employeeId: string | null;
   role: string | null;
   permissions: string[];
+  mustChangePassword?: boolean;
   customerId: string | null;
   riderId: string | null;
   riderType: 'business_owned' | 'external_pool' | null;
@@ -147,7 +148,7 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
     .prepare(
       `SELECT s.id AS session_id, s.user_id, s.business_id AS session_business_id, s.branch_id AS session_branch_id,
               s.expires_at, s.revoked_at,
-              u.email, u.full_name, u.portal_type, u.platform_role, u.email_verified, u.is_active AS user_active,
+              u.email, u.full_name, u.portal_type, u.platform_role, u.email_verified, u.is_active AS user_active, u.must_change_password,
               e.id AS employee_id, e.business_id AS emp_business_id, e.branch_id AS emp_branch_id,
               e.delegated_branches_json, e.department_id, e.role, e.permissions_json, e.permission_overrides_json, e.status AS emp_status,
               d.type AS department_type, d.name AS department_name,
@@ -227,6 +228,7 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
     employeeId: (row.employee_id || null) as string | null,
     role: (row.role || (row.rider_id ? 'rider' : null)) as string | null,
     permissions,
+    mustChangePassword: Number(row.must_change_password ?? 0) === 1,
     customerId: (row.customer_id || null) as string | null,
     riderId: (row.rider_id || null) as string | null,
     riderType: (row.rider_type || null) as 'business_owned' | 'external_pool' | null,
@@ -306,10 +308,20 @@ export async function refreshActiveSession(req?: NextRequest): Promise<{
   };
 }
 
-export async function requireSession(req?: NextRequest): Promise<AuthSession> {
+export async function requireSession(
+  req?: NextRequest,
+  options?: { allowPasswordChangeRequired?: boolean }
+): Promise<AuthSession> {
   const session = await getCurrentSession(req);
   if (!session) {
     throw new AuthError('Authentication required', 401, 'UNAUTHORIZED');
+  }
+  if (session.mustChangePassword && !options?.allowPasswordChangeRequired) {
+    throw new AuthError(
+      'Password change required before accessing this resource',
+      403,
+      'PASSWORD_CHANGE_REQUIRED'
+    );
   }
   return session;
 }

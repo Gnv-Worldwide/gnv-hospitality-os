@@ -15,6 +15,7 @@ import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
 import { POST as registerCustomerRoute } from '@/app/api/auth/register/route';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
+import { POST as changePasswordRoute } from '@/app/api/auth/change-password/route';
 import { POST as managerProductsPost } from '@/app/api/manager/products/route';
 import { GET as customerOrdersGet, POST as customerOrdersPost } from '@/app/api/customer/orders/route';
 import { GET as customerQuoteGet, POST as customerQuotePost } from '@/app/api/customer/delivery-quote/route';
@@ -581,12 +582,23 @@ describe('Order Acceptance, ETA Workflow, Delivery Pricing, Hybrid Riders & Live
     expect(rPoolRes.status).toBe(201);
     poolRiderId = (await rPoolRes.json()).rider.id;
 
-    // Login own rider & external pool rider -> redirects to /rider
+    // Login own rider & external pool rider -> business-owned rider requires first-login password change
     const lOwn = await loginRoute(
       reqWithCookie('http://localhost/api/auth/login', 'POST', { email: 'emeka.rider@pannagrill.ng', password: 'RiderPass123!' })
     );
-    expect((await lOwn.json()).redirectTo).toBe('/rider');
-    ownRiderCookie = lOwn.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    expect((await lOwn.json()).redirectTo).toBe('/change-password');
+    const preOwnRiderCookie = lOwn.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const chgOwn = await changePasswordRoute(
+      reqWithCookie(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'RiderPass123!', newPassword: 'RiderActive123!', confirmPassword: 'RiderActive123!' },
+        preOwnRiderCookie
+      )
+    );
+    expect(chgOwn.status).toBe(200);
+    expect((await chgOwn.json()).redirectTo).toBe('/rider');
+    ownRiderCookie = chgOwn.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
     const lPool = await loginRoute(
       reqWithCookie('http://localhost/api/auth/login', 'POST', { email: 'sadiq.pool@swiftdispatch.ng', password: 'RiderPass123!' })

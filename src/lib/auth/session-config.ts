@@ -65,7 +65,9 @@ export function resolveAuthorizedPortalPath(user: {
   portalType?: string | null;
   role?: string | null;
   riderId?: string | null;
+  mustChangePassword?: boolean | number | null;
 }): string {
+  if (Boolean(user.mustChangePassword)) return '/change-password';
   if (user.portalType === 'platform_admin') return '/super-admin';
   if (user.role === 'rider' || user.riderId) return '/rider';
   if (user.portalType === 'ceo' && user.role === 'ceo') return '/ceo';

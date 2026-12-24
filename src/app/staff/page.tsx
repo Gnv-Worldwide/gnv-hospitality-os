@@ -201,6 +201,10 @@ export default function StaffPortalPage() {
         if (cachedMenu) setStaffMenu(cachedMenu);
         return;
       }
+      if (authCheck.user.mustChangePassword) {
+        router.replace('/change-password');
+        return;
+      }
       setSessionUserId(String(authCheck.user.userId || authCheck.user.id || ''));
       if (authCheck.sessionPolicy) {
         setSessionPolicy(authCheck.sessionPolicy);

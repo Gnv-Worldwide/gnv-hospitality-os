@@ -28,6 +28,14 @@ export const PERMISSIONS = {
   ACCOUNTING_MANAGE: 'accounting.manage',
 
   STAFF_MANAGE: 'staff.manage',
+  CREATE_EMPLOYEE: 'staff.create',
+  INVITE_EMPLOYEE: 'staff.invite',
+  EDIT_EMPLOYEE: 'staff.edit',
+  ASSIGN_EMPLOYEE_BRANCH: 'staff.assign_branch',
+  ASSIGN_EMPLOYEE_DEPARTMENT: 'staff.assign_department',
+  SUSPEND_EMPLOYEE: 'staff.suspend',
+  REACTIVATE_EMPLOYEE: 'staff.reactivate',
+  ARCHIVE_EMPLOYEE: 'staff.archive',
   DEPARTMENTS_MANAGE: 'departments.manage',
   BRANCHES_MANAGE: 'branches.manage',
   LOSS_PREVENTION_MANAGE: 'loss_prevention.manage',
@@ -66,6 +74,72 @@ export type StaffRole =
   | 'accountant'
   | 'security'
   | 'rider';
+
+export interface RecruitmentPermissionControl {
+  key:
+    | 'CREATE_EMPLOYEE'
+    | 'INVITE_EMPLOYEE'
+    | 'EDIT_EMPLOYEE'
+    | 'ASSIGN_EMPLOYEE_BRANCH'
+    | 'ASSIGN_EMPLOYEE_DEPARTMENT'
+    | 'SUSPEND_EMPLOYEE'
+    | 'REACTIVATE_EMPLOYEE'
+    | 'ARCHIVE_EMPLOYEE';
+  permission: Permission;
+  label: string;
+  description: string;
+}
+
+export const RECRUITMENT_PERMISSION_CONTROLS: RecruitmentPermissionControl[] = [
+  {
+    key: 'CREATE_EMPLOYEE',
+    permission: PERMISSIONS.CREATE_EMPLOYEE,
+    label: 'Create Employee Account',
+    description: 'Allow creating individual logins with temporary passwords inside authorized branches.',
+  },
+  {
+    key: 'INVITE_EMPLOYEE',
+    permission: PERMISSIONS.INVITE_EMPLOYEE,
+    label: 'Invite Employee by Email',
+    description: 'Allow sending, resending, and revoking email onboarding invitations.',
+  },
+  {
+    key: 'EDIT_EMPLOYEE',
+    permission: PERMISSIONS.EDIT_EMPLOYEE,
+    label: 'Edit Employee Details',
+    description: 'Allow updating subordinate roles, names, phones, and permitted permissions.',
+  },
+  {
+    key: 'ASSIGN_EMPLOYEE_BRANCH',
+    permission: PERMISSIONS.ASSIGN_EMPLOYEE_BRANCH,
+    label: 'Assign / Transfer Branch',
+    description: 'Allow selecting or transferring employees within authorized branches.',
+  },
+  {
+    key: 'ASSIGN_EMPLOYEE_DEPARTMENT',
+    permission: PERMISSIONS.ASSIGN_EMPLOYEE_DEPARTMENT,
+    label: 'Assign Department',
+    description: 'Allow assigning or changing employee department within the selected branch.',
+  },
+  {
+    key: 'SUSPEND_EMPLOYEE',
+    permission: PERMISSIONS.SUSPEND_EMPLOYEE,
+    label: 'Suspend Employee',
+    description: 'Allow suspending active subordinate accounts and revoking their sessions.',
+  },
+  {
+    key: 'REACTIVATE_EMPLOYEE',
+    permission: PERMISSIONS.REACTIVATE_EMPLOYEE,
+    label: 'Reactivate Employee',
+    description: 'Allow reactivating suspended subordinate accounts within seat limits.',
+  },
+  {
+    key: 'ARCHIVE_EMPLOYEE',
+    permission: PERMISSIONS.ARCHIVE_EMPLOYEE,
+    label: 'Archive Employee',
+    description: 'Allow archiving former employees while preserving immutable audit history.',
+  },
+];
 
 export const ALL_PERMISSIONS: Permission[] = Object.values(PERMISSIONS);
 
@@ -136,6 +210,13 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<StaffRole, Permission[]> = {
     PERMISSIONS.REPORTS_EXECUTIVE,
     PERMISSIONS.EXPENSES_RECORD,
     PERMISSIONS.STAFF_MANAGE,
+    PERMISSIONS.CREATE_EMPLOYEE,
+    PERMISSIONS.INVITE_EMPLOYEE,
+    PERMISSIONS.EDIT_EMPLOYEE,
+    PERMISSIONS.ASSIGN_EMPLOYEE_BRANCH,
+    PERMISSIONS.ASSIGN_EMPLOYEE_DEPARTMENT,
+    PERMISSIONS.SUSPEND_EMPLOYEE,
+    PERMISSIONS.REACTIVATE_EMPLOYEE,
     PERMISSIONS.LOSS_PREVENTION_MANAGE,
     PERMISSIONS.CUSTOMERS_VIEW,
     PERMISSIONS.CUSTOMERS_MANAGE,

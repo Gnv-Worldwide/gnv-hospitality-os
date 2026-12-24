@@ -1,7 +1,8 @@
-import type { DbClient } from '@/lib/db/client';
+import { newId, type DbClient } from '@/lib/db/client';
 import {
   getStaffRoleRank,
   isCompanyWideManagementRole,
+  isManagementRole,
   isValidStaffRole,
   normalizeAndValidatePermissions,
   Permission,
@@ -70,6 +71,14 @@ export function assertCallerCanAssignAuthority(
   }
 
   if (caller.isCeo) return;
+
+  if (isManagementRole(targetRole)) {
+    throw new AuthError(
+      'Only the verified Business Owner / CEO can create, invite, or promote manager accounts.',
+      403,
+      'FORBIDDEN_ROLE_ESCALATION'
+    );
+  }
 
   if (getStaffRoleRank(targetRole) >= getStaffRoleRank(caller.role)) {
     throw new AuthError(
@@ -187,4 +196,37 @@ export async function resolveScopedBranchAndDepartment(
       throw new AuthError('Selected department does not belong to the selected branch', 400, 'INVALID_DEPARTMENT_BRANCH');
     }
   }
+}
+
+export async function notifyCeoWorkforceEvent(
+  tx: DbClient,
+  params: {
+    businessId: string;
+    title: string;
+    message: string;
+    category?: string;
+    linkUrl?: string;
+  }
+): Promise<void> {
+  const biz = (await tx
+    .prepare(`SELECT owner_user_id FROM businesses WHERE id = ? LIMIT 1`)
+    .get(params.businessId)) as { owner_user_id?: string | null } | undefined;
+  const ceoUserId = biz?.owner_user_id ? String(biz.owner_user_id) : null;
+  if (!ceoUserId) return;
+
+  await tx
+    .prepare(
+      `INSERT INTO notifications
+       (id, business_id, recipient_user_id, recipient_role, category, title, message, link_url, is_read)
+       VALUES (?, ?, ?, 'ceo', ?, ?, ?, ?, 0)`
+    )
+    .run(
+      newId('ntf'),
+      params.businessId,
+      ceoUserId,
+      params.category || 'workforce',
+      params.title,
+      params.message,
+      params.linkUrl || '/ceo'
+    );
 }

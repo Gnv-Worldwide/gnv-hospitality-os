@@ -118,6 +118,10 @@ export default function ManagerPortalPage() {
         return;
       }
 
+      if (authCheck.user.mustChangePassword) {
+        router.replace('/change-password');
+        return;
+      }
       if (isCeoAuthority(authCheck.user)) {
         const searchSuffix = typeof window !== 'undefined' ? window.location.search : '';
         router.replace(`/ceo${searchSuffix}`);

@@ -110,6 +110,10 @@ export default function AccountantPortalPage() {
         if (cached) setData(cached);
         return;
       }
+      if (authCheck.user.mustChangePassword) {
+        router.replace('/change-password');
+        return;
+      }
       const userPerms = Array.isArray(authCheck.user.permissions) ? authCheck.user.permissions.map(String) : [];
       if (
         authCheck.user.portalType === 'customer' ||

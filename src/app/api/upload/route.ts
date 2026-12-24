@@ -13,6 +13,12 @@ export async function POST(req: NextRequest) {
     }
 
     const session = await getCurrentSession(req);
+    if (session?.mustChangePassword) {
+      return NextResponse.json(
+        { error: 'Password change required before accessing this resource', code: 'PASSWORD_CHANGE_REQUIRED' },
+        { status: 403 }
+      );
+    }
     const formData = await req.formData();
     const file = formData.get('file');
     const purpose = String(formData.get('purpose') || 'brand_asset').trim();

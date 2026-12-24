@@ -4,6 +4,7 @@ import { hashPasswordAsync, validateNewPasswordPolicy } from '@/lib/auth/crypto'
 import {
   assertTrustedPermission,
   assertCallerCanAssignAuthority,
+  notifyCeoWorkforceEvent,
   resolveScopedBranchAndDepartment,
   validateDelegatedBranchIds,
   validateRequestedPermissions,
@@ -100,10 +101,13 @@ export async function GET(req: NextRequest) {
     const employees = (await db
       .prepare(
         `SELECT e.*, u.email, u.phone, u.full_name, u.portal_type, u.is_active AS user_active,
+                u.must_change_password, u.password_changed_at,
+                cu.full_name AS created_by_name, cu.email AS created_by_email,
                 b.name AS branch_name, b.code AS branch_code, b.status AS branch_status,
                 d.name AS department_name, d.type AS department_type
          FROM employees e
          JOIN users u ON u.id = e.user_id
+         LEFT JOIN users cu ON cu.id = e.created_by_user_id
          JOIN branches b ON b.id = e.branch_id
          LEFT JOIN departments d ON d.id = e.department_id
          WHERE e.business_id = ? ${branchWhere.clause} ${extraClauses.join(' ')}
@@ -123,6 +127,12 @@ export async function GET(req: NextRequest) {
             ? basePerms
             : applyPermissionOverrides(basePerms, overrides),
         delegatedBranchIds: safeJsonParse<string[]>(e.delegated_branches_json, []),
+        mustChangePassword: Number(e.must_change_password ?? 0) === 1,
+        passwordChangedAt: e.password_changed_at || null,
+        activatedAt: e.activated_at || null,
+        createdByUserId: e.created_by_user_id || null,
+        createdByName: e.created_by_name || null,
+        createdByEmail: e.created_by_email || null,
       };
     });
 
@@ -156,12 +166,14 @@ export async function POST(req: NextRequest) {
     const db = await getDb();
     const caller = await getTrustedEmployeeAuthority(db, session.userId, session.businessId);
     assertTrustedPermission(caller, PERMISSIONS.STAFF_MANAGE);
+    assertTrustedPermission(caller, PERMISSIONS.CREATE_EMPLOYEE);
 
     const body = await parseBoundedJson(req, 32 * 1024);
     const fullName = String(body.fullName || '').trim();
     const email = String(body.email || '').trim().toLowerCase();
     const phone = String(body.phone || '').trim();
-    const passwordCheck = validateNewPasswordPolicy(body.password);
+    const rawTemporaryPassword = body.temporaryPassword !== undefined ? body.temporaryPassword : body.password;
+    const passwordCheck = validateNewPasswordPolicy(rawTemporaryPassword);
     const rawRole = body.role === undefined || body.role === null || body.role === '' ? 'waiter' : body.role;
     const role = validateRequestedRole(rawRole);
     const branchId = String(body.branchId || caller.branchId || '').trim();
@@ -182,6 +194,10 @@ export async function POST(req: NextRequest) {
     const effectiveRequestedPerms = applyPermissionOverrides(permissions, permissionOverrides);
     assertCallerCanAssignAuthority(caller, role, effectiveRequestedPerms);
 
+    if (departmentId) {
+      assertTrustedPermission(caller, PERMISSIONS.ASSIGN_EMPLOYEE_DEPARTMENT);
+    }
+
     await resolveScopedBranchAndDepartment(db, session, caller, branchId, departmentId);
     const delegatedBranchIds = await validateDelegatedBranchIds(
       db,
@@ -190,6 +206,9 @@ export async function POST(req: NextRequest) {
       body.delegatedBranchIds,
       branchId
     );
+    if ((caller.branchId && branchId !== caller.branchId) || delegatedBranchIds.length > 0) {
+      assertTrustedPermission(caller, PERMISSIONS.ASSIGN_EMPLOYEE_BRANCH);
+    }
     const delegatedBranchesJson = JSON.stringify(delegatedBranchIds);
 
     const portalType = 'staff';
@@ -197,6 +216,7 @@ export async function POST(req: NextRequest) {
     const employeeId = newId('emp');
     const employeeCode = String(body.employeeCode || `EMP-${Math.floor(1000 + Math.random() * 9000)}-${newId('c').slice(-3).toUpperCase()}`);
     const passwordHash = await hashPasswordAsync(passwordCheck.password);
+    const now = nowIso();
 
     await withTenantTransaction(session.businessId, async (tx) => {
       await assertTransactionalQuota(tx, session.businessId, { checkStaffLimit: true });
@@ -212,15 +232,16 @@ export async function POST(req: NextRequest) {
 
       await tx
         .prepare(
-          `INSERT INTO users (id, email, phone, password_hash, full_name, portal_type)
-           VALUES (?, ?, ?, ?, ?, ?)`
+          `INSERT INTO users (id, email, phone, password_hash, full_name, portal_type, email_verified, email_verified_at, must_change_password)
+           VALUES (?, ?, ?, ?, ?, ?, 1, ?, 1)`
         )
-        .run(userId, email, phone, passwordHash, fullName, portalType);
+        .run(userId, email, phone, passwordHash, fullName, portalType, now);
 
       await tx
         .prepare(
-          `INSERT INTO employees (id, user_id, business_id, branch_id, department_id, role, employee_code, permissions_json, permission_overrides_json, delegated_branches_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO employees
+           (id, user_id, business_id, branch_id, department_id, role, employee_code, permissions_json, permission_overrides_json, delegated_branches_json, created_by_user_id, activated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
         )
         .run(
           employeeId,
@@ -232,7 +253,8 @@ export async function POST(req: NextRequest) {
           employeeCode,
           JSON.stringify(permissions),
           JSON.stringify(permissionOverrides),
-          delegatedBranchesJson
+          delegatedBranchesJson,
+          caller.userId
         );
 
       await recordAuditLog(tx, {
@@ -253,11 +275,38 @@ export async function POST(req: NextRequest) {
           departmentId,
           employeeCode,
           permissionsCount: permissions.length,
+          permissionsGranted: effectiveRequestedPerms,
+          createdByUserId: caller.userId,
+          actorRole: caller.role,
+          recruitedByManager: !caller.isCeo,
+          mustChangePassword: true,
         },
       });
+
+      if (!caller.isCeo) {
+        await notifyCeoWorkforceEvent(tx, {
+          businessId: session.businessId,
+          title: 'New Employee Created by Manager',
+          message: `${session.fullName} created ${fullName} (${role}) with a mandatory temporary password. First-login password setup is pending.`,
+          linkUrl: '/ceo',
+        });
+      }
     });
 
-    return NextResponse.json({ id: employeeId, userId, email, fullName, role, departmentId }, { status: 201 });
+    return NextResponse.json(
+      {
+        id: employeeId,
+        userId,
+        email,
+        fullName,
+        role,
+        branchId,
+        departmentId,
+        mustChangePassword: true,
+        createdByUserId: caller.userId,
+      },
+      { status: 201 }
+    );
   } catch (err) {
     return handleApiError(err);
   }
@@ -279,7 +328,7 @@ export async function PATCH(req: NextRequest) {
 
     const existing = (await db
       .prepare(
-        `SELECT e.*, u.portal_type AS target_portal_type
+        `SELECT e.*, u.portal_type AS target_portal_type, u.full_name AS target_full_name, u.phone AS target_phone
          FROM employees e
          JOIN users u ON u.id = e.user_id
          WHERE e.id = ?`
@@ -428,6 +477,40 @@ export async function PATCH(req: NextRequest) {
       typeof body.fullName === 'string' && body.fullName.trim() ? body.fullName.trim() : null;
     const nextPhone =
       typeof body.phone === 'string' ? body.phone.trim() : null;
+
+    const departmentChangedPre =
+      nextDepartmentId !== (existing.department_id ? String(existing.department_id) : null);
+    const statusChangedPre = nextStatus !== String(existing.status || 'active');
+    const permissionsChangedPre =
+      nextPermissionsJson !== String(existing.permissions_json || '[]') ||
+      nextOverridesJson !== String(existing.permission_overrides_json || '{"grants":[],"revokes":[]}');
+    const profileChanged =
+      (nextFullName !== null && nextFullName !== String(existing.target_full_name || '')) ||
+      (nextPhone !== null && nextPhone !== String(existing.target_phone || ''));
+
+    if (branchChanged || delegatedChanged) {
+      assertTrustedPermission(caller, PERMISSIONS.ASSIGN_EMPLOYEE_BRANCH);
+    }
+    if (departmentChangedPre) {
+      assertTrustedPermission(caller, PERMISSIONS.ASSIGN_EMPLOYEE_DEPARTMENT);
+    }
+    if (statusChangedPre) {
+      if (nextStatus === 'suspended' || nextStatus === 'terminated') {
+        assertTrustedPermission(caller, PERMISSIONS.SUSPEND_EMPLOYEE);
+      } else if (nextStatus === 'active') {
+        assertTrustedPermission(caller, PERMISSIONS.REACTIVATE_EMPLOYEE);
+      } else if (nextStatus === 'archived') {
+        assertTrustedPermission(caller, PERMISSIONS.ARCHIVE_EMPLOYEE);
+      }
+    }
+    if (
+      roleChanged ||
+      permissionsChangedPre ||
+      profileChanged ||
+      (!branchChanged && !delegatedChanged && !departmentChangedPre && !statusChangedPre)
+    ) {
+      assertTrustedPermission(caller, PERMISSIONS.EDIT_EMPLOYEE);
+    }
 
     const now = nowIso();
 
@@ -645,10 +728,22 @@ export async function PATCH(req: NextRequest) {
           role: nextRole,
           status: nextStatus,
           permissionsCount: effectiveAfterOverrides.length,
+          ...(permissionsChanged ? { permissionsGranted: effectiveAfterOverrides } : {}),
+          actorRole: caller.role,
           sessionsRevoked: shouldRevokeSessions,
           ...(typeof body.reason === 'string' && body.reason.trim() ? { reason: body.reason.trim() } : {}),
         },
       });
+
+      if (!caller.isCeo && (statusChanged || roleChanged || branchChanged || permissionsChanged)) {
+        const targetLabel = nextFullName || String(lockedEmp.target_full_name || employeeId);
+        await notifyCeoWorkforceEvent(tx, {
+          businessId: session.businessId,
+          title: `Workforce Update: ${auditAction.replace(/_/g, ' ')}`,
+          message: `${session.fullName} updated ${targetLabel} (${nextRole}, status: ${nextStatus}).`,
+          linkUrl: '/ceo',
+        });
+      }
     });
 
     return NextResponse.json({ ok: true });

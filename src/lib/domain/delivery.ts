@@ -657,23 +657,32 @@ export async function registerRider(
       await assertTransactionalQuota(tx, params.businessId, { checkStaffLimit: true });
     }
 
+    const mustChangePw = params.riderType === 'business_owned' ? 1 : 0;
     await tx
       .prepare(
         `INSERT INTO users (
            id, portal_type, full_name, email, phone, password_hash, is_active, email_verified,
-           email_verified_at, created_at, updated_at
-         ) VALUES (?, 'staff', ?, ?, ?, ?, 1, 1, ?, ?, ?)`
+           email_verified_at, must_change_password, created_at, updated_at
+         ) VALUES (?, 'staff', ?, ?, ?, ?, 1, 1, ?, ?, ?, ?)`
       )
-      .run(userId, params.fullName.trim(), email, phone, passwordHash, now, now, now);
+      .run(userId, params.fullName.trim(), email, phone, passwordHash, now, mustChangePw, now, now);
 
     if (params.riderType === 'business_owned' && params.businessId && resolvedBranchId) {
       await tx
         .prepare(
           `INSERT INTO employees (
-             id, business_id, branch_id, user_id, employee_code, role, permissions_json, status
-           ) VALUES (?, ?, ?, ?, ?, 'rider', ?, 'active')`
+             id, business_id, branch_id, user_id, employee_code, role, permissions_json, status, created_by_user_id, activated_at
+           ) VALUES (?, ?, ?, ?, ?, 'rider', ?, 'active', ?, NULL)`
         )
-        .run(newId('emp'), params.businessId, resolvedBranchId, userId, riderRef, JSON.stringify(ROLE_DEFAULT_PERMISSIONS.rider));
+        .run(
+          newId('emp'),
+          params.businessId,
+          resolvedBranchId,
+          userId,
+          riderRef,
+          JSON.stringify(ROLE_DEFAULT_PERMISSIONS.rider),
+          params.actorUserId || null
+        );
     }
 
     await tx

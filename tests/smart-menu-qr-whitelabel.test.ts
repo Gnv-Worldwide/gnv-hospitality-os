@@ -12,6 +12,7 @@ import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
 import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
+import { POST as changePasswordRoute } from '@/app/api/auth/change-password/route';
 import { POST as createEmployeeRoute } from '@/app/api/manager/employees/route';
 import { POST as createBranchRoute } from '@/app/api/manager/branches/route';
 import { GET as managerMenuGet, POST as managerMenuPost } from '@/app/api/manager/menu/route';
@@ -165,7 +166,16 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
       })
     );
     expect(kLogin.status).toBe(200);
-    bizAKitchenCookie = kLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const kChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        kLogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    expect(kChg.status).toBe(200);
+    bizAKitchenCookie = kChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
     // Create a QR Table on Business A
     const tblResA = await managerProductsPost(

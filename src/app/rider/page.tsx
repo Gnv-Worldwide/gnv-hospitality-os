@@ -89,6 +89,10 @@ export default function RiderPortalPage() {
       if (authCheck.status === 'transient_error') {
         return;
       }
+      if (authCheck.user.mustChangePassword) {
+        router.replace('/change-password');
+        return;
+      }
       if (authCheck.user.role !== 'rider' && !authCheck.user.riderId) {
         router.replace(resolveAuthorizedPortalPath(authCheck.user));
         return;

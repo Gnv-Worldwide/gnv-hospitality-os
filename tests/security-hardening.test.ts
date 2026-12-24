@@ -21,6 +21,7 @@ import { purgeExpiredGuestIdDocuments } from '@/lib/domain/guest-registration';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
 import { POST as authRegisterRoute } from '@/app/api/auth/register/route';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
+import { POST as changePasswordRoute } from '@/app/api/auth/change-password/route';
 import { PATCH as superAdminBizPatch } from '@/app/api/super-admin/businesses/[id]/route';
 import { POST as managerEmpPost } from '@/app/api/manager/employees/route';
 import { PATCH as managerSettingsPatch } from '@/app/api/manager/settings/route';
@@ -177,7 +178,15 @@ describe('HOSPITALITY OS — Security Hardening & Identification Data Protection
         password: 'Password123!',
       })
     );
-    hotelARecepCookie = recepLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const recepChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        recepLogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    hotelARecepCookie = recepChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
     const waiterLogin = await loginRoute(
       makeJsonReq('http://localhost/api/auth/login', 'POST', {
@@ -185,7 +194,15 @@ describe('HOSPITALITY OS — Security Hardening & Identification Data Protection
         password: 'Password123!',
       })
     );
-    hotelAWaiterCookie = waiterLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const waiterChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        waiterLogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    hotelAWaiterCookie = waiterChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
     // Add Hotel A rooms
     await db

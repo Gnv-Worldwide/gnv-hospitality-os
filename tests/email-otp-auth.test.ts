@@ -16,6 +16,7 @@ import { POST as registerBusinessRoute } from '@/app/api/businesses/register/rou
 import { POST as authRegisterRoute } from '@/app/api/auth/register/route';
 import { POST as verifyEmailRoute } from '@/app/api/auth/verify-email/route';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
+import { POST as changePasswordRoute } from '@/app/api/auth/change-password/route';
 import { GET as authMeRoute } from '@/app/api/auth/me/route';
 import { POST as resetPasswordRoute } from '@/app/api/auth/reset-password/route';
 import { GET as managerOverviewRoute } from '@/app/api/manager/overview/route';
@@ -411,8 +412,22 @@ describe('Email 6-Digit OTP Verification (Business Registration & Forgot Passwor
     );
     expect(staffLoginRes.status).toBe(200);
     const staffJson = await staffLoginRes.json();
-    expect(staffJson.redirectTo).toBe('/staff');
-    const staffCookie = staffLoginRes.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    expect(staffJson.redirectTo).toBe('/change-password');
+    const preStaffCookie = staffLoginRes.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    expect(
+      (await staffWorkspaceRoute(makeJsonReq('http://localhost/api/staff/workspace', 'GET', undefined, preStaffCookie))).status
+    ).toBe(403);
+    const staffChgRes = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: staffPassword, newPassword: 'StaffPasswordNew123!', confirmPassword: 'StaffPasswordNew123!' },
+        preStaffCookie
+      )
+    );
+    expect(staffChgRes.status).toBe(200);
+    expect((await staffChgRes.json()).redirectTo).toBe('/staff');
+    const staffCookie = staffChgRes.cookies.get(SESSION_COOKIE_NAME)?.value || '';
     expect(
       (await staffWorkspaceRoute(makeJsonReq('http://localhost/api/staff/workspace', 'GET', undefined, staffCookie))).status
     ).toBe(200);

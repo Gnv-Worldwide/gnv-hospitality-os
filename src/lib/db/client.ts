@@ -314,10 +314,14 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
   ensureColumnSqlite(database, 'employees', 'tax_rate_pct', 'REAL NOT NULL DEFAULT 0');
   ensureColumnSqlite(database, 'employees', 'default_allowance', 'REAL NOT NULL DEFAULT 0');
   ensureColumnSqlite(database, 'employees', 'default_deduction', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'users', 'must_change_password', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'users', 'password_changed_at', 'TEXT');
   ensureColumnSqlite(database, 'employees', 'delegated_branches_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumnSqlite(database, 'employees', 'permission_overrides_json', `TEXT NOT NULL DEFAULT '{"grants":[],"revokes":[]}'`);
   ensureColumnSqlite(database, 'employees', 'archived_at', 'TEXT');
   ensureColumnSqlite(database, 'employees', 'archived_by_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'employees', 'created_by_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'employees', 'activated_at', 'TEXT');
   ensureColumnSqlite(database, 'employees', 'updated_at', "TEXT NOT NULL DEFAULT ''");
   ensureColumnSqlite(database, 'subscriptions', 'trial_duration_days', 'INTEGER NOT NULL DEFAULT 7');
   ensureColumnSqlite(database, 'subscriptions', 'trial_started_at', 'TEXT');
@@ -354,6 +358,8 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
       'permission_overrides_json',
       'archived_at',
       'archived_by_user_id',
+      'created_by_user_id',
+      'activated_at',
       'status',
       'hired_at',
       'updated_at',
@@ -440,6 +446,8 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
           permission_overrides_json TEXT NOT NULL DEFAULT '{"grants":[],"revokes":[]}',
           archived_at TEXT,
           archived_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+          created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+          activated_at TEXT,
           status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended', 'terminated', 'archived')),
           hired_at TEXT NOT NULL DEFAULT (datetime('now')),
           updated_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -452,7 +460,7 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
           id, user_id, business_id, branch_id, department_id, role, employee_code, permissions_json,
           job_title, emergency_contact, employment_type, base_salary, pay_frequency, tax_rate_pct,
           default_allowance, default_deduction, delegated_branches_json, permission_overrides_json,
-          archived_at, archived_by_user_id, status, hired_at, updated_at
+          archived_at, archived_by_user_id, created_by_user_id, activated_at, status, hired_at, updated_at
         )
         SELECT
           ${colExpr('id', "''")},
@@ -475,6 +483,8 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
           ${colExpr('permission_overrides_json', `'{"grants":[],"revokes":[]}'`)},
           ${colExpr('archived_at', 'NULL')},
           ${colExpr('archived_by_user_id', 'NULL')},
+          ${colExpr('created_by_user_id', 'NULL')},
+          ${colExpr('activated_at', 'NULL')},
           ${colExpr('status', "'active'")},
           ${colExpr('hired_at', "datetime('now')")},
           ${colExpr('updated_at', "datetime('now')")}
@@ -556,6 +566,10 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
       database.exec('PRAGMA foreign_keys = ON;');
     }
   }
+
+  database.exec(
+    `CREATE INDEX IF NOT EXISTS idx_employees_created_by_user ON employees(business_id, created_by_user_id) WHERE created_by_user_id IS NOT NULL;`
+  );
 
   // Backfill owner_user_id on existing SQLite businesses only when an unambiguous single CEO exists.
   database.exec(`

@@ -6,6 +6,7 @@ import {
   verifyPasswordAsync,
 } from '@/lib/auth/crypto';
 import { createUserSession, SESSION_COOKIE_NAME, sessionCookieOptions } from '@/lib/auth/session';
+import { resolveAuthorizedPortalPath } from '@/lib/auth/session-config';
 import {
   checkRequestRateLimit,
   clearRateLimitBucket,
@@ -78,7 +79,7 @@ export async function POST(req: NextRequest) {
     const db = await getDb();
     const user = (await db
       .prepare(
-        `SELECT u.id, u.email, u.full_name, u.password_hash, u.portal_type, u.platform_role, u.email_verified, u.is_active,
+        `SELECT u.id, u.email, u.full_name, u.password_hash, u.portal_type, u.platform_role, u.email_verified, u.is_active, u.must_change_password,
                 e.business_id, e.branch_id, e.department_id, e.role, e.status AS emp_status,
                 d.type AS department_type, d.name AS department_name,
                 rd.id AS rider_id, rd.rider_type, rd.business_id AS rider_business_id, rd.branch_id AS rider_branch_id, rd.account_status AS rider_status
@@ -181,7 +182,8 @@ export async function POST(req: NextRequest) {
       ipAddress: ip,
     });
 
-    const redirectTo =
+    const requiresPasswordChange = Number(user.must_change_password ?? 0) === 1;
+    const defaultRedirectTo =
       user.portal_type === 'platform_admin'
         ? '/super-admin'
         : user.role === 'rider' || user.rider_id
@@ -193,6 +195,14 @@ export async function POST(req: NextRequest) {
         : user.portal_type === 'staff'
         ? '/staff'
         : '/customer';
+
+    const authorizedPortal = resolveAuthorizedPortalPath({
+      portalType: user.portal_type ? String(user.portal_type) : null,
+      role: user.role ? String(user.role) : null,
+      riderId: user.rider_id ? String(user.rider_id) : null,
+      mustChangePassword: false,
+    });
+    const redirectTo = requiresPasswordChange ? '/change-password' : defaultRedirectTo;
 
     const res = NextResponse.json({
       user: {
@@ -207,7 +217,10 @@ export async function POST(req: NextRequest) {
         departmentId: user.department_id,
         departmentType: user.department_type,
         departmentName: user.department_name,
+        mustChangePassword: requiresPasswordChange,
       },
+      requiresPasswordChange,
+      authorizedPortal,
       redirectTo,
     });
 

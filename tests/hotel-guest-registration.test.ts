@@ -13,6 +13,7 @@ import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
 import { POST as authRegisterRoute } from '@/app/api/auth/register/route';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
+import { POST as changePasswordRoute } from '@/app/api/auth/change-password/route';
 import { PATCH as superAdminBizPatch } from '@/app/api/super-admin/businesses/[id]/route';
 import { POST as managerEmpPost } from '@/app/api/manager/employees/route';
 import { PATCH as managerSettingsPatch } from '@/app/api/manager/settings/route';
@@ -154,13 +155,24 @@ describe('HOSPITALITY OS — Hotel Booking Customer Information & Guest Registra
         branchId: hotelABranchId,
       }, hotelACeoCookie)
     );
-    hotelARecepCookie =
+    const recepPreCookie =
       (
         await loginRoute(
           makeJsonReq('http://localhost/api/auth/login', 'POST', {
             email: 'ngozi@zumaheritage.test',
             password: 'Password123!',
           })
+        )
+      ).cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    hotelARecepCookie =
+      (
+        await changePasswordRoute(
+          makeJsonReq(
+            'http://localhost/api/auth/change-password',
+            'POST',
+            { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+            recepPreCookie
+          )
         )
       ).cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
@@ -174,13 +186,24 @@ describe('HOSPITALITY OS — Hotel Booking Customer Information & Guest Registra
         branchId: hotelABranchId,
       }, hotelACeoCookie)
     );
-    hotelAWaiterCookie =
+    const waiterPreCookie =
       (
         await loginRoute(
           makeJsonReq('http://localhost/api/auth/login', 'POST', {
             email: 'tunde@zumaheritage.test',
             password: 'Password123!',
           })
+        )
+      ).cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    hotelAWaiterCookie =
+      (
+        await changePasswordRoute(
+          makeJsonReq(
+            'http://localhost/api/auth/change-password',
+            'POST',
+            { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+            waiterPreCookie
+          )
         )
       ).cookies.get(SESSION_COOKIE_NAME)?.value || '';
 

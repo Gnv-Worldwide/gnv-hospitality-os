@@ -101,6 +101,10 @@ function CeoPortalContent() {
       }
       if (authCheck.status === 'transient_error') return;
 
+      if (authCheck.user.mustChangePassword) {
+        router.replace('/change-password');
+        return;
+      }
       if (authCheck.user.portalType !== 'ceo' || authCheck.user.role !== 'ceo') {
         router.replace(resolveAuthorizedPortalPath(authCheck.user));
         return;
@@ -482,20 +486,87 @@ function CeoPortalContent() {
         )}
 
         {activeTab === 'workforce' && (
-          <WorkforceManagementPanel
-            isCeo
-            callerUserId={sessionUserId || ''}
-            callerRole="ceo"
-            callerPermissions={sessionPermissions}
-            branches={branches}
-            departments={departments}
-            initialEmployees={employees}
-            initialSummary={workforceSummary}
-            salesByEmployee={metrics.salesByEmployee}
-            currency={currency}
-            onNavigateSubscription={() => setActiveTab('subscription')}
-            onChanged={loadAll}
-          />
+          <div className="space-y-6">
+            <WorkforceManagementPanel
+              isCeo
+              callerUserId={sessionUserId || ''}
+              callerRole="ceo"
+              callerPermissions={sessionPermissions}
+              branches={branches}
+              departments={departments}
+              initialEmployees={employees}
+              initialSummary={workforceSummary}
+              salesByEmployee={metrics.salesByEmployee}
+              currency={currency}
+              onNavigateSubscription={() => setActiveTab('subscription')}
+              onChanged={loadAll}
+            />
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 text-xs">
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-semibold">CEO Workforce Notifications</h3>
+                  <span className="text-[11px] text-[var(--text-secondary)]">
+                    {((ceoData?.workforceNotifications as Array<Record<string, unknown>>) || []).length} alert(s)
+                  </span>
+                </div>
+                <div className="space-y-2 max-h-72 overflow-y-auto">
+                  {((ceoData?.workforceNotifications as Array<Record<string, unknown>>) || []).length === 0 ? (
+                    <div className="py-4 text-[var(--text-secondary)]">
+                      No manager recruitment or employee activation alerts yet.
+                    </div>
+                  ) : (
+                    ((ceoData?.workforceNotifications as Array<Record<string, unknown>>) || []).map((n) => (
+                      <div
+                        key={String(n.id)}
+                        className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] p-3 space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-sky-300">{String(n.title || '')}</span>
+                          <span className="text-[10px] text-[var(--text-secondary)]">
+                            {String(n.created_at || '').slice(0, 19).replace('T', ' ')}
+                          </span>
+                        </div>
+                        <div className="text-[var(--text-secondary)]">{String(n.message || '')}</div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-semibold">Recent Workforce Recruitment &amp; Activation Activity</h3>
+                  <span className="text-[11px] text-[var(--text-secondary)]">Immutable Audit Feed</span>
+                </div>
+                <div className="space-y-2 max-h-72 overflow-y-auto">
+                  {((ceoData?.workforceActivity as Array<Record<string, unknown>>) || []).length === 0 ? (
+                    <div className="py-4 text-[var(--text-secondary)]">No workforce audit activity recorded yet.</div>
+                  ) : (
+                    ((ceoData?.workforceActivity as Array<Record<string, unknown>>) || []).map((a) => (
+                      <div
+                        key={String(a.id)}
+                        className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] p-3 space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold capitalize">
+                            {String(a.action || '').replace(/_/g, ' ')}
+                          </span>
+                          <span className="text-[10px] text-[var(--text-secondary)]">
+                            {String(a.created_at || '').slice(0, 19).replace('T', ' ')}
+                          </span>
+                        </div>
+                        <div className="text-[var(--text-secondary)]">
+                          Actor: <strong className="text-[var(--text-primary)]">{String(a.actor_name || a.actor_user_id || 'System')}</strong>
+                          {a.branch_name ? ` • Branch: ${String(a.branch_name)}` : ''}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
         )}
 
         {activeTab === 'branches' && (

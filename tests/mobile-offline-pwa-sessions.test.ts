@@ -12,6 +12,7 @@ import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
 import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
+import { POST as changePasswordRoute } from '@/app/api/auth/change-password/route';
 import { GET as meRoute } from '@/app/api/auth/me/route';
 import { DELETE as sessionsDeleteRoute, GET as sessionsGetRoute } from '@/app/api/auth/sessions/route';
 import { POST as createEmployeeRoute } from '@/app/api/manager/employees/route';
@@ -166,7 +167,16 @@ describe('HOSPITALITY OS — PWA, Multi-Device Sessions, Remote Revocation & Off
         'Mozilla/5.0 (Linux; Android 13; Tecno Spark 10)'
       )
     );
-    waiterPhoneCookie = wLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const wChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        wLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '',
+        'Mozilla/5.0 (Linux; Android 13; Tecno Spark 10)'
+      )
+    );
+    waiterPhoneCookie = wChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
     const bLogin = await loginRoute(
       makeJsonReq(
@@ -177,7 +187,16 @@ describe('HOSPITALITY OS — PWA, Multi-Device Sessions, Remote Revocation & Off
         'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)'
       )
     );
-    barTabletCookie = bLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const bChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        bLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '',
+        'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)'
+      )
+    );
+    barTabletCookie = bChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
     // Register unrelated Business B for cross-tenant device revocation isolation check
     const regB = await registerBusinessRoute(

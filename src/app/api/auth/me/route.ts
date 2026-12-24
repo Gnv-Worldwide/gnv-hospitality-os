@@ -5,6 +5,7 @@ import {
   getSessionInactivityTimeoutMs,
   getSessionWarningBeforeLogoutMs,
   isBusinessInactivityManagedPortal,
+  resolveAuthorizedPortalPath,
   SESSION_REFRESH_THROTTLE_MS,
 } from '@/lib/auth/session-config';
 import { handleApiError } from '@/lib/utils/format';
@@ -20,7 +21,7 @@ export async function GET(req: NextRequest) {
     let business = null;
     let branch = null;
 
-    if (session.businessId) {
+    if (!session.mustChangePassword && session.businessId) {
       business = await db
         .prepare(
           `SELECT b.id, b.slug, b.name, b.category, b.currency, b.tax_rate, b.service_charge_rate, b.default_closing_time, b.timezone, bp.logo_url
@@ -31,7 +32,7 @@ export async function GET(req: NextRequest) {
         .get(session.businessId);
     }
 
-    if (session.branchId) {
+    if (!session.mustChangePassword && session.branchId) {
       branch = await db
         .prepare(`SELECT id, name, code, city, state, country, closing_time, timezone FROM branches WHERE id = ?`)
         .get(session.branchId);
@@ -46,7 +47,21 @@ export async function GET(req: NextRequest) {
       expiresAt: session.expiresAt || new Date(Date.now() + inactivityTimeoutMs).toISOString(),
     };
 
-    return NextResponse.json({ user: session, business, branch, sessionPolicy });
+    const authorizedPortal = resolveAuthorizedPortalPath({
+      portalType: session.portalType,
+      role: session.role,
+      riderId: session.riderId,
+      mustChangePassword: false,
+    });
+
+    return NextResponse.json({
+      user: session,
+      business,
+      branch,
+      sessionPolicy,
+      requiresPasswordChange: session.mustChangePassword,
+      authorizedPortal,
+    });
   } catch (err) {
     return handleApiError(err);
   }

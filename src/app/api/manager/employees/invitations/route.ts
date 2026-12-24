@@ -86,6 +86,7 @@ export async function POST(req: NextRequest) {
     const db = await getDb();
     const caller = await getTrustedEmployeeAuthority(db, session.userId, session.businessId);
     assertTrustedPermission(caller, PERMISSIONS.STAFF_MANAGE);
+    assertTrustedPermission(caller, PERMISSIONS.INVITE_EMPLOYEE);
 
     const body = await parseBoundedJson(req, 32 * 1024);
     const role = validateRequestedRole(body.role || 'waiter');
@@ -93,6 +94,9 @@ export async function POST(req: NextRequest) {
     const departmentId = body.departmentId ? String(body.departmentId).trim() : null;
     if (!branchId) {
       return NextResponse.json({ error: 'Branch is required for employee invitations.' }, { status: 400 });
+    }
+    if (departmentId) {
+      assertTrustedPermission(caller, PERMISSIONS.ASSIGN_EMPLOYEE_DEPARTMENT);
     }
 
     const permissions = validateRequestedPermissions(body.permissions, role);
@@ -108,6 +112,9 @@ export async function POST(req: NextRequest) {
       body.delegatedBranchIds,
       branchId
     );
+    if ((caller.branchId && branchId !== caller.branchId) || delegatedBranchIds.length > 0) {
+      assertTrustedPermission(caller, PERMISSIONS.ASSIGN_EMPLOYEE_BRANCH);
+    }
 
     const result = await createEmployeeInvitation({
       session,
@@ -137,6 +144,7 @@ export async function DELETE(req: NextRequest) {
     const db = await getDb();
     const caller = await getTrustedEmployeeAuthority(db, session.userId, session.businessId);
     assertTrustedPermission(caller, PERMISSIONS.STAFF_MANAGE);
+    assertTrustedPermission(caller, PERMISSIONS.INVITE_EMPLOYEE);
 
     const { searchParams } = new URL(req.url);
     let invitationId = (searchParams.get('id') || '').trim();
@@ -198,6 +206,7 @@ export async function PATCH(req: NextRequest) {
     const db = await getDb();
     const caller = await getTrustedEmployeeAuthority(db, session.userId, session.businessId);
     assertTrustedPermission(caller, PERMISSIONS.STAFF_MANAGE);
+    assertTrustedPermission(caller, PERMISSIONS.INVITE_EMPLOYEE);
 
     const body = await parseBoundedJson<{ id?: string }>(req, 8 * 1024);
     const invitationId = String(body.id || '').trim();

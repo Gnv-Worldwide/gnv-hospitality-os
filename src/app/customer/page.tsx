@@ -360,6 +360,10 @@ function CustomerPortalContent() {
       return;
     }
     const meUser = authCheck.user;
+    if (meUser.mustChangePassword) {
+      router.replace('/change-password');
+      return;
+    }
     if (meUser.portalType !== 'customer') {
       router.push(resolveAuthorizedPortalPath(meUser));
       return;
