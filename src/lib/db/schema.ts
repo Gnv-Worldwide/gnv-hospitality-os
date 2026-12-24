@@ -38,11 +38,13 @@ CREATE TABLE IF NOT EXISTS businesses (
   trial_converted_at TEXT,
   trial_review_status TEXT NOT NULL DEFAULT 'none',
   trial_review_reason TEXT NOT NULL DEFAULT '',
+  owner_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   owner_email_canonical TEXT NOT NULL DEFAULT '',
   owner_phone_normalized TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+CREATE INDEX IF NOT EXISTS idx_businesses_owner_user ON businesses(owner_user_id) WHERE owner_user_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS business_profiles (
   business_id TEXT PRIMARY KEY REFERENCES businesses(id) ON DELETE CASCADE,
@@ -85,11 +87,18 @@ CREATE TABLE IF NOT EXISTS branches (
   closing_time TEXT NOT NULL DEFAULT '00:00',
   is_primary INTEGER NOT NULL DEFAULT 0,
   is_active INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'temporarily_closed', 'archived')),
+  closed_reason TEXT NOT NULL DEFAULT '',
+  closed_at TEXT,
+  archived_at TEXT,
+  closed_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE(business_id, code)
 );
 CREATE INDEX IF NOT EXISTS idx_branches_business ON branches(business_id);
 CREATE INDEX IF NOT EXISTS idx_branches_location ON branches(city, state, country);
+CREATE INDEX IF NOT EXISTS idx_branches_biz_active_count ON branches(business_id) WHERE status = 'active';
 
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
@@ -185,26 +194,31 @@ CREATE INDEX IF NOT EXISTS idx_customers_phone ON customers(phone_normalized, bu
 CREATE TABLE IF NOT EXISTS departments (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   name TEXT NOT NULL,
   type TEXT NOT NULL,
   description TEXT DEFAULT '',
   custodian_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   is_active INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'inactive', 'archived')),
+  archived_at TEXT,
+  archived_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   config_json TEXT NOT NULL DEFAULT '{}',
   default_prep_minutes INTEGER NOT NULL DEFAULT 20,
   response_sla_minutes INTEGER NOT NULL DEFAULT 5,
   notification_sound_enabled INTEGER NOT NULL DEFAULT 1,
   notification_prefs_json TEXT NOT NULL DEFAULT '{}',
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_departments_business ON departments(business_id, branch_id);
+CREATE INDEX IF NOT EXISTS idx_departments_biz_active ON departments(business_id, branch_id) WHERE status = 'active';
 
 CREATE TABLE IF NOT EXISTS employees (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   department_id TEXT REFERENCES departments(id) ON DELETE SET NULL,
   role TEXT NOT NULL,
   employee_code TEXT NOT NULL,
@@ -217,16 +231,22 @@ CREATE TABLE IF NOT EXISTS employees (
   tax_rate_pct REAL NOT NULL DEFAULT 0,
   default_allowance REAL NOT NULL DEFAULT 0,
   default_deduction REAL NOT NULL DEFAULT 0,
-  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended', 'terminated')),
+  delegated_branches_json TEXT NOT NULL DEFAULT '[]',
+  permission_overrides_json TEXT NOT NULL DEFAULT '{"grants":[],"revokes":[]}',
+  archived_at TEXT,
+  archived_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended', 'terminated', 'archived')),
   hired_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE(business_id, employee_code)
 );
 CREATE INDEX IF NOT EXISTS idx_employees_business ON employees(business_id, department_id);
+CREATE INDEX IF NOT EXISTS idx_employees_biz_status_role ON employees(business_id, status, role) WHERE status = 'active';
 
 CREATE TABLE IF NOT EXISTS tables (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   table_number TEXT NOT NULL,
   zone TEXT NOT NULL DEFAULT 'Main Hall',
   capacity INTEGER NOT NULL DEFAULT 4,
@@ -238,7 +258,7 @@ CREATE TABLE IF NOT EXISTS tables (
 CREATE TABLE IF NOT EXISTS room_categories (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   name TEXT NOT NULL,
   description TEXT DEFAULT '',
   base_price REAL NOT NULL,
@@ -250,7 +270,7 @@ CREATE TABLE IF NOT EXISTS room_categories (
 CREATE TABLE IF NOT EXISTS rooms (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   category_id TEXT NOT NULL REFERENCES room_categories(id) ON DELETE RESTRICT,
   room_number TEXT NOT NULL,
   floor TEXT DEFAULT '1',
@@ -269,7 +289,7 @@ CREATE TABLE IF NOT EXISTS reservations (
   id TEXT PRIMARY KEY,
   booking_ref TEXT NOT NULL UNIQUE,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE RESTRICT,
   customer_id TEXT REFERENCES customers(id) ON DELETE SET NULL,
   guest_name TEXT NOT NULL,
@@ -315,7 +335,7 @@ CREATE TABLE IF NOT EXISTS suppliers (
 CREATE TABLE IF NOT EXISTS product_categories (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
   name TEXT NOT NULL,
   default_prep_minutes INTEGER NOT NULL DEFAULT 20
 );
@@ -323,8 +343,8 @@ CREATE TABLE IF NOT EXISTS product_categories (
 CREATE TABLE IF NOT EXISTS products (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
+  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
   category_id TEXT REFERENCES product_categories(id) ON DELETE SET NULL,
   name TEXT NOT NULL,
   sku TEXT NOT NULL,
@@ -388,8 +408,8 @@ CREATE TABLE IF NOT EXISTS purchase_orders (
   id TEXT PRIMARY KEY,
   po_number TEXT NOT NULL UNIQUE,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
+  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
   supplier_id TEXT REFERENCES suppliers(id) ON DELETE SET NULL,
   status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'ordered', 'received', 'cancelled')),
   total_cost REAL NOT NULL DEFAULT 0,
@@ -412,8 +432,8 @@ CREATE TABLE IF NOT EXISTS purchase_order_items (
 CREATE TABLE IF NOT EXISTS shifts (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
+  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
   business_date TEXT NOT NULL,
   opened_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   opened_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -429,8 +449,8 @@ CREATE INDEX IF NOT EXISTS idx_shifts_dept_status ON shifts(business_id, departm
 CREATE TABLE IF NOT EXISTS stock_movements (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
+  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
   product_id TEXT NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
   shift_id TEXT REFERENCES shifts(id) ON DELETE SET NULL,
   movement_type TEXT NOT NULL CHECK(movement_type IN ('received', 'transfer_in', 'transfer_out', 'sold', 'consumed', 'damaged', 'expired', 'returned', 'adjusted', 'wastage', 'physical_count')),
@@ -453,7 +473,7 @@ CREATE TABLE IF NOT EXISTS orders (
   id TEXT PRIMARY KEY,
   order_ref TEXT NOT NULL UNIQUE,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   customer_id TEXT REFERENCES customers(id) ON DELETE SET NULL,
   customer_name TEXT DEFAULT 'Walk-in Guest',
   order_type TEXT NOT NULL DEFAULT 'dine_in' CHECK(order_type IN ('dine_in', 'takeaway', 'pickup', 'delivery', 'room_service', 'service', 'event_group')),
@@ -495,8 +515,8 @@ CREATE TABLE IF NOT EXISTS department_orders (
   id TEXT PRIMARY KEY,
   order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
+  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
   shift_id TEXT REFERENCES shifts(id) ON DELETE SET NULL,
   status TEXT NOT NULL DEFAULT 'received' CHECK(status IN ('received', 'accepted', 'preparing', 'ready', 'out_for_delivery', 'served', 'completed', 'cancelled', 'rejected')),
   subtotal REAL NOT NULL DEFAULT 0,
@@ -541,7 +561,7 @@ CREATE TABLE IF NOT EXISTS payments (
   id TEXT PRIMARY KEY,
   payment_ref TEXT NOT NULL UNIQUE,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   department_id TEXT REFERENCES departments(id) ON DELETE SET NULL,
   shift_id TEXT REFERENCES shifts(id) ON DELETE SET NULL,
   order_id TEXT REFERENCES orders(id) ON DELETE RESTRICT,
@@ -571,7 +591,7 @@ CREATE INDEX IF NOT EXISTS idx_payments_business_shift ON payments(business_id, 
 CREATE TABLE IF NOT EXISTS expenses (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   department_id TEXT REFERENCES departments(id) ON DELETE SET NULL,
   category TEXT NOT NULL,
   description TEXT NOT NULL,
@@ -594,8 +614,8 @@ CREATE TABLE IF NOT EXISTS daily_closing_reports (
   id TEXT PRIMARY KEY,
   report_ref TEXT NOT NULL UNIQUE,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
+  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
   shift_id TEXT NOT NULL UNIQUE REFERENCES shifts(id) ON DELETE RESTRICT,
   business_date TEXT NOT NULL,
   close_type TEXT NOT NULL CHECK(close_type IN ('staff_closed', 'automatically_closed')),
@@ -665,6 +685,71 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_audit_logs_business ON audit_logs(business_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_biz_action_created ON audit_logs(business_id, action, created_at DESC);
+CREATE TRIGGER IF NOT EXISTS trg_audit_logs_prevent_update
+BEFORE UPDATE ON audit_logs
+BEGIN
+  SELECT RAISE(ABORT, 'Audit logs are immutable and cannot be modified.');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_audit_logs_prevent_delete
+BEFORE DELETE ON audit_logs
+BEGIN
+  SELECT RAISE(ABORT, 'Audit logs are immutable and cannot be deleted.');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_branches_sync_status_on_insert
+AFTER INSERT ON branches
+WHEN (NEW.is_active = 0 AND NEW.status = 'active') OR (NEW.status != 'active' AND NEW.is_active = 1)
+BEGIN
+  UPDATE branches
+  SET status = CASE WHEN NEW.is_active = 0 AND NEW.status = 'active' THEN 'temporarily_closed' ELSE NEW.status END,
+      is_active = CASE WHEN (CASE WHEN NEW.is_active = 0 AND NEW.status = 'active' THEN 'temporarily_closed' ELSE NEW.status END) = 'active' THEN 1 ELSE 0 END
+  WHERE id = NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_branches_sync_status_on_status_update
+AFTER UPDATE OF status ON branches
+WHEN NEW.is_active != CASE WHEN NEW.status = 'active' THEN 1 ELSE 0 END
+BEGIN
+  UPDATE branches
+  SET is_active = CASE WHEN NEW.status = 'active' THEN 1 ELSE 0 END,
+      updated_at = datetime('now')
+  WHERE id = NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_branches_sync_status_on_active_update
+AFTER UPDATE OF is_active ON branches
+WHEN (NEW.is_active = 1 AND NEW.status != 'active') OR (NEW.is_active = 0 AND NEW.status = 'active')
+BEGIN
+  UPDATE branches
+  SET status = CASE WHEN NEW.is_active = 1 THEN 'active' ELSE 'temporarily_closed' END,
+      updated_at = datetime('now')
+  WHERE id = NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_departments_sync_status_on_insert
+AFTER INSERT ON departments
+WHEN (NEW.is_active = 0 AND NEW.status = 'active') OR (NEW.status != 'active' AND NEW.is_active = 1)
+BEGIN
+  UPDATE departments
+  SET status = CASE WHEN NEW.is_active = 0 AND NEW.status = 'active' THEN 'inactive' ELSE NEW.status END,
+      is_active = CASE WHEN (CASE WHEN NEW.is_active = 0 AND NEW.status = 'active' THEN 'inactive' ELSE NEW.status END) = 'active' THEN 1 ELSE 0 END
+  WHERE id = NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_departments_sync_status_on_status_update
+AFTER UPDATE OF status ON departments
+WHEN NEW.is_active != CASE WHEN NEW.status = 'active' THEN 1 ELSE 0 END
+BEGIN
+  UPDATE departments
+  SET is_active = CASE WHEN NEW.status = 'active' THEN 1 ELSE 0 END,
+      updated_at = datetime('now')
+  WHERE id = NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_departments_sync_status_on_active_update
+AFTER UPDATE OF is_active ON departments
+WHEN (NEW.is_active = 1 AND NEW.status != 'active') OR (NEW.is_active = 0 AND NEW.status = 'active')
+BEGIN
+  UPDATE departments
+  SET status = CASE WHEN NEW.is_active = 1 THEN 'active' ELSE 'inactive' END,
+      updated_at = datetime('now')
+  WHERE id = NEW.id;
+END;
 
 CREATE TABLE IF NOT EXISTS notifications (
   id TEXT PRIMARY KEY,
@@ -758,7 +843,7 @@ CREATE TABLE IF NOT EXISTS bank_transfer_submissions (
   id TEXT PRIMARY KEY,
   submission_ref TEXT NOT NULL UNIQUE,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   bank_account_id TEXT REFERENCES business_bank_accounts(id) ON DELETE SET NULL,
   folio_id TEXT REFERENCES customer_folios(id) ON DELETE SET NULL,
   order_id TEXT REFERENCES orders(id) ON DELETE SET NULL,
@@ -815,8 +900,8 @@ CREATE TABLE IF NOT EXISTS platform_subscription_ledger (
 CREATE TABLE IF NOT EXISTS cashier_sessions (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
+  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
   shift_id TEXT REFERENCES shifts(id) ON DELETE SET NULL,
   cashier_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   cashier_name TEXT NOT NULL,
@@ -837,8 +922,8 @@ CREATE INDEX IF NOT EXISTS idx_cashier_sessions_biz ON cashier_sessions(business
 CREATE TABLE IF NOT EXISTS stock_count_audits (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
+  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
   product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
   shift_id TEXT REFERENCES shifts(id) ON DELETE SET NULL,
   expected_qty REAL NOT NULL,
@@ -858,7 +943,7 @@ CREATE INDEX IF NOT EXISTS idx_stock_audits_biz ON stock_count_audits(business_i
 CREATE TABLE IF NOT EXISTS approval_requests (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   department_id TEXT REFERENCES departments(id) ON DELETE SET NULL,
   requested_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   requested_by_name TEXT NOT NULL,
@@ -880,7 +965,7 @@ CREATE TABLE IF NOT EXISTS customer_folios (
   id TEXT PRIMARY KEY,
   folio_ref TEXT NOT NULL UNIQUE,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   customer_id TEXT REFERENCES customers(id) ON DELETE SET NULL,
   customer_name TEXT NOT NULL,
   customer_phone TEXT DEFAULT '',
@@ -907,9 +992,9 @@ CREATE TABLE IF NOT EXISTS folio_charges (
   id TEXT PRIMARY KEY,
   charge_ref TEXT NOT NULL UNIQUE,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   folio_id TEXT NOT NULL REFERENCES customer_folios(id) ON DELETE CASCADE,
-  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+  department_id TEXT NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,
   department_name TEXT NOT NULL,
   source_type TEXT NOT NULL CHECK(source_type IN ('reservation', 'order', 'manual_service')),
   source_id TEXT NOT NULL,
@@ -1398,7 +1483,7 @@ CREATE INDEX IF NOT EXISTS idx_order_eta_history_order ON order_eta_history(orde
 CREATE TABLE IF NOT EXISTS delivery_zones (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   name TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
   delivery_fee REAL NOT NULL DEFAULT 0,
@@ -1470,7 +1555,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
   id TEXT PRIMARY KEY,
   delivery_ref TEXT NOT NULL UNIQUE,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   order_id TEXT NOT NULL UNIQUE REFERENCES orders(id) ON DELETE CASCADE,
   customer_id TEXT REFERENCES customers(id) ON DELETE SET NULL,
   rider_id TEXT REFERENCES riders(id) ON DELETE SET NULL,
@@ -1574,7 +1659,7 @@ CREATE INDEX IF NOT EXISTS idx_delivery_issues_biz ON delivery_issues(business_i
 CREATE TABLE IF NOT EXISTS rider_cash_ledger (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   delivery_id TEXT NOT NULL REFERENCES deliveries(id) ON DELETE CASCADE,
   rider_id TEXT NOT NULL REFERENCES riders(id) ON DELETE CASCADE,
   entry_type TEXT NOT NULL CHECK(entry_type IN ('cash_collected', 'cash_remitted', 'rider_payout', 'delivery_fee')),
@@ -1612,7 +1697,7 @@ CREATE TABLE IF NOT EXISTS purchase_requests (
   id TEXT PRIMARY KEY,
   request_ref TEXT NOT NULL UNIQUE,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   department_id TEXT REFERENCES departments(id) ON DELETE SET NULL,
   requested_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   title TEXT NOT NULL,
@@ -1631,7 +1716,7 @@ CREATE TABLE IF NOT EXISTS supplier_invoices (
   id TEXT PRIMARY KEY,
   invoice_ref TEXT NOT NULL UNIQUE,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   supplier_id TEXT NOT NULL REFERENCES suppliers(id) ON DELETE RESTRICT,
   purchase_order_id TEXT REFERENCES purchase_orders(id) ON DELETE SET NULL,
   grn_number TEXT NOT NULL DEFAULT '',
@@ -1668,7 +1753,7 @@ CREATE INDEX IF NOT EXISTS idx_supplier_payments_biz ON supplier_payments(busine
 CREATE TABLE IF NOT EXISTS employee_attendance (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   attendance_date TEXT NOT NULL,
@@ -1684,7 +1769,7 @@ CREATE INDEX IF NOT EXISTS idx_hr_attendance_biz ON employee_attendance(business
 CREATE TABLE IF NOT EXISTS employee_shift_schedules (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   department_id TEXT REFERENCES departments(id) ON DELETE SET NULL,
   employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
   shift_date TEXT NOT NULL,
@@ -1765,7 +1850,7 @@ CREATE INDEX IF NOT EXISTS idx_hr_payroll_items_run ON payroll_items(payroll_run
 CREATE TABLE IF NOT EXISTS housekeeping_tasks (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
   assigned_to_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   task_type TEXT NOT NULL DEFAULT 'turnover' CHECK(task_type IN ('turnover','deep_clean','inspection','turndown')),
@@ -1783,7 +1868,7 @@ CREATE TABLE IF NOT EXISTS maintenance_requests (
   id TEXT PRIMARY KEY,
   ticket_ref TEXT NOT NULL UNIQUE,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   room_id TEXT REFERENCES rooms(id) ON DELETE SET NULL,
   title TEXT NOT NULL,
   description TEXT NOT NULL,
@@ -1802,7 +1887,7 @@ CREATE INDEX IF NOT EXISTS idx_maintenance_biz ON maintenance_requests(business_
 CREATE TABLE IF NOT EXISTS room_seasonal_rates (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   category_id TEXT REFERENCES room_categories(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
   start_date TEXT NOT NULL,

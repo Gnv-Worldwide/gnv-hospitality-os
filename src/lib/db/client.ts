@@ -272,14 +272,370 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
   ensureColumnSqlite(database, 'businesses', 'trial_converted_at', 'TEXT');
   ensureColumnSqlite(database, 'businesses', 'trial_review_status', "TEXT NOT NULL DEFAULT 'none'");
   ensureColumnSqlite(database, 'businesses', 'trial_review_reason', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'businesses', 'owner_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
   ensureColumnSqlite(database, 'businesses', 'owner_email_canonical', "TEXT NOT NULL DEFAULT ''");
   ensureColumnSqlite(database, 'businesses', 'owner_phone_normalized', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'branches', 'status', "TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'temporarily_closed', 'archived'))");
+  ensureColumnSqlite(database, 'branches', 'closed_reason', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'branches', 'closed_at', 'TEXT');
+  ensureColumnSqlite(database, 'branches', 'archived_at', 'TEXT');
+  ensureColumnSqlite(database, 'branches', 'closed_by_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'branches', 'updated_at', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'departments', 'status', "TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'inactive', 'archived'))");
+  ensureColumnSqlite(database, 'departments', 'archived_at', 'TEXT');
+  ensureColumnSqlite(database, 'departments', 'archived_by_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'departments', 'updated_at', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'employees', 'job_title', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'employees', 'emergency_contact', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'employees', 'employment_type', "TEXT NOT NULL DEFAULT 'full_time'");
+  ensureColumnSqlite(database, 'employees', 'base_salary', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'employees', 'pay_frequency', "TEXT NOT NULL DEFAULT 'monthly'");
+  ensureColumnSqlite(database, 'employees', 'tax_rate_pct', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'employees', 'default_allowance', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'employees', 'default_deduction', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'employees', 'delegated_branches_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumnSqlite(database, 'employees', 'permission_overrides_json', `TEXT NOT NULL DEFAULT '{"grants":[],"revokes":[]}'`);
+  ensureColumnSqlite(database, 'employees', 'archived_at', 'TEXT');
+  ensureColumnSqlite(database, 'employees', 'archived_by_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'employees', 'updated_at', "TEXT NOT NULL DEFAULT ''");
   ensureColumnSqlite(database, 'subscriptions', 'trial_duration_days', 'INTEGER NOT NULL DEFAULT 7');
   ensureColumnSqlite(database, 'subscriptions', 'trial_started_at', 'TEXT');
   ensureColumnSqlite(database, 'subscriptions', 'trial_ends_at', 'TEXT');
   ensureColumnSqlite(database, 'subscriptions', 'trial_converted_at', 'TEXT');
 
+  // Safely upgrade legacy SQLite employees table so 'archived' status and ON DELETE RESTRICT apply without losing rows or child records.
+  const empTableMeta = database
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'employees'`)
+    .get() as { sql?: string } | undefined;
+  if (empTableMeta?.sql && !empTableMeta.sql.includes("'archived'")) {
+    const existingCols = new Set(
+      (database.prepare(`PRAGMA table_info(employees)`).all() as Array<{ name: string }>).map((c) => c.name)
+    );
+    const canonicalEmployeeCols = new Set([
+      'id',
+      'user_id',
+      'business_id',
+      'branch_id',
+      'department_id',
+      'role',
+      'employee_code',
+      'permissions_json',
+      'job_title',
+      'emergency_contact',
+      'employment_type',
+      'base_salary',
+      'pay_frequency',
+      'tax_rate_pct',
+      'default_allowance',
+      'default_deduction',
+      'delegated_branches_json',
+      'permission_overrides_json',
+      'archived_at',
+      'archived_by_user_id',
+      'status',
+      'hired_at',
+      'updated_at',
+    ]);
+    const unknownColumns = [...existingCols].filter((col) => !canonicalEmployeeCols.has(col));
+    if (unknownColumns.length > 0) {
+      throw new Error(
+        `SQLite employees rebuild aborted safely: unrecognized column(s) [${unknownColumns.join(', ')}] cannot be guaranteed to preserve.`
+      );
+    }
+
+    const colExpr = (col: string, fallbackSql: string) => (existingCols.has(col) ? col : `${fallbackSql} AS ${col}`);
+    const preEmpRows = database
+      .prepare(
+        `SELECT id,
+                COALESCE(base_salary, 0) AS base_salary,
+                COALESCE(tax_rate_pct, 0) AS tax_rate_pct,
+                COALESCE(emergency_contact, '') AS emergency_contact,
+                COALESCE(pay_frequency, 'monthly') AS pay_frequency,
+                COALESCE(default_allowance, 0) AS default_allowance,
+                COALESCE(default_deduction, 0) AS default_deduction
+         FROM employees`
+      )
+      .all() as Array<{
+        id: string;
+        base_salary: number;
+        tax_rate_pct: number;
+        emergency_contact: string;
+        pay_frequency: string;
+        default_allowance: number;
+        default_deduction: number;
+      }>;
+    const preEmpMap = new Map(preEmpRows.map((row) => [row.id, row]));
+    const preEmpCount = preEmpRows.length;
+
+    const childTables = [
+      'employee_attendance',
+      'employee_shift_schedules',
+      'employee_leave_requests',
+      'employee_disciplinary_records',
+      'payroll_items',
+    ].filter((tbl) =>
+      Boolean(database.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`).get(tbl))
+    );
+    const preChildCounts = new Map<string, number>();
+    for (const tbl of childTables) {
+      const cnt = Number(
+        ((database.prepare(`SELECT COUNT(*) AS cnt FROM "${tbl}"`).get() as { cnt?: number })?.cnt) || 0
+      );
+      preChildCounts.set(tbl, cnt);
+    }
+
+    const preservedObjects = (
+      database
+        .prepare(
+          `SELECT type, name, sql FROM sqlite_master
+           WHERE tbl_name = 'employees' AND type IN ('index', 'trigger') AND sql IS NOT NULL`
+        )
+        .all() as Array<{ type: string; name: string; sql: string }>
+    );
+
+    database.exec('PRAGMA foreign_keys = OFF;');
+    database.exec('BEGIN IMMEDIATE;');
+    try {
+      database.exec(`
+        CREATE TABLE employees_phase_a_rebuild (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+          business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+          branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
+          department_id TEXT REFERENCES departments(id) ON DELETE SET NULL,
+          role TEXT NOT NULL,
+          employee_code TEXT NOT NULL,
+          permissions_json TEXT NOT NULL DEFAULT '[]',
+          job_title TEXT NOT NULL DEFAULT '',
+          emergency_contact TEXT NOT NULL DEFAULT '',
+          employment_type TEXT NOT NULL DEFAULT 'full_time',
+          base_salary REAL NOT NULL DEFAULT 0,
+          pay_frequency TEXT NOT NULL DEFAULT 'monthly',
+          tax_rate_pct REAL NOT NULL DEFAULT 0,
+          default_allowance REAL NOT NULL DEFAULT 0,
+          default_deduction REAL NOT NULL DEFAULT 0,
+          delegated_branches_json TEXT NOT NULL DEFAULT '[]',
+          permission_overrides_json TEXT NOT NULL DEFAULT '{"grants":[],"revokes":[]}',
+          archived_at TEXT,
+          archived_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+          status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended', 'terminated', 'archived')),
+          hired_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          UNIQUE(business_id, employee_code)
+        );
+      `);
+
+      database.exec(`
+        INSERT INTO employees_phase_a_rebuild (
+          id, user_id, business_id, branch_id, department_id, role, employee_code, permissions_json,
+          job_title, emergency_contact, employment_type, base_salary, pay_frequency, tax_rate_pct,
+          default_allowance, default_deduction, delegated_branches_json, permission_overrides_json,
+          archived_at, archived_by_user_id, status, hired_at, updated_at
+        )
+        SELECT
+          ${colExpr('id', "''")},
+          ${colExpr('user_id', "''")},
+          ${colExpr('business_id', "''")},
+          ${colExpr('branch_id', "''")},
+          ${colExpr('department_id', 'NULL')},
+          ${colExpr('role', "'waiter'")},
+          ${colExpr('employee_code', "''")},
+          ${colExpr('permissions_json', "'[]'")},
+          ${colExpr('job_title', "''")},
+          ${colExpr('emergency_contact', "''")},
+          ${colExpr('employment_type', "'full_time'")},
+          ${colExpr('base_salary', '0')},
+          ${colExpr('pay_frequency', "'monthly'")},
+          ${colExpr('tax_rate_pct', '0')},
+          ${colExpr('default_allowance', '0')},
+          ${colExpr('default_deduction', '0')},
+          ${colExpr('delegated_branches_json', "'[]'")},
+          ${colExpr('permission_overrides_json', `'{"grants":[],"revokes":[]}'`)},
+          ${colExpr('archived_at', 'NULL')},
+          ${colExpr('archived_by_user_id', 'NULL')},
+          ${colExpr('status', "'active'")},
+          ${colExpr('hired_at', "datetime('now')")},
+          ${colExpr('updated_at', "datetime('now')")}
+        FROM employees;
+      `);
+
+      const copiedEmpCount = Number(
+        ((database.prepare(`SELECT COUNT(*) AS cnt FROM employees_phase_a_rebuild`).get() as { cnt?: number })?.cnt) || 0
+      );
+      if (copiedEmpCount !== preEmpCount) {
+        throw new Error(`SQLite employees rebuild row count mismatch (${copiedEmpCount} !== ${preEmpCount}); aborting.`);
+      }
+
+      database.exec('DROP TABLE employees;');
+      database.exec('ALTER TABLE employees_phase_a_rebuild RENAME TO employees;');
+
+      for (const obj of preservedObjects) {
+        database.exec(obj.sql);
+      }
+
+      const postEmpRows = database
+        .prepare(
+          `SELECT id, base_salary, tax_rate_pct, emergency_contact, pay_frequency, default_allowance, default_deduction
+           FROM employees`
+        )
+        .all() as Array<{
+          id: string;
+          base_salary: number;
+          tax_rate_pct: number;
+          emergency_contact: string;
+          pay_frequency: string;
+          default_allowance: number;
+          default_deduction: number;
+        }>;
+      if (postEmpRows.length !== preEmpCount) {
+        throw new Error(`SQLite employees post-rename row count mismatch (${postEmpRows.length} !== ${preEmpCount}); aborting.`);
+      }
+      for (const post of postEmpRows) {
+        const pre = preEmpMap.get(post.id);
+        if (
+          !pre ||
+          Number(post.base_salary) !== Number(pre.base_salary) ||
+          Number(post.tax_rate_pct) !== Number(pre.tax_rate_pct) ||
+          String(post.emergency_contact) !== String(pre.emergency_contact) ||
+          String(post.pay_frequency) !== String(pre.pay_frequency) ||
+          Number(post.default_allowance) !== Number(pre.default_allowance) ||
+          Number(post.default_deduction) !== Number(pre.default_deduction)
+        ) {
+          throw new Error(`SQLite employees rebuild data preservation verification failed for ${post.id}; aborting.`);
+        }
+      }
+
+      for (const tbl of childTables) {
+        const postCnt = Number(
+          ((database.prepare(`SELECT COUNT(*) AS cnt FROM "${tbl}"`).get() as { cnt?: number })?.cnt) || 0
+        );
+        if (postCnt !== preChildCounts.get(tbl)) {
+          throw new Error(`SQLite dependent table ${tbl} row count changed during employees rebuild; aborting.`);
+        }
+        const fkViolations = database.prepare(`PRAGMA foreign_key_check("${tbl}")`).all();
+        if (fkViolations.length > 0) {
+          throw new Error(`SQLite foreign key integrity check failed on ${tbl} after employees rebuild.`);
+        }
+      }
+      const empFkViolations = database.prepare('PRAGMA foreign_key_check(employees)').all();
+      if (empFkViolations.length > 0) {
+        throw new Error('SQLite foreign key integrity check failed on employees after rebuild.');
+      }
+
+      database.exec('COMMIT;');
+    } catch (err) {
+      try {
+        database.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback failure if no active transaction
+      }
+      throw err;
+    } finally {
+      database.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+
+  // Backfill owner_user_id on existing SQLite businesses only when an unambiguous single CEO exists.
   database.exec(`
+    UPDATE businesses
+    SET owner_user_id = (
+      SELECT e.user_id
+      FROM employees e
+      JOIN users u ON u.id = e.user_id
+      WHERE e.business_id = businesses.id AND e.role = 'ceo' AND u.portal_type = 'ceo'
+      LIMIT 1
+    )
+    WHERE owner_user_id IS NULL
+      AND (
+        SELECT COUNT(*)
+        FROM employees e
+        LEFT JOIN users u ON u.id = e.user_id
+        WHERE e.business_id = businesses.id AND (e.role = 'ceo' OR u.portal_type = 'ceo')
+      ) = 1
+      AND (
+        SELECT COUNT(*)
+        FROM employees e
+        JOIN users u ON u.id = e.user_id
+        WHERE e.business_id = businesses.id AND e.role = 'ceo' AND u.portal_type = 'ceo'
+      ) = 1;
+    UPDATE branches
+    SET status = CASE WHEN is_active = 1 THEN 'active' ELSE 'temporarily_closed' END
+    WHERE is_active = 0 AND status = 'active';
+    UPDATE departments
+    SET status = CASE WHEN is_active = 1 THEN 'active' ELSE 'inactive' END
+    WHERE is_active = 0 AND status = 'active';
+  `);
+
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS idx_businesses_owner_user ON businesses(owner_user_id) WHERE owner_user_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_branches_biz_active_count ON branches(business_id) WHERE status = 'active';
+    CREATE INDEX IF NOT EXISTS idx_departments_biz_active ON departments(business_id, branch_id) WHERE status = 'active';
+    CREATE INDEX IF NOT EXISTS idx_employees_biz_status_role ON employees(business_id, status, role) WHERE status = 'active';
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_biz_action_created ON audit_logs(business_id, action, created_at DESC);
+    CREATE TRIGGER IF NOT EXISTS trg_audit_logs_prevent_update
+    BEFORE UPDATE ON audit_logs
+    BEGIN
+      SELECT RAISE(ABORT, 'Audit logs are immutable and cannot be modified.');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_audit_logs_prevent_delete
+    BEFORE DELETE ON audit_logs
+    BEGIN
+      SELECT RAISE(ABORT, 'Audit logs are immutable and cannot be deleted.');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_branches_sync_status_on_insert
+    AFTER INSERT ON branches
+    WHEN (NEW.is_active = 0 AND NEW.status = 'active') OR (NEW.status != 'active' AND NEW.is_active = 1)
+    BEGIN
+      UPDATE branches
+      SET status = CASE WHEN NEW.is_active = 0 AND NEW.status = 'active' THEN 'temporarily_closed' ELSE NEW.status END,
+          is_active = CASE WHEN (CASE WHEN NEW.is_active = 0 AND NEW.status = 'active' THEN 'temporarily_closed' ELSE NEW.status END) = 'active' THEN 1 ELSE 0 END
+      WHERE id = NEW.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_branches_sync_status_on_status_update
+    AFTER UPDATE OF status ON branches
+    WHEN NEW.is_active != CASE WHEN NEW.status = 'active' THEN 1 ELSE 0 END
+    BEGIN
+      UPDATE branches
+      SET is_active = CASE WHEN NEW.status = 'active' THEN 1 ELSE 0 END,
+          updated_at = datetime('now')
+      WHERE id = NEW.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_branches_sync_status_on_active_update
+    AFTER UPDATE OF is_active ON branches
+    WHEN (NEW.is_active = 1 AND NEW.status != 'active') OR (NEW.is_active = 0 AND NEW.status = 'active')
+    BEGIN
+      UPDATE branches
+      SET status = CASE WHEN NEW.is_active = 1 THEN 'active' ELSE 'temporarily_closed' END,
+          updated_at = datetime('now')
+      WHERE id = NEW.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_departments_sync_status_on_insert
+    AFTER INSERT ON departments
+    WHEN (NEW.is_active = 0 AND NEW.status = 'active') OR (NEW.status != 'active' AND NEW.is_active = 1)
+    BEGIN
+      UPDATE departments
+      SET status = CASE WHEN NEW.is_active = 0 AND NEW.status = 'active' THEN 'inactive' ELSE NEW.status END,
+          is_active = CASE WHEN (CASE WHEN NEW.is_active = 0 AND NEW.status = 'active' THEN 'inactive' ELSE NEW.status END) = 'active' THEN 1 ELSE 0 END
+      WHERE id = NEW.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_departments_sync_status_on_status_update
+    AFTER UPDATE OF status ON departments
+    WHEN NEW.is_active != CASE WHEN NEW.status = 'active' THEN 1 ELSE 0 END
+    BEGIN
+      UPDATE departments
+      SET is_active = CASE WHEN NEW.status = 'active' THEN 1 ELSE 0 END,
+          updated_at = datetime('now')
+      WHERE id = NEW.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_departments_sync_status_on_active_update
+    AFTER UPDATE OF is_active ON departments
+    WHEN (NEW.is_active = 1 AND NEW.status != 'active') OR (NEW.is_active = 0 AND NEW.status = 'active')
+    BEGIN
+      UPDATE departments
+      SET status = CASE WHEN NEW.is_active = 1 THEN 'active' ELSE 'inactive' END,
+          updated_at = datetime('now')
+      WHERE id = NEW.id;
+    END;
     CREATE TABLE IF NOT EXISTS trial_claims (
       id TEXT PRIMARY KEY,
       business_id TEXT NOT NULL UNIQUE REFERENCES businesses(id) ON DELETE CASCADE,

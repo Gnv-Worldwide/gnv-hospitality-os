@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, newId, withTenantTransaction, type DbClient } from '@/lib/db/client';
+import { getDb, newId, nowIso, withTenantTransaction, type DbClient } from '@/lib/db/client';
 import { hashPasswordAsync, validateNewPasswordPolicy } from '@/lib/auth/crypto';
 import {
   getStaffRoleRank,
@@ -22,11 +22,11 @@ import {
   TrustedEmployeeAuthority,
 } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
-import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
+import { assertSubscriptionAccess, assertTransactionalQuota } from '@/lib/saas/subscriptions';
 import { handleApiError, parseBoundedJson, safeJsonParse } from '@/lib/utils/format';
 
 const RESERVED_PLATFORM_ROLES = new Set(['super_admin', 'platform_admin', 'root']);
-const VALID_EMPLOYEE_STATUSES = new Set(['active', 'suspended', 'terminated']);
+const VALID_EMPLOYEE_STATUSES = new Set(['active', 'suspended', 'terminated', 'archived']);
 
 function assertTrustedPermission(caller: TrustedEmployeeAuthority, permission: Permission): void {
   if (caller.isCeo) return;
@@ -63,13 +63,18 @@ function validateRequestedPermissions(rawPermissions: unknown, roleForDefault: S
 function assertCallerCanAssignAuthority(
   caller: TrustedEmployeeAuthority,
   targetRole: StaffRole,
-  targetPermissions: Permission[]
+  targetPermissions: Permission[],
+  options?: { allowExistingCeoRetained?: boolean }
 ): void {
-  if (caller.isCeo) return;
-
-  if (targetRole === 'ceo') {
-    throw new AuthError('Only the business CEO can assign a CEO role', 403, 'FORBIDDEN_ROLE_ESCALATION');
+  if (targetRole === 'ceo' && !options?.allowExistingCeoRetained) {
+    throw new AuthError(
+      'A business can have only one CEO / owner account. Secondary CEO accounts cannot be created or promoted.',
+      403,
+      'FORBIDDEN_ROLE_ESCALATION'
+    );
   }
+
+  if (caller.isCeo) return;
 
   if (getStaffRoleRank(targetRole) >= getStaffRoleRank(caller.role)) {
     throw new AuthError(
@@ -223,7 +228,6 @@ export async function POST(req: NextRequest) {
     assertCallerCanAssignAuthority(caller, role, permissions);
 
     await resolveScopedBranchAndDepartment(db, session, caller, branchId, departmentId);
-    await assertSubscriptionAccess(db, session.businessId, { checkStaffLimit: true });
 
     const existing = await db.prepare(`SELECT id FROM users WHERE LOWER(email) = ?`).get(email);
     if (existing) {
@@ -233,13 +237,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const portalType = role === 'ceo' && caller.isCeo ? 'ceo' : 'staff';
+    const portalType = 'staff';
     const userId = newId('usr');
     const employeeId = newId('emp');
     const employeeCode = String(body.employeeCode || `EMP-${Math.floor(1000 + Math.random() * 9000)}`);
     const passwordHash = await hashPasswordAsync(passwordCheck.password);
 
     await withTenantTransaction(session.businessId, async (tx) => {
+      await assertTransactionalQuota(tx, session.businessId, { checkStaffLimit: true });
       await tx
         .prepare(
           `INSERT INTO users (id, email, phone, password_hash, full_name, portal_type)
@@ -393,7 +398,9 @@ export async function PATCH(req: NextRequest) {
       nextPermissions = valid;
     }
 
-    assertCallerCanAssignAuthority(caller, nextRole, nextPermissions);
+    assertCallerCanAssignAuthority(caller, nextRole, nextPermissions, {
+      allowExistingCeoRetained: targetCurrentRoleRaw === 'ceo' && nextRole === 'ceo',
+    });
 
     const nextStatus = body.status !== undefined ? String(body.status).trim() : String(existing.status || 'active');
     if (!VALID_EMPLOYEE_STATUSES.has(nextStatus)) {
@@ -416,20 +423,36 @@ export async function PATCH(req: NextRequest) {
 
     await resolveScopedBranchAndDepartment(db, session, caller, nextBranchId, nextDepartmentId);
 
-    if (nextStatus === 'active' && String(existing.status) !== 'active') {
-      await assertSubscriptionAccess(db, session.businessId, { checkStaffLimit: true });
-    } else {
-      await assertSubscriptionAccess(db, session.businessId);
-    }
-
     const nextPermissionsJson = JSON.stringify(nextPermissions);
     const permissionsChanged = nextPermissionsJson !== String(existing.permissions_json || '[]');
     const branchChanged = nextBranchId !== String(existing.branch_id);
     const shouldRevokeSessions =
-      roleChanged || permissionsChanged || branchChanged || nextStatus === 'suspended' || nextStatus === 'terminated';
-    const nextPortalType = nextRole === 'ceo' && caller.isCeo ? 'ceo' : 'staff';
+      roleChanged ||
+      permissionsChanged ||
+      branchChanged ||
+      nextStatus === 'suspended' ||
+      nextStatus === 'terminated' ||
+      nextStatus === 'archived';
+    const nextPortalType = nextRole === 'ceo' && targetCurrentPortalType === 'ceo' ? 'ceo' : 'staff';
+    const now = nowIso();
+    const isReactivation = nextStatus === 'active' && String(existing.status) !== 'active';
 
     await withTenantTransaction(session.businessId, async (tx) => {
+      const bizOwner = (await tx
+        .prepare(`SELECT owner_user_id FROM businesses WHERE id = ?`)
+        .get(session.businessId)) as { owner_user_id: string | null } | undefined;
+      if (bizOwner?.owner_user_id && String(bizOwner.owner_user_id) === String(existing.user_id)) {
+        if (nextRole !== 'ceo' || nextStatus !== 'active') {
+          throw new AuthError(
+            'The verified business owner account cannot be demoted, suspended, terminated, or archived.',
+            403,
+            'FORBIDDEN_ROLE_ESCALATION'
+          );
+        }
+      }
+
+      await assertTransactionalQuota(tx, session.businessId, { checkStaffLimit: isReactivation });
+
       await tx
         .prepare(
           `UPDATE employees SET
@@ -437,7 +460,10 @@ export async function PATCH(req: NextRequest) {
              department_id = ?,
              role = ?,
              permissions_json = ?,
-             status = ?
+             status = ?,
+             archived_at = ?,
+             archived_by_user_id = ?,
+             updated_at = ?
            WHERE id = ? AND business_id = ?`
         )
         .run(
@@ -446,9 +472,47 @@ export async function PATCH(req: NextRequest) {
           nextRole,
           nextPermissionsJson,
           nextStatus,
+          nextStatus === 'archived'
+            ? existing.archived_at
+              ? String(existing.archived_at)
+              : now
+            : nextStatus === 'active'
+              ? null
+              : existing.archived_at ?? null,
+          nextStatus === 'archived'
+            ? caller.userId
+            : nextStatus === 'active'
+              ? null
+              : existing.archived_by_user_id ?? null,
+          now,
           employeeId,
           session.businessId
         );
+
+      if (nextRole === 'rider' || targetCurrentRoleRaw === 'rider') {
+        const riderAccountStatus = nextStatus === 'active' ? 'active' : 'suspended';
+        await tx
+          .prepare(
+            `UPDATE riders
+             SET account_status = ?,
+                 availability_status = CASE WHEN ? = 'active' THEN availability_status ELSE 'offline' END,
+                 updated_at = ?
+             WHERE business_id = ? AND user_id = ?`
+          )
+          .run(riderAccountStatus, riderAccountStatus, now, session.businessId, String(existing.user_id));
+      }
+
+      const statusChanged = nextStatus !== String(existing.status || 'active');
+      if (
+        targetCurrentPortalType === 'staff' &&
+        String(existing.user_id) !== String(bizOwner?.owner_user_id || '') &&
+        (statusChanged || body.status !== undefined)
+      ) {
+        const nextUserIsActive = nextStatus === 'active' ? 1 : 0;
+        await tx
+          .prepare(`UPDATE users SET is_active = ?, updated_at = ? WHERE id = ? AND portal_type = 'staff'`)
+          .run(nextUserIsActive, now, String(existing.user_id));
+      }
 
       if (roleChanged && (targetCurrentPortalType === 'staff' || targetCurrentPortalType === 'ceo')) {
         await tx

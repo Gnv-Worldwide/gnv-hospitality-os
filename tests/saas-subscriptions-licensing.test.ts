@@ -237,9 +237,9 @@ describe('GNV Hospitality Management — SaaS Subscription, Licensing, Renewal &
     expect(hotelPay.cnt).toBe(0);
   });
 
-  it('16-19. Enforces Essential staff cap (3), branch cap (1), feature restrictions, and tenant isolation', async () => {
-    // Staff 1 is CEO; add 2 more staff (total 3 = limit)
-    for (const i of [1, 2]) {
+  it('16-19. Enforces Essential staff cap (3 non-owner staff), branch cap (1), feature restrictions, and tenant isolation', async () => {
+    // Verified CEO owner is exempt from paid staff seats; add 3 non-owner staff (total 3/3 = limit)
+    for (const i of [1, 2, 3]) {
       const r = await createEmployeeRoute(
         makeJsonReq(
           'http://localhost/api/manager/employees',
@@ -251,12 +251,12 @@ describe('GNV Hospitality Management — SaaS Subscription, Licensing, Renewal &
       expect(r.status).toBe(201);
     }
 
-    // 4th staff blocked by Essential limit (3 max)
+    // 4th non-owner staff blocked by Essential limit (3 max)
     const fourth = await createEmployeeRoute(
       makeJsonReq(
         'http://localhost/api/manager/employees',
         'POST',
-        { fullName: 'Staff 3', email: 'staff3@alphapalm.test', password: 'Password123!', role: 'waiter', branchId: hotel1BranchId },
+        { fullName: 'Staff 4', email: 'staff4@alphapalm.test', password: 'Password123!', role: 'waiter', branchId: hotel1BranchId },
         hotel1Cookie
       )
     );

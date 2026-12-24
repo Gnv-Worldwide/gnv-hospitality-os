@@ -503,14 +503,14 @@ export async function initializeOnboardingChecklist(db: DbClient, businessId: st
 
 export async function computeOnboardingProgress(db: DbClient, businessId: string) {
   await initializeOnboardingChecklist(db, businessId);
-  const [profile, sub, payCfg, banks, rooms, products, staff, depts, shifts, savedSteps] = await Promise.all([
+  const [profile, sub, payCfg, banks, rooms, products, billableStaffCount, depts, shifts, savedSteps] = await Promise.all([
     db.prepare(`SELECT description, phone, email FROM business_profiles WHERE business_id = ?`).get(businessId) as Promise<Record<string, unknown> | undefined>,
     db.prepare(`SELECT status, is_trial FROM subscriptions WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`).get(businessId) as Promise<{ status: string; is_trial: number } | undefined>,
     db.prepare(`SELECT COUNT(*) AS cnt FROM payment_provider_configs WHERE business_id = ? AND is_enabled = 1`).get(businessId) as Promise<{ cnt: number }>,
     db.prepare(`SELECT COUNT(*) AS cnt FROM business_bank_accounts WHERE business_id = ? AND is_active = 1`).get(businessId) as Promise<{ cnt: number }>,
     db.prepare(`SELECT COUNT(*) AS cnt FROM rooms WHERE business_id = ?`).get(businessId) as Promise<{ cnt: number }>,
     db.prepare(`SELECT COUNT(*) AS cnt FROM products WHERE business_id = ? AND is_active = 1`).get(businessId) as Promise<{ cnt: number }>,
-    db.prepare(`SELECT COUNT(*) AS cnt FROM employees WHERE business_id = ? AND status = 'active'`).get(businessId) as Promise<{ cnt: number }>,
+    countBillableActiveStaff(db, businessId),
     db.prepare(`SELECT COUNT(*) AS cnt FROM departments WHERE business_id = ? AND is_active = 1`).get(businessId) as Promise<{ cnt: number }>,
     db.prepare(`SELECT COUNT(*) AS cnt FROM shifts WHERE business_id = ?`).get(businessId) as Promise<{ cnt: number }>,
     db.prepare(`SELECT step_key, is_completed, completed_at FROM business_onboarding_steps WHERE business_id = ?`).all(businessId) as Promise<Array<{ step_key: string; is_completed: number; completed_at: string | null }>>,
@@ -524,7 +524,7 @@ export async function computeOnboardingProgress(db: DbClient, businessId: string
     subscription: subActive,
     payment_config: Number(payCfg.cnt) > 0 || Number(banks.cnt) > 0,
     catalog_rooms: Number(rooms.cnt) > 0 || Number(products.cnt) > 0,
-    staff: Number(staff.cnt) > 1,
+    staff: billableStaffCount >= 1,
     departments: Number(depts.cnt) >= 1,
     operations: Number(shifts.cnt) > 0,
     customer_portal: Number(products.cnt) > 0 || Number(rooms.cnt) > 0,
@@ -1994,7 +1994,7 @@ export async function getBusinessSubscriptionSummary(db: DbClient, businessId: s
     }
   }
 
-  const [bizRow, licence, staffRow, branchRow, invoices, payments, onboarding, notifications, platformBank] =
+  const [bizRow, licence, activeStaffCount, branchRow, invoices, payments, onboarding, notifications, platformBank] =
     await Promise.all([
       db
         .prepare(
@@ -2004,7 +2004,7 @@ export async function getBusinessSubscriptionSummary(db: DbClient, businessId: s
         )
         .get(businessId) as Promise<Record<string, unknown> | undefined>,
       db.prepare(`SELECT * FROM licences WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`).get(businessId) as Promise<Record<string, unknown> | undefined>,
-      db.prepare(`SELECT COUNT(*) AS cnt FROM employees WHERE business_id = ? AND status = 'active'`).get(businessId) as Promise<{ cnt: number }>,
+      countBillableActiveStaff(db, businessId),
       db.prepare(`SELECT COUNT(*) AS cnt FROM branches WHERE business_id = ? AND is_active = 1`).get(businessId) as Promise<{ cnt: number }>,
       db.prepare(`SELECT * FROM subscription_invoices WHERE business_id = ? ORDER BY created_at DESC LIMIT 30`).all(businessId),
       db.prepare(`SELECT * FROM subscription_payments WHERE business_id = ? ORDER BY created_at DESC LIMIT 30`).all(businessId),
@@ -2069,7 +2069,7 @@ export async function getBusinessSubscriptionSummary(db: DbClient, businessId: s
       autoRenewConsent: Number(sub.auto_renew_consent || 0) === 1,
     },
     usage: {
-      activeStaff: Number(staffRow.cnt),
+      activeStaff: activeStaffCount,
       maxStaff: Number(sub.max_staff || 3),
       activeBranches: Number(branchRow.cnt),
       maxBranches: Number(sub.max_branches || 1),
@@ -2093,6 +2093,68 @@ export async function getBusinessSubscriptionSummary(db: DbClient, businessId: s
     platformBank,
     platformGateways: await getPlatformGatewayPublicStatus(db),
   };
+}
+
+/**
+ * Canonical paid-seat counter: counts all active employees except the verified business owner
+ * (businesses.owner_user_id = employees.user_id AND employees.role = 'ceo' AND users.portal_type = 'ceo'),
+ * plus any active business_owned riders lacking an employee row without double counting.
+ */
+export async function countBillableActiveStaff(db: DbClient, businessId: string): Promise<number> {
+  const empRow = (await db
+    .prepare(
+      `SELECT COUNT(*) AS cnt
+       FROM employees e
+       JOIN businesses b ON b.id = e.business_id
+       LEFT JOIN users u ON u.id = e.user_id
+       WHERE e.business_id = ?
+         AND e.status = 'active'
+         AND NOT (
+           b.owner_user_id IS NOT NULL
+           AND e.user_id = b.owner_user_id
+           AND e.role = 'ceo'
+           AND COALESCE(u.portal_type, '') = 'ceo'
+         )`
+    )
+    .get(businessId)) as { cnt: number } | undefined;
+
+  const unlinkedRiderRow = (await db
+    .prepare(
+      `SELECT COUNT(*) AS cnt
+       FROM riders r
+       WHERE r.business_id = ?
+         AND r.rider_type = 'business_owned'
+         AND r.account_status = 'active'
+         AND (
+           r.user_id IS NULL
+           OR NOT EXISTS (
+             SELECT 1 FROM employees e
+             WHERE e.business_id = r.business_id AND e.user_id = r.user_id
+           )
+         )`
+    )
+    .get(businessId)) as { cnt: number } | undefined;
+
+  return Number(empRow?.cnt || 0) + Number(unlinkedRiderRow?.cnt || 0);
+}
+
+/**
+ * Serializes concurrent staff/rider/branch quota checks inside a transaction by locking the business row on Postgres.
+ */
+export async function assertTransactionalQuota(
+  tx: DbClient,
+  businessId: string,
+  options?: {
+    feature?: SaasFeatureKey;
+    checkStaffLimit?: boolean;
+    checkBranchLimit?: boolean;
+    allowDuringRestricted?: boolean;
+  }
+) {
+  if (tx.dialect === 'postgres') {
+    await tx.prepare(`SELECT id FROM businesses WHERE id = ? FOR UPDATE`).get(businessId);
+  }
+  return assertSubscriptionAccess(tx, businessId, options);
 }
 
 /**
@@ -2168,11 +2230,7 @@ export async function assertSubscriptionAccess(
   }
 
   if (options?.checkStaffLimit) {
-    const staffCount = (
-      (await db
-        .prepare(`SELECT COUNT(*) AS cnt FROM employees WHERE business_id = ? AND status = 'active'`)
-        .get(businessId)) as { cnt: number }
-    ).cnt;
+    const staffCount = await countBillableActiveStaff(db, businessId);
     const maxStaff = Number(sub.max_staff || 3);
     if (staffCount >= maxStaff) {
       throw new AuthError(

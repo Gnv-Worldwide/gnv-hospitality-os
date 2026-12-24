@@ -2,7 +2,9 @@ import type { DbClient } from '@/lib/db/client';
 import { newId, nowIso, withTenantTransaction, withTransaction } from '@/lib/db/client';
 import { hashPasswordAsync, validateNewPasswordPolicy } from '@/lib/auth/crypto';
 import { ROLE_DEFAULT_PERMISSIONS } from '@/lib/auth/permissions';
+import { revokeAllSessionsForUser } from '@/lib/auth/session';
 import { emitBusinessEvent } from '@/lib/events/bus';
+import { assertTransactionalQuota } from '@/lib/saas/subscriptions';
 import { DomainError, generateRef, roundMoney, safeJsonParse } from '@/lib/utils/format';
 import { createNotification, notifyManagement, recordAuditLog } from './audit';
 import { getOrCreateOpenShift } from './shifts';
@@ -602,11 +604,19 @@ export async function registerRider(
   }
 
   let resolvedBranchId = params.branchId || null;
-  if (params.riderType === 'business_owned' && params.businessId && !resolvedBranchId) {
-    const br = (await db
-      .prepare(`SELECT id FROM branches WHERE business_id = ? ORDER BY is_main DESC, created_at ASC LIMIT 1`)
-      .get(params.businessId)) as { id: string } | undefined;
-    resolvedBranchId = br?.id || null;
+  if (params.riderType === 'business_owned') {
+    if (!params.businessId) {
+      throw new DomainError('Business context is required to register an in-house rider.', 400);
+    }
+    if (!resolvedBranchId) {
+      const br = (await db
+        .prepare(`SELECT id FROM branches WHERE business_id = ? ORDER BY is_primary DESC, created_at ASC LIMIT 1`)
+        .get(params.businessId)) as { id: string } | undefined;
+      resolvedBranchId = br?.id || null;
+    }
+    if (!resolvedBranchId) {
+      throw new DomainError('An active primary branch is required before adding an in-house rider.', 400);
+    }
   }
 
   const passwordHash = await hashPasswordAsync(riderPasswordCheck.password);
@@ -615,7 +625,11 @@ export async function registerRider(
   const riderRef = generateRef('RDR');
   const now = nowIso();
 
-  await withTransaction(async (tx) => {
+  const runInsert = async (tx: DbClient) => {
+    if (params.riderType === 'business_owned' && params.businessId && resolvedBranchId) {
+      await assertTransactionalQuota(tx, params.businessId, { checkStaffLimit: true });
+    }
+
     await tx
       .prepare(
         `INSERT INTO users (
@@ -667,19 +681,25 @@ export async function registerRider(
         now,
         now
       );
-  });
 
-  if (params.actorUserId) {
-    await recordAuditLog(db, {
-      businessId: params.businessId || null,
-      branchId: resolvedBranchId,
-      actorUserId: params.actorUserId,
-      actorName: params.actorName || 'Admin',
-      action: 'rider_registered',
-      entityType: 'rider',
-      entityId: riderId,
-      newValue: { riderType: params.riderType, riderRef, fullName: params.fullName, vehicleType: params.vehicleType || 'motorcycle' },
-    });
+    if (params.actorUserId) {
+      await recordAuditLog(tx, {
+        businessId: params.riderType === 'business_owned' ? params.businessId || null : null,
+        branchId: resolvedBranchId,
+        actorUserId: params.actorUserId,
+        actorName: params.actorName || 'Admin',
+        action: 'rider_registered',
+        entityType: 'rider',
+        entityId: riderId,
+        newValue: { riderType: params.riderType, riderRef, fullName: params.fullName, vehicleType: params.vehicleType || 'motorcycle' },
+      });
+    }
+  };
+
+  if (params.riderType === 'business_owned' && params.businessId) {
+    await withTenantTransaction(params.businessId, runInsert);
+  } else {
+    await withTransaction(runInsert);
   }
 
   return db.prepare(`SELECT * FROM riders WHERE id = ?`).get(riderId);
@@ -750,54 +770,89 @@ export async function updateRiderAdminStatus(
     }
   }
 
-  const now = nowIso();
-  const nextStatus = params.accountStatus || String(rider.account_status);
-  const nextApproved = params.isApproved !== undefined ? (params.isApproved ? 1 : 0) : Number(rider.is_approved ?? 1);
-  const nextAvail = nextStatus !== 'active' ? 'offline' : params.availabilityStatus || String(rider.availability_status);
+  const runUpdate = async (tx: DbClient) => {
+    const freshRider = (await tx
+      .prepare(
+        `SELECT id, rider_type, business_id, user_id, account_status, is_approved, availability_status,
+                max_active_deliveries, vehicle_type, vehicle_plate, delivery_zones_json, service_cities_json
+         FROM riders WHERE id = ?`
+      )
+      .get(params.riderId)) as Record<string, unknown> | undefined;
+    if (!freshRider) throw new DomainError('Rider not found.', 404);
 
-  await db
-    .prepare(
-      `UPDATE riders
-       SET account_status = ?,
-           is_approved = ?,
-           availability_status = ?,
-           max_active_deliveries = ?,
-           vehicle_type = ?,
-           vehicle_plate = ?,
-           delivery_zones_json = ?,
-           service_cities_json = ?,
-           updated_at = ?
-       WHERE id = ?`
-    )
-    .run(
-      nextStatus,
-      nextApproved,
-      nextAvail,
-      params.maxActiveDeliveries !== undefined ? Math.max(1, Math.min(5, params.maxActiveDeliveries)) : Number(rider.max_active_deliveries || 1),
-      params.vehicleType || String(rider.vehicle_type || 'motorcycle'),
-      params.vehiclePlate !== undefined ? params.vehiclePlate.trim() : String(rider.vehicle_plate || ''),
-      params.deliveryZoneIds ? JSON.stringify(params.deliveryZoneIds) : String(rider.delivery_zones_json || '[]'),
-      params.serviceCities ? JSON.stringify(params.serviceCities) : String(rider.service_cities_json || '[]'),
-      now,
-      params.riderId
-    );
+    const prevStatus = String(freshRider.account_status);
+    const nextStatus = params.accountStatus || prevStatus;
+    const isReactivation = freshRider.rider_type === 'business_owned' && freshRider.business_id && nextStatus === 'active' && prevStatus !== 'active';
 
-  if (rider.user_id && params.accountStatus) {
-    await db
-      .prepare(`UPDATE users SET is_active = ?, updated_at = ? WHERE id = ?`)
-      .run(params.accountStatus === 'active' ? 1 : 0, now, String(rider.user_id));
-  }
+    if (freshRider.rider_type === 'business_owned' && freshRider.business_id) {
+      await assertTransactionalQuota(tx, String(freshRider.business_id), { checkStaffLimit: Boolean(isReactivation) });
+    }
 
-  if (params.actorUserId) {
-    await recordAuditLog(db, {
-      businessId: rider.business_id ? String(rider.business_id) : null,
-      actorUserId: params.actorUserId,
-      actorName: params.actorName || 'Admin',
-      action: 'rider_updated',
-      entityType: 'rider',
-      entityId: params.riderId,
-      newValue: { accountStatus: nextStatus, isApproved: nextApproved, availabilityStatus: nextAvail },
-    });
+    const now = nowIso();
+    const nextApproved = params.isApproved !== undefined ? (params.isApproved ? 1 : 0) : Number(freshRider.is_approved ?? 1);
+    const nextAvail = nextStatus !== 'active' ? 'offline' : params.availabilityStatus || String(freshRider.availability_status);
+
+    await tx
+      .prepare(
+        `UPDATE riders
+         SET account_status = ?,
+             is_approved = ?,
+             availability_status = ?,
+             max_active_deliveries = ?,
+             vehicle_type = ?,
+             vehicle_plate = ?,
+             delivery_zones_json = ?,
+             service_cities_json = ?,
+             updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        nextStatus,
+        nextApproved,
+        nextAvail,
+        params.maxActiveDeliveries !== undefined ? Math.max(1, Math.min(5, params.maxActiveDeliveries)) : Number(freshRider.max_active_deliveries || 1),
+        params.vehicleType || String(freshRider.vehicle_type || 'motorcycle'),
+        params.vehiclePlate !== undefined ? params.vehiclePlate.trim() : String(freshRider.vehicle_plate || ''),
+        params.deliveryZoneIds ? JSON.stringify(params.deliveryZoneIds) : String(freshRider.delivery_zones_json || '[]'),
+        params.serviceCities ? JSON.stringify(params.serviceCities) : String(freshRider.service_cities_json || '[]'),
+        now,
+        params.riderId
+      );
+
+    if (freshRider.user_id && params.accountStatus) {
+      const empStatus = nextStatus === 'active' ? 'active' : 'suspended';
+      await tx
+        .prepare(`UPDATE users SET is_active = ?, updated_at = ? WHERE id = ?`)
+        .run(nextStatus === 'active' ? 1 : 0, now, String(freshRider.user_id));
+
+      if (freshRider.business_id) {
+        await tx
+          .prepare(`UPDATE employees SET status = ?, updated_at = ? WHERE business_id = ? AND user_id = ?`)
+          .run(empStatus, now, String(freshRider.business_id), String(freshRider.user_id));
+      }
+
+      if (nextStatus !== 'active') {
+        await revokeAllSessionsForUser(tx, String(freshRider.user_id));
+      }
+    }
+
+    if (params.actorUserId) {
+      await recordAuditLog(tx, {
+        businessId: freshRider.business_id ? String(freshRider.business_id) : null,
+        actorUserId: params.actorUserId,
+        actorName: params.actorName || 'Admin',
+        action: 'rider_updated',
+        entityType: 'rider',
+        entityId: params.riderId,
+        newValue: { accountStatus: nextStatus, isApproved: nextApproved, availabilityStatus: nextAvail },
+      });
+    }
+  };
+
+  if (rider.rider_type === 'business_owned' && rider.business_id) {
+    await withTenantTransaction(String(rider.business_id), runUpdate);
+  } else {
+    await withTransaction(runUpdate);
   }
 
   return db.prepare(`SELECT * FROM riders WHERE id = ?`).get(params.riderId);

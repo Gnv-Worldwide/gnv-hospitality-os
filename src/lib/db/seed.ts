@@ -244,6 +244,9 @@ export async function seedDevelopmentDemoData(): Promise<{ seeded: boolean; mess
         )
         .run(newId('emp'), uid, biz1, branch1, deptId, role, empCode, JSON.stringify(perms));
     }
+    await tx
+      .prepare(`UPDATE businesses SET owner_user_id = 'usr_au_ceo' WHERE id = ?`)
+      .run(biz1);
 
     for (let i = 1; i <= 6; i++) {
       await tx
@@ -499,6 +502,9 @@ export async function seedDevelopmentDemoData(): Promise<{ seeded: boolean; mess
          VALUES (?, 'usr_ve_ceo', ?, ?, NULL, 'ceo', 'VE-001', ?)`
       )
       .run(newId('emp'), biz2, branch2, JSON.stringify(ROLE_DEFAULT_PERMISSIONS.ceo));
+    await tx
+      .prepare(`UPDATE businesses SET owner_user_id = 'usr_ve_ceo' WHERE id = ?`)
+      .run(biz2);
 
     for (let i = 1; i <= 4; i++) {
       await tx

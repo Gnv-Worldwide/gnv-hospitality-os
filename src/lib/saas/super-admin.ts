@@ -52,7 +52,23 @@ export async function getSuperAdminOverview(
               s.is_trial, s.trial_duration_days, s.annual_price, s.max_staff, s.max_branches, s.starts_at, s.expires_at, s.grace_ends_at,
               l.id AS licence_id, l.licence_number, l.status AS licence_status,
               tc.review_status AS trial_claim_review_status, tc.review_notes AS trial_claim_notes, tc.claimed_at AS trial_claimed_at,
-              (SELECT COUNT(*) FROM employees e WHERE e.business_id = b.id AND e.status = 'active') AS staff_count,
+              (
+                (SELECT COUNT(*) FROM employees e
+                 LEFT JOIN users u ON u.id = e.user_id
+                 WHERE e.business_id = b.id
+                   AND e.status = 'active'
+                   AND NOT (
+                     b.owner_user_id IS NOT NULL
+                     AND e.user_id = b.owner_user_id
+                     AND e.role = 'ceo'
+                     AND COALESCE(u.portal_type, '') = 'ceo'
+                   ))
+                + (SELECT COUNT(*) FROM riders r
+                   WHERE r.business_id = b.id
+                     AND r.rider_type = 'business_owned'
+                     AND r.account_status = 'active'
+                     AND (r.user_id IS NULL OR NOT EXISTS (SELECT 1 FROM employees e2 WHERE e2.business_id = r.business_id AND e2.user_id = r.user_id)))
+              ) AS staff_count,
               (SELECT COUNT(*) FROM branches br WHERE br.business_id = b.id AND br.is_active = 1) AS branch_count,
               (SELECT COALESCE(SUM(sp.amount), 0) FROM subscription_payments sp WHERE sp.business_id = b.id AND sp.status = 'paid') AS total_paid_subscription
        FROM businesses b

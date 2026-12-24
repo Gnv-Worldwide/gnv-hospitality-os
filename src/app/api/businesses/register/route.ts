@@ -13,6 +13,7 @@ import { createUserSession, SESSION_COOKIE_NAME, sessionCookieOptions } from '@/
 import { recordAuditLog } from '@/lib/domain/audit';
 import { deliverDeferredSubscriptionNotice, type DeferredSubscriptionNotice } from '@/lib/saas/notifications';
 import { setupSubscriptionOnBusinessRegistration } from '@/lib/saas/subscriptions';
+import { ensureDefaultSubscriptionPlans } from '@/lib/saas/plans';
 import { syncBusinessEmailDirectory } from '@/lib/email/centre';
 import { isPlaceholderPublicSignupEmail } from '@/lib/auth/identity-validation';
 import {
@@ -165,6 +166,28 @@ export async function POST(req: NextRequest) {
 
     const newFounderPasswordHash = !preExistingUser ? await hashPasswordAsync(ownerPassword) : '';
 
+    if (!activateTrial && branchCount > 1) {
+      await ensureDefaultSubscriptionPlans(db);
+      const selectedPlan = (await db
+        .prepare(
+          `SELECT code, name, max_branches FROM subscription_plans
+           WHERE (code = ? OR id = ?) AND is_archived = 0 LIMIT 1`
+        )
+        .get(planCode || 'essential', planCode || 'essential')) as
+        | { code: string; name: string; max_branches: number }
+        | undefined;
+      const planMaxBranches = Number(selectedPlan?.max_branches || 1);
+      if (branchCount > planMaxBranches) {
+        return NextResponse.json(
+          {
+            error: `Selected ${selectedPlan?.name || 'Essential'} plan permits up to ${planMaxBranches} active branch(es); requested ${branchCount}.`,
+            code: 'BRANCH_LIMIT_REACHED',
+          },
+          { status: 403 }
+        );
+      }
+    }
+
     // Idempotent replay protection if client retries after network hiccup/timeout
     if (idempotencyKey) {
       const priorReceipt = (await db
@@ -308,8 +331,12 @@ export async function POST(req: NextRequest) {
 
             await syncBusinessEmailDirectory(tx, existingEmp.biz_id);
             await tx
-              .prepare(`UPDATE businesses SET registration_stage = 'otp_pending', updated_at = ? WHERE id = ?`)
-              .run(nowIso(), existingEmp.biz_id);
+              .prepare(
+                `UPDATE businesses
+                 SET owner_user_id = COALESCE(owner_user_id, ?), registration_stage = 'otp_pending', updated_at = ?
+                 WHERE id = ?`
+              )
+              .run(existingUser.id, nowIso(), existingEmp.biz_id);
 
             const activeOtp = (await tx
               .prepare(`SELECT last_sent_at FROM email_otp_codes WHERE user_id = ? AND purpose = 'verify_email' AND consumed_at IS NULL AND expires_at > ? ORDER BY created_at DESC LIMIT 1`)
@@ -451,6 +478,10 @@ export async function POST(req: NextRequest) {
           enforceEmailOtp ? 0 : 1,
           enforceEmailOtp ? null : nowIso()
         );
+
+      await tx
+        .prepare(`UPDATE businesses SET owner_user_id = ?, updated_at = ? WHERE id = ?`)
+        .run(ownerUserId, nowIso(), businessId);
 
       await tx
         .prepare(
