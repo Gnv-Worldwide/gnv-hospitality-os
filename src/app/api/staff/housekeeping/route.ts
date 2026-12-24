@@ -1,8 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, nowIso } from '@/lib/db/client';
-import { AuthError, hasPermission, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
+import {
+  assertBranchAccessOrAlert,
+  AuthError,
+  getAuthorizedBranchIds,
+  hasPermission,
+  requireSession,
+  requireTenantStaffSession,
+} from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { assertBranchOperational } from '@/lib/domain/branches';
 import { listHotelOps } from '@/lib/domain/enterprise';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { generateRef, handleApiError } from '@/lib/utils/format';
@@ -24,6 +32,24 @@ export async function GET(req: NextRequest) {
     assertHotelOpsAccess(session);
     const db = await getDb();
     const data = await listHotelOps(db, session.businessId);
+    const scope = getAuthorizedBranchIds(session);
+    if (scope !== 'ALL') {
+      return NextResponse.json({
+        ...data,
+        rooms: (data.rooms as Array<Record<string, unknown>>).filter(
+          (r) => !r.branch_id || scope.has(String(r.branch_id))
+        ),
+        tasks: (data.tasks as Array<Record<string, unknown>>).filter(
+          (r) => !r.branch_id || scope.has(String(r.branch_id))
+        ),
+        maintenance: (data.maintenance as Array<Record<string, unknown>>).filter(
+          (r) => !r.branch_id || scope.has(String(r.branch_id))
+        ),
+        seasonalRates: (data.seasonalRates as Array<Record<string, unknown>>).filter(
+          (r) => !r.branch_id || scope.has(String(r.branch_id))
+        ),
+      });
+    }
     return NextResponse.json(data);
   } catch (err) {
     return handleApiError(err);
@@ -47,6 +73,10 @@ export async function POST(req: NextRequest) {
         .prepare(`SELECT id, branch_id FROM rooms WHERE id = ? AND business_id = ?`)
         .get(roomId, session.businessId)) as { id: string; branch_id: string } | undefined;
       if (!room) return NextResponse.json({ error: 'Room not found' }, { status: 404 });
+      await assertBranchAccessOrAlert(session, room.branch_id, 'create housekeeping task', { tx: db });
+      await assertBranchOperational(db, session.businessId, room.branch_id, 'housekeeping task', {
+        allowTemporarilyClosed: true,
+      });
 
       const id = newId('hk');
       await db
@@ -86,11 +116,19 @@ export async function POST(req: NextRequest) {
           .prepare(`SELECT id, branch_id FROM rooms WHERE id = ? AND business_id = ?`)
           .get(roomId, session.businessId)) as { id: string; branch_id: string } | undefined;
         if (!room) return NextResponse.json({ error: 'Room not found' }, { status: 404 });
+      await assertBranchAccessOrAlert(session, room.branch_id, 'create housekeeping task', { tx: db });
+      await assertBranchOperational(db, session.businessId, room.branch_id, 'housekeeping task', {
+        allowTemporarilyClosed: true,
+      });
         branchId = room.branch_id;
         await db
           .prepare(`UPDATE rooms SET status = 'maintenance', housekeeping_status = 'out_of_order' WHERE id = ? AND business_id = ?`)
           .run(roomId, session.businessId);
       }
+      await assertBranchAccessOrAlert(session, branchId, 'create maintenance request', { tx: db });
+      await assertBranchOperational(db, session.businessId, branchId, 'maintenance request', {
+        allowTemporarilyClosed: true,
+      });
 
       const id = newId('mnt');
       const ref = generateRef('MNT');
@@ -123,6 +161,11 @@ export async function POST(req: NextRequest) {
       if (!hasPermission(session, PERMISSIONS.ROOMS_MANAGE)) {
         return NextResponse.json({ error: 'Room pricing permission required' }, { status: 403 });
       }
+      const targetBranchId = String(body.branchId || session.branchId || '');
+      await assertBranchAccessOrAlert(session, targetBranchId, 'create seasonal room rate', { tx: db });
+      await assertBranchOperational(db, session.businessId, targetBranchId, 'seasonal rate creation', {
+        allowTemporarilyClosed: true,
+      });
       const id = newId('srate');
       await db
         .prepare(
@@ -167,6 +210,7 @@ export async function PATCH(req: NextRequest) {
         .prepare(`SELECT id, room_id, branch_id FROM housekeeping_tasks WHERE id = ? AND business_id = ?`)
         .get(String(body.id || ''), session.businessId)) as { id: string; room_id: string; branch_id: string } | undefined;
       if (!task) return NextResponse.json({ error: 'Housekeeping task not found' }, { status: 404 });
+      await assertBranchAccessOrAlert(session, task.branch_id, 'update housekeeping task', { tx: db });
 
       const status = String(body.status || 'completed');
       await db
@@ -196,6 +240,7 @@ export async function PATCH(req: NextRequest) {
         .prepare(`SELECT id, room_id, branch_id FROM maintenance_requests WHERE id = ? AND business_id = ?`)
         .get(String(body.id || ''), session.businessId)) as { id: string; room_id: string | null; branch_id: string } | undefined;
       if (!reqRow) return NextResponse.json({ error: 'Maintenance request not found' }, { status: 404 });
+      await assertBranchAccessOrAlert(session, reqRow.branch_id, 'update maintenance request', { tx: db });
 
       const status = String(body.status || 'resolved');
       await db

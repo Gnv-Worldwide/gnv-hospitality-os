@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
-import { requirePermission, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
+import {
+  assertBranchAccessOrAlert,
+  requirePermission,
+  requireSession,
+  requireTenantStaffSession,
+} from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { resolveDeliveryIssue } from '@/lib/domain/delivery';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
@@ -18,6 +23,17 @@ export async function PATCH(
     const body = await req.json();
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
+    const issueRow = (await db
+      .prepare(
+        `SELECT di.id, d.branch_id
+         FROM delivery_issues di
+         JOIN deliveries d ON d.id = di.delivery_id
+         WHERE di.id = ? AND di.business_id = ?`
+      )
+      .get(id, session.businessId)) as { id: string; branch_id: string } | undefined;
+    if (issueRow?.branch_id) {
+      await assertBranchAccessOrAlert(session, issueRow.branch_id, 'resolve delivery issue', { tx: db });
+    }
 
     const result = await resolveDeliveryIssue(db, {
       issueId: id,

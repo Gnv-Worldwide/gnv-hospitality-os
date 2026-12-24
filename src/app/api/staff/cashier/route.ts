@@ -1,15 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTenantTransaction } from '@/lib/db/client';
 import {
+  assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
   assertSameBusinessOrAlert,
   requireSession,
   requireTenantStaffSession,
 } from '@/lib/auth/session';
-import {
-  isCentralAccountingAuthority,
-  isCompanyWideManagementRole,
-} from '@/lib/auth/permissions';
 import {
   closeCashierSession,
   computeCashierDrawerMetrics,
@@ -38,10 +35,10 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: 'Department not found' }, { status: 404 });
     }
     await assertSameBusinessOrAlert(session, String(dept.business_id), 'view cashier drawer');
-    const isCompanyWide = isCompanyWideManagementRole(session) || isCentralAccountingAuthority(session);
-    if (!isCompanyWide && (!session.branchId || String(dept.branch_id) !== session.branchId)) {
-      return NextResponse.json({ error: 'Cross-branch cashier access is prohibited.' }, { status: 403 });
-    }
+    await assertBranchAccessOrAlert(session, String(dept.branch_id), 'view cashier drawer', {
+      allowCentralAccounting: true,
+      tx: db,
+    });
     await assertDepartmentAccessOrAlert(session, departmentId, 'view cashier drawer');
 
     const result = await withTenantTransaction(session.businessId, async (tx) => {
@@ -94,10 +91,10 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Department not found' }, { status: 404 });
     }
     await assertSameBusinessOrAlert(session, String(dept.business_id), `cashier drawer ${action}`);
-    const isCompanyWide = isCompanyWideManagementRole(session) || isCentralAccountingAuthority(session);
-    if (!isCompanyWide && (!session.branchId || String(dept.branch_id) !== session.branchId)) {
-      return NextResponse.json({ error: 'Cross-branch cashier operation is prohibited.' }, { status: 403 });
-    }
+    await assertBranchAccessOrAlert(session, String(dept.branch_id), `cashier drawer ${action}`, {
+      allowCentralAccounting: true,
+      tx: db,
+    });
     await assertDepartmentAccessOrAlert(session, departmentId, `cashier drawer ${action}`);
 
     if (action === 'open') {
@@ -136,6 +133,8 @@ export async function POST(req: NextRequest) {
         closeCashierSession(tx, {
           businessId: session.businessId,
           cashierSessionId: String(body.cashierSessionId || ''),
+          branchId: dept.branch_id,
+          departmentId: dept.id,
           closedByUserId: session.userId,
           closedByName: session.fullName,
           actualCash: Number(body.actualCash ?? 0),

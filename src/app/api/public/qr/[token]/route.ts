@@ -17,6 +17,7 @@ export async function GET(
       .prepare(
         `SELECT t.id AS target_id, t.table_number AS label, t.zone, t.branch_id, t.business_id,
                 b.slug AS business_slug, b.name AS business_name, br.name AS branch_name,
+                br.status AS branch_status, br.is_active AS branch_is_active, br.closed_reason AS branch_closed_reason,
                 bp.logo_url, bp.brand_primary_color, bp.custom_domain
          FROM tables t
          JOIN businesses b ON b.id = t.business_id
@@ -27,6 +28,21 @@ export async function GET(
       .get(token)) as Record<string, unknown> | undefined;
 
     if (table) {
+      const brStatus = String(table.branch_status || (Number(table.branch_is_active) === 1 ? 'active' : 'temporarily_closed'));
+      if (brStatus !== 'active' || Number(table.branch_is_active ?? 1) !== 1) {
+        return NextResponse.json(
+          {
+            error:
+              brStatus === 'archived'
+                ? 'This branch has been archived and is no longer accepting QR orders.'
+                : 'This branch is temporarily closed and not currently accepting QR orders.',
+            code: brStatus === 'archived' ? 'BRANCH_ARCHIVED' : 'BRANCH_TEMPORARILY_CLOSED',
+            branchStatus: brStatus,
+            closedReason: table.branch_closed_reason || '',
+          },
+          { status: 403 }
+        );
+      }
       return NextResponse.json(
         {
           kind: 'table',
@@ -55,6 +71,7 @@ export async function GET(
       .prepare(
         `SELECT r.id AS target_id, r.room_number AS label, r.branch_id, r.business_id,
                 b.slug AS business_slug, b.name AS business_name, br.name AS branch_name,
+                br.status AS branch_status, br.is_active AS branch_is_active, br.closed_reason AS branch_closed_reason,
                 bp.logo_url, bp.brand_primary_color, bp.custom_domain
          FROM rooms r
          JOIN businesses b ON b.id = r.business_id
@@ -65,6 +82,21 @@ export async function GET(
       .get(token)) as Record<string, unknown> | undefined;
 
     if (room) {
+      const brStatus = String(room.branch_status || (Number(room.branch_is_active) === 1 ? 'active' : 'temporarily_closed'));
+      if (brStatus !== 'active' || Number(room.branch_is_active ?? 1) !== 1) {
+        return NextResponse.json(
+          {
+            error:
+              brStatus === 'archived'
+                ? 'This branch has been archived and is no longer accepting QR orders.'
+                : 'This branch is temporarily closed and not currently accepting QR orders.',
+            code: brStatus === 'archived' ? 'BRANCH_ARCHIVED' : 'BRANCH_TEMPORARILY_CLOSED',
+            branchStatus: brStatus,
+            closedReason: room.branch_closed_reason || '',
+          },
+          { status: 403 }
+        );
+      }
       return NextResponse.json(
         {
           kind: 'room',

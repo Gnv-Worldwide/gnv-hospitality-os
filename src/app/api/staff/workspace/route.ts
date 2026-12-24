@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
 import {
+  assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
+  buildSqlBranchFilter,
+  getAuthorizedBranchIds,
   requireSession,
   requireTenantStaffSession,
 } from '@/lib/auth/session';
@@ -25,10 +28,24 @@ export async function GET(req: NextRequest) {
       department = (await db
         .prepare(`SELECT * FROM departments WHERE id = ? AND business_id = ?`)
         .get(requestedDeptId, session.businessId)) as Record<string, unknown> | undefined;
+      if (department) {
+        await assertBranchAccessOrAlert(session, String(department.branch_id), 'staff workspace access', {
+          allowCentralAccounting: true,
+          tx: db,
+        });
+      }
     } else if (isManagementRole(session.role)) {
+      const targetBranchId = searchParams.get('branchId') || session.branchId || null;
+      if (targetBranchId) {
+        await assertBranchAccessOrAlert(session, targetBranchId, 'staff workspace access', { tx: db });
+      }
       department = (await db
-        .prepare(`SELECT * FROM departments WHERE business_id = ? AND is_active = 1 ORDER BY created_at ASC LIMIT 1`)
-        .get(session.businessId)) as Record<string, unknown> | undefined;
+        .prepare(
+          `SELECT * FROM departments WHERE business_id = ? ${targetBranchId ? 'AND branch_id = ?' : ''} AND is_active = 1 ORDER BY created_at ASC LIMIT 1`
+        )
+        .get(...(targetBranchId ? [session.businessId, targetBranchId] : [session.businessId]))) as
+        | Record<string, unknown>
+        | undefined;
     }
 
     if (!department) {
@@ -124,9 +141,21 @@ export async function GET(req: NextRequest) {
         )
         .all(session.businessId, departmentId),
       isManagementRole(session.role)
-        ? db
-            .prepare(`SELECT id, name, type, branch_id, default_prep_minutes, response_sla_minutes FROM departments WHERE business_id = ? AND is_active = 1`)
-            .all(session.businessId)
+        ? (() => {
+            const authScope = getAuthorizedBranchIds(session, { allowCentralAccounting: true });
+            if (authScope === 'ALL') {
+              return db
+                .prepare(`SELECT id, name, type, branch_id, default_prep_minutes, response_sla_minutes FROM departments WHERE business_id = ? AND is_active = 1`)
+                .all(session.businessId);
+            }
+            const fAvail = buildSqlBranchFilter('branch_id', {
+              allBranches: false,
+              branchIds: Array.from(authScope),
+            });
+            return db
+              .prepare(`SELECT id, name, type, branch_id, default_prep_minutes, response_sla_minutes FROM departments WHERE business_id = ? ${fAvail.clause} AND is_active = 1`)
+              .all(session.businessId, ...fAvail.args);
+          })()
         : Promise.resolve([department]),
       getStaffNotificationPreferences(db, session.userId),
     ]);

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTransaction } from '@/lib/db/client';
 import {
+  assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
   assertSameBusinessOrAlert,
   requirePermission,
@@ -28,6 +29,13 @@ export async function GET(req: NextRequest) {
 
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
+    const deptRow = (await db
+      .prepare(`SELECT id, branch_id FROM departments WHERE id = ? AND business_id = ?`)
+      .get(departmentId, session.businessId)) as { id: string; branch_id: string } | undefined;
+    if (!deptRow) {
+      return NextResponse.json({ error: 'Department not found' }, { status: 404 });
+    }
+    await assertBranchAccessOrAlert(session, deptRow.branch_id, 'view physical stock counts', { tx: db });
     const audits = await db
       .prepare(
         `SELECT sca.*, p.name AS product_name, p.sku, p.unit, d.name AS department_name
@@ -66,6 +74,7 @@ export async function POST(req: NextRequest) {
     }
 
     await assertSameBusinessOrAlert(session, product.business_id, 'physical stock count');
+    await assertBranchAccessOrAlert(session, product.branch_id, 'physical stock count', { tx: db });
     await assertDepartmentAccessOrAlert(session, product.department_id, 'physical stock count');
 
     const result = await withTransaction(async (tx) => {

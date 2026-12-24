@@ -39,6 +39,7 @@ export interface CartItem {
 
 export interface PendingCartConflict {
   currentBusinessName: string;
+  isSameBusinessBranchSwitch?: boolean;
   nextBusiness: CartBusinessMeta;
   itemsToAdd: Array<{ product: CartProductInput; quantity: number }>;
 }
@@ -61,6 +62,79 @@ interface CartContextValue {
   removeItem: (productId: string) => void;
   clearCart: () => void;
   recordViewedBusiness: (slug: string) => void;
+}
+
+export function buildPendingCartConflict(
+  business: CartBusinessMeta | null,
+  items: CartItem[],
+  nextBusiness: CartBusinessMeta,
+  itemsToAdd: Array<{ product: CartProductInput; quantity: number }>
+): PendingCartConflict | null {
+  if (
+    business &&
+    items.length > 0 &&
+    (business.businessId !== nextBusiness.businessId ||
+      (business.branchId && nextBusiness.branchId && business.branchId !== nextBusiness.branchId))
+  ) {
+    const sameBiz = business.businessId === nextBusiness.businessId;
+    return {
+      currentBusinessName: sameBiz
+        ? `${business.businessName} — ${business.branchName}`
+        : business.businessName,
+      isSameBusinessBranchSwitch: sameBiz,
+      nextBusiness,
+      itemsToAdd,
+    };
+  }
+  return null;
+}
+
+export function CartConflictModal({
+  conflict,
+  onCancel,
+  onConfirm,
+}: {
+  conflict: PendingCartConflict;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4">
+      <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 space-y-4 shadow-2xl">
+        <h3 className="text-base font-bold">
+          {conflict.isSameBusinessBranchSwitch ? 'Switch branch cart?' : 'Start a new cart?'}
+        </h3>
+        <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+          Your cart currently contains items from <strong>{conflict.currentBusinessName}</strong>.{' '}
+          {conflict.isSameBusinessBranchSwitch
+            ? 'Orders cannot mix items from different branch locations. Replace your current cart with items from '
+            : 'Orders cannot mix products from different businesses. Replace your current cart with items from '}
+          <strong>
+            {conflict.isSameBusinessBranchSwitch
+              ? `${conflict.nextBusiness.businessName} — ${conflict.nextBusiness.branchName}`
+              : conflict.nextBusiness.businessName}
+          </strong>
+          ?
+        </p>
+        <div className="flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="px-4 py-2 rounded-xl border border-[var(--border-subtle)] text-xs font-medium"
+          >
+            Keep Current Cart
+          </button>
+          <button
+            type="button"
+            onClick={onConfirm}
+            className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
+          >
+            Replace Cart
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 const CART_STORAGE_KEY = 'hos_customer_cart_v1';
@@ -152,12 +226,11 @@ export function CustomerCartProvider({ children }: { children: React.ReactNode }
 
   const addToCart = useCallback(
     (nextBusiness: CartBusinessMeta, product: CartProductInput, delta = 1) => {
-      if (business && items.length > 0 && business.businessId !== nextBusiness.businessId) {
-        setPendingConflict({
-          currentBusinessName: business.businessName,
-          nextBusiness,
-          itemsToAdd: [{ product, quantity: Math.max(1, delta) }],
-        });
+      const conflict = buildPendingCartConflict(business, items, nextBusiness, [
+        { product, quantity: Math.max(1, delta) },
+      ]);
+      if (conflict) {
+        setPendingConflict(conflict);
         return;
       }
 
@@ -183,12 +256,9 @@ export function CustomerCartProvider({ children }: { children: React.ReactNode }
   const setCartItemsForBusiness = useCallback(
     (nextBusiness: CartBusinessMeta, newItems: Array<{ product: CartProductInput; quantity: number }>) => {
       if (newItems.length === 0) return;
-      if (business && items.length > 0 && business.businessId !== nextBusiness.businessId) {
-        setPendingConflict({
-          currentBusinessName: business.businessName,
-          nextBusiness,
-          itemsToAdd: newItems,
-        });
+      const conflict = buildPendingCartConflict(business, items, nextBusiness, newItems);
+      if (conflict) {
+        setPendingConflict(conflict);
         return;
       }
       setBusiness(nextBusiness);
@@ -275,32 +345,11 @@ export function CustomerCartProvider({ children }: { children: React.ReactNode }
     >
       {children}
       {pendingConflict && (
-        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4">
-          <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 space-y-4 shadow-2xl">
-            <h3 className="text-base font-bold">Start a new cart?</h3>
-            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-              Your cart currently contains items from <strong>{pendingConflict.currentBusinessName}</strong>. Orders cannot
-              mix products from different businesses. Replace your current cart with items from{' '}
-              <strong>{pendingConflict.nextBusiness.businessName}</strong>?
-            </p>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={cancelReplaceCart}
-                className="px-4 py-2 rounded-xl border border-[var(--border-subtle)] text-xs font-medium"
-              >
-                Keep Current Cart
-              </button>
-              <button
-                type="button"
-                onClick={confirmReplaceCart}
-                className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
-              >
-                Replace Cart
-              </button>
-            </div>
-          </div>
-        </div>
+        <CartConflictModal
+          conflict={pendingConflict}
+          onCancel={cancelReplaceCart}
+          onConfirm={confirmReplaceCart}
+        />
       )}
     </CartContext.Provider>
   );

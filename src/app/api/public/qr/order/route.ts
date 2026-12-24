@@ -88,6 +88,7 @@ export async function POST(req: NextRequest) {
         items: body.items || [],
         createdByUserId: session?.userId ?? null,
         createdByName: guestName,
+        isCustomerSelfOrder: true,
         clientTxId: body.clientTxId || null,
       });
     });
@@ -108,7 +109,7 @@ export async function POST(req: NextRequest) {
         orderId: result.orderId,
         folioId: result.folioId,
       },
-      callbackUrl: `${appBase}/qr/${encodeURIComponent(qrToken)}?gatewayRef=${encodeURIComponent(effectiveRef)}`,
+      callbackUrl: `${appBase}/q/${encodeURIComponent(qrToken)}?gatewayRef=${encodeURIComponent(effectiveRef)}`,
       requestedMode: body.requestedMode === 'live' ? 'live' : undefined,
     });
 

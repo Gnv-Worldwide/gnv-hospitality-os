@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
 import {
+  assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
   assertSameBusinessOrAlert,
   requirePermission,
@@ -27,14 +28,15 @@ export async function POST(
     await assertSubscriptionAccess(db, session.businessId);
 
     const deptOrder = (await db
-      .prepare(`SELECT business_id, department_id FROM department_orders WHERE id = ?`)
-      .get(id)) as { business_id: string; department_id: string } | undefined;
+      .prepare(`SELECT business_id, branch_id, department_id FROM department_orders WHERE id = ?`)
+      .get(id)) as { business_id: string; branch_id: string; department_id: string } | undefined;
 
     if (!deptOrder) {
       return NextResponse.json({ error: 'Department order not found' }, { status: 404 });
     }
 
     await assertSameBusinessOrAlert(session, deptOrder.business_id, 'department order response');
+    await assertBranchAccessOrAlert(session, deptOrder.branch_id, 'department order response', { tx: db });
     await assertDepartmentAccessOrAlert(session, deptOrder.department_id, 'order acceptance/rejection');
 
     const action = String(body.action || '') as 'accept' | 'reject' | 'request_more_time';

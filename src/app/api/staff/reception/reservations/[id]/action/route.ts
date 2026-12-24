@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTenantTransaction } from '@/lib/db/client';
 import {
+  assertBranchAccessOrAlert,
   assertSameBusinessOrAlert,
   requirePermission,
   requireSession,
@@ -25,13 +26,14 @@ export async function POST(
 
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
-    const res = (await db.prepare(`SELECT business_id FROM reservations WHERE id = ?`).get(id)) as
-      | { business_id: string }
+    const res = (await db.prepare(`SELECT business_id, branch_id FROM reservations WHERE id = ?`).get(id)) as
+      | { business_id: string; branch_id: string }
       | undefined;
     if (!res) {
       return NextResponse.json({ error: 'Reservation not found' }, { status: 404 });
     }
     await assertSameBusinessOrAlert(session, res.business_id, `reservation ${body.action}`);
+    await assertBranchAccessOrAlert(session, res.branch_id, `reservation ${body.action}`, { tx: db });
 
     const hasIdPayload = Boolean(
       body.idDetails &&

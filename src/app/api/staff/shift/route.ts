@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTransaction } from '@/lib/db/client';
 import {
+  assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
   assertSameBusinessOrAlert,
   requirePermission,
@@ -33,6 +34,7 @@ export async function GET(req: NextRequest) {
     if (!dept) {
       return NextResponse.json({ error: 'Department not found' }, { status: 404 });
     }
+    await assertBranchAccessOrAlert(session, dept.branch_id, 'view shift summary', { tx: db });
 
     const shift = await getOrCreateOpenShift(db, {
       businessId: session.businessId,
@@ -65,14 +67,15 @@ export async function POST(req: NextRequest) {
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
     const shift = (await db
-      .prepare(`SELECT business_id, department_id FROM shifts WHERE id = ? AND business_id = ?`)
-      .get(shiftId, session.businessId)) as { business_id: string; department_id: string } | undefined;
+      .prepare(`SELECT business_id, branch_id, department_id FROM shifts WHERE id = ? AND business_id = ?`)
+      .get(shiftId, session.businessId)) as { business_id: string; branch_id: string; department_id: string } | undefined;
 
     if (!shift) {
       return NextResponse.json({ error: 'Shift not found' }, { status: 404 });
     }
 
     await assertSameBusinessOrAlert(session, shift.business_id, 'close shift');
+    await assertBranchAccessOrAlert(session, shift.branch_id, 'close shift', { tx: db });
     await assertDepartmentAccessOrAlert(session, shift.department_id, 'close shift');
 
     const result = await withTransaction((tx) =>

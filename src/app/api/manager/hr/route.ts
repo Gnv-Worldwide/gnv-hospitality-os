@@ -1,8 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, nowIso } from '@/lib/db/client';
-import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
+import {
+  assertBranchAccessOrAlert,
+  getAuthorizedBranchIds,
+  requireManagementSession,
+  requirePermission,
+  requireSession,
+} from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { assertBranchOperational } from '@/lib/domain/branches';
 import { listHrWorkspace, runConfigurablePayroll } from '@/lib/domain/enterprise';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError, roundMoney } from '@/lib/utils/format';
@@ -14,6 +21,19 @@ export async function GET(req: NextRequest) {
     requirePermission(session, PERMISSIONS.STAFF_MANAGE);
     const db = await getDb();
     const hr = await listHrWorkspace(db, session.businessId);
+    const scope = getAuthorizedBranchIds(session);
+    if (scope !== 'ALL') {
+      const filterRow = (row: Record<string, unknown>) => Boolean(row.branch_id && scope.has(String(row.branch_id)));
+      return NextResponse.json({
+        ...hr,
+        employees: (hr.employees as Array<Record<string, unknown>>).filter((r) => filterRow(r)),
+        attendance: (hr.attendance as Array<Record<string, unknown>>).filter((r) => filterRow(r)),
+        leaveRequests: (hr.leaveRequests as Array<Record<string, unknown>>).filter((r) => filterRow(r)),
+        disciplinaryRecords: (hr.disciplinaryRecords as Array<Record<string, unknown>>).filter((r) => filterRow(r)),
+        schedules: (hr.schedules as Array<Record<string, unknown>>).filter((r) => filterRow(r)),
+        payrollRuns: (hr.payrollRuns as Array<Record<string, unknown>>).filter((r) => filterRow(r)),
+      });
+    }
     return NextResponse.json(hr);
   } catch (err) {
     return handleApiError(err);
@@ -31,9 +51,18 @@ export async function POST(req: NextRequest) {
 
     if (kind === 'payroll_run') {
       requirePermission(session, PERMISSIONS.PAYROLL_MANAGE);
+      const targetBranchId = body.branchId ? String(body.branchId) : null;
+      if (targetBranchId) {
+        await assertBranchAccessOrAlert(session, targetBranchId, 'run branch payroll', { tx: db });
+      } else if (getAuthorizedBranchIds(session) !== 'ALL') {
+        return NextResponse.json(
+          { error: 'Branch managers must specify their authorized branchId when running payroll.' },
+          { status: 403 }
+        );
+      }
       const res = await runConfigurablePayroll(db, {
         businessId: session.businessId,
-        branchId: body.branchId ? String(body.branchId) : null,
+        branchId: targetBranchId,
         periodLabel: String(body.periodLabel || ''),
         periodStart: String(body.periodStart || ''),
         periodEnd: String(body.periodEnd || ''),
@@ -54,6 +83,26 @@ export async function POST(req: NextRequest) {
         .prepare(`SELECT id, branch_id, department_id FROM employees WHERE id = ? AND business_id = ?`)
         .get(empId, session.businessId)) as { id: string; branch_id: string; department_id: string | null } | undefined;
       if (!emp) return NextResponse.json({ error: 'Employee not found' }, { status: 404 });
+      await assertBranchAccessOrAlert(session, emp.branch_id, 'schedule employee shift', { tx: db });
+      await assertBranchOperational(db, session.businessId, emp.branch_id, 'shift scheduling');
+
+      let departmentId: string | null = emp.department_id || null;
+      if (body.departmentId !== undefined && body.departmentId !== null && String(body.departmentId).trim() !== '') {
+        const requestedDeptId = String(body.departmentId).trim();
+        const dept = (await db
+          .prepare(`SELECT id, branch_id FROM departments WHERE id = ? AND business_id = ? LIMIT 1`)
+          .get(requestedDeptId, session.businessId)) as { id: string; branch_id: string } | undefined;
+        if (!dept) {
+          return NextResponse.json({ error: 'Department not found for this business' }, { status: 404 });
+        }
+        if (String(dept.branch_id) !== emp.branch_id) {
+          return NextResponse.json(
+            { error: 'Selected department does not belong to the employee branch' },
+            { status: 400 }
+          );
+        }
+        departmentId = dept.id;
+      }
 
       const id = newId('sched');
       await db
@@ -66,7 +115,7 @@ export async function POST(req: NextRequest) {
           id,
           session.businessId,
           emp.branch_id,
-          body.departmentId || emp.department_id || null,
+          departmentId,
           emp.id,
           String(body.shiftDate || now.slice(0, 10)),
           String(body.startTime || '08:00'),
@@ -82,10 +131,11 @@ export async function POST(req: NextRequest) {
       const empId = String(body.employeeId || '');
       const summary = String(body.summary || '').trim();
       if (!empId || !summary) return NextResponse.json({ error: 'Employee and summary required' }, { status: 400 });
-      const emp = await db
+      const emp = (await db
         .prepare(`SELECT id, branch_id FROM employees WHERE id = ? AND business_id = ?`)
-        .get(empId, session.businessId);
+        .get(empId, session.businessId)) as { id: string; branch_id: string } | undefined;
       if (!emp) return NextResponse.json({ error: 'Employee not found' }, { status: 404 });
+      await assertBranchAccessOrAlert(session, emp.branch_id, 'record employee disciplinary action', { tx: db });
 
       const id = newId('disc');
       await db
@@ -127,10 +177,11 @@ export async function PATCH(req: NextRequest) {
     if (kind === 'employee_hr_profile') {
       requirePermission(session, PERMISSIONS.STAFF_MANAGE);
       const empId = String(body.employeeId || '');
-      const emp = await db
-        .prepare(`SELECT id FROM employees WHERE id = ? AND business_id = ?`)
-        .get(empId, session.businessId);
+      const emp = (await db
+        .prepare(`SELECT id, branch_id FROM employees WHERE id = ? AND business_id = ?`)
+        .get(empId, session.businessId)) as { id: string; branch_id: string } | undefined;
       if (!emp) return NextResponse.json({ error: 'Employee not found' }, { status: 404 });
+      await assertBranchAccessOrAlert(session, emp.branch_id, 'update employee HR profile', { tx: db });
 
       await db
         .prepare(
@@ -166,6 +217,16 @@ export async function PATCH(req: NextRequest) {
       if (!['approved', 'rejected'].includes(decision)) {
         return NextResponse.json({ error: 'Invalid leave decision' }, { status: 400 });
       }
+      const leaveRow = (await db
+        .prepare(
+          `SELECT lr.id, e.branch_id
+           FROM employee_leave_requests lr
+           JOIN employees e ON e.id = lr.employee_id
+           WHERE lr.id = ? AND lr.business_id = ?`
+        )
+        .get(String(body.id || ''), session.businessId)) as { id: string; branch_id: string } | undefined;
+      if (!leaveRow) return NextResponse.json({ error: 'Leave request not found' }, { status: 404 });
+      await assertBranchAccessOrAlert(session, leaveRow.branch_id, 'review employee leave request', { tx: db });
       await db
         .prepare(
           `UPDATE employee_leave_requests
@@ -178,7 +239,25 @@ export async function PATCH(req: NextRequest) {
 
     if (kind === 'approve_payroll') {
       requirePermission(session, PERMISSIONS.PAYROLL_MANAGE);
-      const nextStatus = String(body.status || 'approved') as 'approved' | 'paid';
+      const payrollRow = (await db
+        .prepare(`SELECT id, branch_id FROM payroll_runs WHERE id = ? AND business_id = ?`)
+        .get(String(body.id || ''), session.businessId)) as { id: string; branch_id: string | null } | undefined;
+      if (!payrollRow) return NextResponse.json({ error: 'Payroll run not found' }, { status: 404 });
+      if (payrollRow.branch_id) {
+        await assertBranchAccessOrAlert(session, payrollRow.branch_id, 'approve branch payroll', { tx: db });
+      } else if (getAuthorizedBranchIds(session) !== 'ALL') {
+        return NextResponse.json(
+          { error: 'Company-wide payroll approval requires company-wide management authority.' },
+          { status: 403 }
+        );
+      }
+      const nextStatus = String(body.status || 'approved');
+      if (nextStatus !== 'approved' && nextStatus !== 'paid') {
+        return NextResponse.json(
+          { error: 'Invalid payroll status. Allowed values are approved or paid.' },
+          { status: 400 }
+        );
+      }
       await db
         .prepare(
           `UPDATE payroll_runs SET status = ?, approved_by_user_id = ?, updated_at = ?

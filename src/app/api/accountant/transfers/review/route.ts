@@ -1,8 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTenantTransaction } from '@/lib/db/client';
-import { requireAccountantSession, requirePermission, requireSession } from '@/lib/auth/session';
+import {
+  assertBranchAccessOrAlert,
+  requireAccountantSession,
+  requirePermission,
+  requireSession,
+} from '@/lib/auth/session';
 import { AuthError } from '@/lib/auth/errors';
-import { isCentralAccountingAuthority, PERMISSIONS } from '@/lib/auth/permissions';
+import { PERMISSIONS } from '@/lib/auth/permissions';
 import { applyPaymentToFolio } from '@/lib/domain/folios';
 import { createNotification, recordAuditLog } from '@/lib/domain/audit';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
@@ -29,7 +34,6 @@ export async function POST(req: NextRequest) {
 
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
-    const centralAccess = isCentralAccountingAuthority(session);
 
     const result = await withTenantTransaction(session.businessId, async (tx) => {
       const sub = (await tx
@@ -42,15 +46,10 @@ export async function POST(req: NextRequest) {
         throw new DomainError('Bank transfer submission not found for this business', 404);
       }
 
-      if (!centralAccess) {
-        if (!session.branchId || session.branchId !== String(sub.branch_id)) {
-          throw new AuthError(
-            'Cross-branch bank transfer verification is prohibited for branch-scoped roles.',
-            403,
-            'FORBIDDEN_BRANCH'
-          );
-        }
-      }
+      await assertBranchAccessOrAlert(session, String(sub.branch_id), 'review bank transfer submission', {
+        allowCentralAccounting: true,
+        tx,
+      });
 
       if (sub.status !== 'awaiting_verification') {
         throw new DomainError(`Transfer submission is already ${sub.status}`, 409, 'DUPLICATE_TRANSFER_REVIEW');

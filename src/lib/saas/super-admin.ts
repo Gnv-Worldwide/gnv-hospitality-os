@@ -69,7 +69,7 @@ export async function getSuperAdminOverview(
                      AND r.account_status = 'active'
                      AND (r.user_id IS NULL OR NOT EXISTS (SELECT 1 FROM employees e2 WHERE e2.business_id = r.business_id AND e2.user_id = r.user_id)))
               ) AS staff_count,
-              (SELECT COUNT(*) FROM branches br WHERE br.business_id = b.id AND br.is_active = 1) AS branch_count,
+              (SELECT COUNT(*) FROM branches br WHERE br.business_id = b.id AND br.status IN ('active', 'temporarily_closed')) AS branch_count,
               (SELECT COALESCE(SUM(sp.amount), 0) FROM subscription_payments sp WHERE sp.business_id = b.id AND sp.status = 'paid') AS total_paid_subscription
        FROM businesses b
        LEFT JOIN business_profiles bp ON bp.business_id = b.id
@@ -346,7 +346,7 @@ export async function getSuperAdminBusinessDetail(db: DbClient, businessId: stri
   const [subscription, licence, branches, staff, invoices, payments, notifications] = await Promise.all([
     db.prepare(`SELECT * FROM subscriptions WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`).get(businessId) as Promise<Record<string, unknown> | undefined>,
     db.prepare(`SELECT * FROM licences WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`).get(businessId) as Promise<Record<string, unknown> | undefined>,
-    db.prepare(`SELECT id, name, code, city, state, is_primary, is_active FROM branches WHERE business_id = ?`).all(businessId),
+    db.prepare(`SELECT id, name, code, city, state, is_primary, is_active, status, closed_reason, manager_user_id FROM branches WHERE business_id = ?`).all(businessId),
     db
       .prepare(
         `SELECT e.id, u.full_name, u.email, e.role, e.status, e.employee_code

@@ -1,8 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, withTransaction } from '@/lib/db/client';
-import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
+import {
+  assertBranchAccessOrAlert,
+  buildSqlBranchFilter,
+  requireManagementSession,
+  requirePermission,
+  requireSession,
+  resolveScopedBranchFilter,
+} from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { assertBranchOperational } from '@/lib/domain/branches';
 import { getPlatformDomainConfig } from '@/lib/domain/qr';
 import { recordStockMovement } from '@/lib/domain/inventory';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
@@ -16,8 +24,12 @@ export async function GET(req: NextRequest) {
 
     const { searchParams } = new URL(req.url);
     const branchId = searchParams.get('branchId') || null;
-    const args = branchId ? [session.businessId, branchId] : [session.businessId];
-    const brClause = branchId ? 'AND p.branch_id = ?' : '';
+    const scope = await resolveScopedBranchFilter(session, branchId, 'view branch products and inventory', { tx: db });
+    const fP = buildSqlBranchFilter('p.branch_id', scope);
+    const fD = buildSqlBranchFilter('d.branch_id', scope);
+    const fRc = buildSqlBranchFilter('branch_id', scope);
+    const fRm = buildSqlBranchFilter('rm.branch_id', scope);
+    const fT = buildSqlBranchFilter('t.branch_id', scope);
 
     const products = await db
       .prepare(
@@ -31,20 +43,20 @@ export async function GET(req: NextRequest) {
          LEFT JOIN suppliers s ON s.id = p.supplier_id
          LEFT JOIN users u_pc ON u_pc.id = p.custodian_user_id
          LEFT JOIN users u_dc ON u_dc.id = d.custodian_user_id
-         WHERE p.business_id = ? ${brClause}
+         WHERE p.business_id = ? ${fP.clause}
          ORDER BY p.is_active DESC, d.name ASC, p.name ASC`
       )
-      .all(...args);
+      .all(session.businessId, ...fP.args);
 
     const productCategories = await db
       .prepare(
         `SELECT pc.*, d.name AS department_name, d.type AS department_type
          FROM product_categories pc
          JOIN departments d ON d.id = pc.department_id
-         WHERE pc.business_id = ?
+         WHERE pc.business_id = ? ${fD.clause}
          ORDER BY pc.name ASC`
       )
-      .all(session.businessId);
+      .all(session.businessId, ...fD.args);
 
     const recipes = await db
       .prepare(
@@ -52,13 +64,13 @@ export async function GET(req: NextRequest) {
          FROM recipes r
          JOIN products prod ON prod.id = r.product_id
          JOIN products ing ON ing.id = r.ingredient_product_id
-         WHERE r.business_id = ?`
+         WHERE r.business_id = ? ${buildSqlBranchFilter('prod.branch_id', scope).clause}`
       )
-      .all(session.businessId);
+      .all(session.businessId, ...buildSqlBranchFilter('prod.branch_id', scope).args);
 
     const roomCategories = await db
-      .prepare(`SELECT * FROM room_categories WHERE business_id = ? ${branchId ? 'AND branch_id = ?' : ''}`)
-      .all(...args);
+      .prepare(`SELECT * FROM room_categories WHERE business_id = ? ${fRc.clause}`)
+      .all(session.businessId, ...fRc.args);
 
     const rooms = await db
       .prepare(
@@ -66,17 +78,17 @@ export async function GET(req: NextRequest) {
          FROM rooms rm
          JOIN room_categories rc ON rc.id = rm.category_id
          JOIN branches b ON b.id = rm.branch_id
-         WHERE rm.business_id = ? ${branchId ? 'AND rm.branch_id = ?' : ''}
+         WHERE rm.business_id = ? ${fRm.clause}
          ORDER BY rm.room_number ASC`
       )
-      .all(...args);
+      .all(session.businessId, ...fRm.args);
 
     const tables = await db
       .prepare(
         `SELECT t.*, b.name AS branch_name FROM tables t JOIN branches b ON b.id = t.branch_id
-         WHERE t.business_id = ? ${branchId ? 'AND t.branch_id = ?' : ''}`
+         WHERE t.business_id = ? ${fT.clause}`
       )
-      .all(...args);
+      .all(session.businessId, ...fT.args);
 
     const domainConfig = await getPlatformDomainConfig(db);
     const bizProfile = (await db
@@ -116,6 +128,14 @@ export async function POST(req: NextRequest) {
       if (!departmentId || !name) {
         return NextResponse.json({ error: 'Department and category name are required' }, { status: 400 });
       }
+      const catDept = (await db
+        .prepare(`SELECT id, branch_id FROM departments WHERE id = ? AND business_id = ?`)
+        .get(departmentId, session.businessId)) as { id: string; branch_id: string } | undefined;
+      if (!catDept) return NextResponse.json({ error: 'Department not found' }, { status: 404 });
+      await assertBranchAccessOrAlert(session, catDept.branch_id, 'create product category', { tx: db });
+      await assertBranchOperational(db, session.businessId, catDept.branch_id, 'product category creation', {
+        allowTemporarilyClosed: true,
+      });
       const id = newId('pcat');
       await db
         .prepare(`INSERT INTO product_categories (id, business_id, department_id, name) VALUES (?, ?, ?, ?)`)
@@ -125,6 +145,11 @@ export async function POST(req: NextRequest) {
 
     if (kind === 'room_category') {
       requirePermission(session, PERMISSIONS.ROOMS_MANAGE);
+      const targetBranchId = String(body.branchId || session.branchId || '');
+      await assertBranchAccessOrAlert(session, targetBranchId, 'create room category', { tx: db });
+      await assertBranchOperational(db, session.businessId, targetBranchId, 'room category creation', {
+        allowTemporarilyClosed: true,
+      });
       const id = newId('rcat');
       await db
         .prepare(
@@ -134,7 +159,7 @@ export async function POST(req: NextRequest) {
         .run(
           id,
           session.businessId,
-          String(body.branchId || session.branchId),
+          targetBranchId,
           String(body.name),
           String(body.description || ''),
           Number(body.basePrice || 0),
@@ -147,6 +172,21 @@ export async function POST(req: NextRequest) {
 
     if (kind === 'room') {
       requirePermission(session, PERMISSIONS.ROOMS_MANAGE);
+      const targetBranchId = String(body.branchId || session.branchId || '');
+      await assertBranchAccessOrAlert(session, targetBranchId, 'create room', { tx: db });
+      await assertBranchOperational(db, session.businessId, targetBranchId, 'room creation', {
+        allowTemporarilyClosed: true,
+      });
+      const categoryId = String(body.categoryId || '').trim();
+      const cat = (await db
+        .prepare(`SELECT id, branch_id FROM room_categories WHERE id = ? AND business_id = ? LIMIT 1`)
+        .get(categoryId, session.businessId)) as { id: string; branch_id: string } | undefined;
+      if (!cat) {
+        return NextResponse.json({ error: 'Room category not found for this business' }, { status: 404 });
+      }
+      if (String(cat.branch_id) !== targetBranchId) {
+        return NextResponse.json({ error: 'Selected room category belongs to another branch' }, { status: 400 });
+      }
       const id = newId('rm');
       const qrToken = `qr_rm_${crypto.randomUUID().slice(0, 12)}`;
       await db
@@ -157,8 +197,8 @@ export async function POST(req: NextRequest) {
         .run(
           id,
           session.businessId,
-          String(body.branchId || session.branchId),
-          String(body.categoryId),
+          targetBranchId,
+          categoryId,
           String(body.roomNumber),
           String(body.floor || '1'),
           Number(body.pricePerNight || 0),
@@ -169,7 +209,7 @@ export async function POST(req: NextRequest) {
         );
       await recordAuditLog(db, {
         businessId: session.businessId,
-        branchId: String(body.branchId || session.branchId),
+        branchId: targetBranchId,
         actorUserId: session.userId,
         actorName: session.fullName,
         action: 'room_created',
@@ -182,6 +222,11 @@ export async function POST(req: NextRequest) {
 
     if (kind === 'table') {
       requirePermission(session, PERMISSIONS.DEPARTMENTS_MANAGE);
+      const targetBranchId = String(body.branchId || session.branchId || '');
+      await assertBranchAccessOrAlert(session, targetBranchId, 'create dining table', { tx: db });
+      await assertBranchOperational(db, session.businessId, targetBranchId, 'table creation', {
+        allowTemporarilyClosed: true,
+      });
       const id = newId('tbl');
       const qrToken = `qr_tbl_${crypto.randomUUID().slice(0, 12)}`;
       await db
@@ -191,7 +236,7 @@ export async function POST(req: NextRequest) {
         .run(
           id,
           session.businessId,
-          String(body.branchId || session.branchId),
+          targetBranchId,
           String(body.tableNumber),
           String(body.zone || 'Main Hall'),
           Number(body.capacity || 4),
@@ -202,12 +247,39 @@ export async function POST(req: NextRequest) {
 
     if (kind === 'recipe') {
       requirePermission(session, PERMISSIONS.PRODUCTS_CREATE);
-      const productId = String(body.productId);
+      const productId = String(body.productId || '').trim();
+      const targetProduct = (await db
+        .prepare(`SELECT id, branch_id FROM products WHERE id = ? AND business_id = ? LIMIT 1`)
+        .get(productId, session.businessId)) as { id: string; branch_id: string } | undefined;
+      if (!targetProduct) {
+        return NextResponse.json({ error: 'Recipe target product not found' }, { status: 404 });
+      }
+      await assertBranchAccessOrAlert(session, targetProduct.branch_id, 'manage product recipe', { tx: db });
+      await assertBranchOperational(db, session.businessId, targetProduct.branch_id, 'recipe updates', {
+        allowTemporarilyClosed: true,
+      });
+
       const ingredients = (body.ingredients || []) as Array<{
         ingredientProductId: string;
         quantityRequired: number;
         unit: string;
       }>;
+      for (const ing of ingredients) {
+        const ingId = String(ing.ingredientProductId || '').trim();
+        const ingProduct = (await db
+          .prepare(`SELECT id, branch_id FROM products WHERE id = ? AND business_id = ? LIMIT 1`)
+          .get(ingId, session.businessId)) as { id: string; branch_id: string } | undefined;
+        if (!ingProduct) {
+          return NextResponse.json({ error: `Ingredient product not found (${ingId})` }, { status: 404 });
+        }
+        if (String(ingProduct.branch_id) !== String(targetProduct.branch_id)) {
+          return NextResponse.json(
+            { error: 'Recipe ingredients must belong to the same branch as the recipe product.' },
+            { status: 400 }
+          );
+        }
+      }
+
       await withTransaction(async (tx) => {
         await tx.prepare(`DELETE FROM recipes WHERE product_id = ? AND business_id = ?`).run(
           productId,
@@ -219,7 +291,7 @@ export async function POST(req: NextRequest) {
               `INSERT INTO recipes (id, business_id, product_id, ingredient_product_id, quantity_required, unit)
                VALUES (?, ?, ?, ?, ?, ?)`
             )
-            .run(newId('rcp'), session.businessId, productId, ing.ingredientProductId, ing.quantityRequired, ing.unit);
+            .run(newId('rcp'), session.businessId, productId, String(ing.ingredientProductId).trim(), ing.quantityRequired, ing.unit);
         }
         await tx
           .prepare(`UPDATE products SET is_recipe_item = 1 WHERE id = ? AND business_id = ?`)
@@ -236,6 +308,10 @@ export async function POST(req: NextRequest) {
     if (!dept) {
       return NextResponse.json({ error: 'Department not found' }, { status: 404 });
     }
+    await assertBranchAccessOrAlert(session, dept.branch_id, 'create product', { tx: db });
+    await assertBranchOperational(db, session.businessId, dept.branch_id, 'product creation', {
+      allowTemporarilyClosed: true,
+    });
 
     const id = newId('prd');
     const sku = String(body.sku || `SKU-${Math.floor(10000 + Math.random() * 90000)}`).trim().toUpperCase();
@@ -333,8 +409,11 @@ export async function PATCH(req: NextRequest) {
 
     if (body.kind === 'room') {
       requirePermission(session, PERMISSIONS.ROOMS_MANAGE);
-      const room = await db.prepare(`SELECT * FROM rooms WHERE id = ? AND business_id = ?`).get(id, session.businessId);
+      const room = (await db
+        .prepare(`SELECT * FROM rooms WHERE id = ? AND business_id = ?`)
+        .get(id, session.businessId)) as Record<string, unknown> | undefined;
       if (!room) return NextResponse.json({ error: 'Room not found' }, { status: 404 });
+      await assertBranchAccessOrAlert(session, String(room.branch_id), 'update room', { tx: db });
       await db
         .prepare(
           `UPDATE rooms SET price_per_night = COALESCE(?, price_per_night), status = COALESCE(?, status), description = COALESCE(?, description)
@@ -351,6 +430,7 @@ export async function PATCH(req: NextRequest) {
     if (!existing) {
       return NextResponse.json({ error: 'Product not found' }, { status: 404 });
     }
+    await assertBranchAccessOrAlert(session, String(existing.branch_id), 'update product or stock', { tx: db });
 
     await withTransaction(async (tx) => {
       await tx

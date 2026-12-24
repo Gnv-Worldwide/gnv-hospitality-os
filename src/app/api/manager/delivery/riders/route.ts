@@ -1,7 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
-import { requirePermission, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
+import {
+  assertBranchAccessOrAlert,
+  getAuthorizedBranchIds,
+  requirePermission,
+  requireSession,
+  requireTenantStaffSession,
+  resolveScopedBranchFilter,
+} from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
+import { assertBranchOperational } from '@/lib/domain/branches';
 import {
   listBusinessRiders,
   registerRider,
@@ -17,7 +25,19 @@ export async function GET(req: NextRequest) {
     requirePermission(session, PERMISSIONS.DELIVERY_MANAGE);
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
-    const riders = await listBusinessRiders(db, session.businessId, true);
+    const { searchParams } = new URL(req.url);
+    const branchFilter = await resolveScopedBranchFilter(
+      session,
+      searchParams.get('branchId'),
+      'list business delivery riders',
+      { allowCentralAccounting: false }
+    );
+    const riders = await listBusinessRiders(
+      db,
+      session.businessId,
+      true,
+      branchFilter.allBranches ? null : branchFilter.branchIds
+    );
     return NextResponse.json(riders);
   } catch (err) {
     return handleApiError(err);
@@ -33,11 +53,23 @@ export async function POST(req: NextRequest) {
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
 
+    const targetBranchId = body.branchId ? String(body.branchId).trim() : session.branchId;
+    if (!targetBranchId) {
+      return NextResponse.json(
+        { error: 'Branch selection is required to register a rider.' },
+        { status: 400 }
+      );
+    }
+    await assertBranchAccessOrAlert(session, targetBranchId, 'register business rider', { tx: db });
+    await assertBranchOperational(db, session.businessId, targetBranchId, 'rider registration', {
+      allowTemporarilyClosed: true,
+    });
+
     // Managers may ONLY register business_owned riders for their own business
     const rider = await registerRider(db, {
       riderType: 'business_owned',
       businessId: session.businessId,
-      branchId: body.branchId || session.branchId || null,
+      branchId: targetBranchId || null,
       fullName: String(body.fullName || ''),
       phone: String(body.phone || ''),
       email: String(body.email || ''),
@@ -73,10 +105,33 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ error: 'riderId is required' }, { status: 400 });
     }
 
+    const currentRider = (await db
+      .prepare(`SELECT id, branch_id FROM riders WHERE id = ? AND business_id = ?`)
+      .get(String(body.riderId), session.businessId)) as { id: string; branch_id: string | null } | undefined;
+    if (!currentRider) {
+      return NextResponse.json({ error: 'Rider not found for this business' }, { status: 404 });
+    }
+    if (currentRider.branch_id) {
+      await assertBranchAccessOrAlert(session, String(currentRider.branch_id), 'update rider status', { tx: db });
+    } else if (getAuthorizedBranchIds(session) !== 'ALL') {
+      return NextResponse.json(
+        { error: 'Company-wide riders without a branch assignment can only be managed by executive management.' },
+        { status: 403 }
+      );
+    }
+    if (body.branchId) {
+      const targetBranchId = String(body.branchId).trim();
+      await assertBranchAccessOrAlert(session, targetBranchId, 'transfer rider branch', { tx: db });
+      await assertBranchOperational(db, session.businessId, targetBranchId, 'rider branch assignment', {
+        allowTemporarilyClosed: true,
+      });
+    }
+
     const rider = await updateRiderAdminStatus(db, {
       riderId: String(body.riderId),
       businessId: session.businessId,
       isSuperAdmin: false,
+      branchId: body.branchId ? String(body.branchId).trim() : undefined,
       accountStatus: body.accountStatus,
       isApproved: body.isApproved,
       availabilityStatus: body.availabilityStatus,

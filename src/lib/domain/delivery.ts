@@ -7,6 +7,7 @@ import { emitBusinessEvent } from '@/lib/events/bus';
 import { assertTransactionalQuota } from '@/lib/saas/subscriptions';
 import { DomainError, generateRef, roundMoney, safeJsonParse } from '@/lib/utils/format';
 import { createNotification, notifyManagement, recordAuditLog } from './audit';
+import { assertBranchOperational } from './branches';
 import { getOrCreateOpenShift } from './shifts';
 
 export type DeliveryAssignmentMode = 'manual' | 'auto_inhouse' | 'external_pool' | 'hybrid';
@@ -296,6 +297,7 @@ export async function calculateDeliveryQuote(
 
   type ZoneRow = {
     id: string;
+    branch_id: string | null;
     name: string;
     delivery_fee: number;
     per_km_fee: number;
@@ -315,6 +317,28 @@ export async function calculateDeliveryQuote(
     zone = (await db
       .prepare(`SELECT * FROM delivery_zones WHERE id = ? AND business_id = ?`)
       .get(params.zoneId, params.businessId)) as ZoneRow | undefined;
+    if (zone && params.branchId && zone.branch_id && String(zone.branch_id) !== String(params.branchId)) {
+      return {
+        deliverable: false,
+        reason: 'Selected delivery zone does not belong to this branch.',
+        zoneId: params.zoneId,
+        zoneName: zone.name || null,
+        baseFee: 0,
+        distanceKm: null as number | null,
+        distanceFee: 0,
+        busySurcharge: 0,
+        calculatedFee: 0,
+        customerFee: 0,
+        businessAbsorbedFee: 0,
+        freeDeliveryApplied: false,
+        estimatedDeliveryMinutes: 0,
+        minOrderAmount: 0,
+        allowCashOnDelivery: Boolean(biz.allow_cash_on_delivery),
+        feeBearer: biz.delivery_fee_bearer || 'customer',
+        currency: biz.currency || 'NGN',
+        notice: 'Delivery zone belongs to another branch.',
+      };
+    }
     if (!zone || !zone.is_active) {
       return {
         deliverable: false,
@@ -627,6 +651,9 @@ export async function registerRider(
 
   const runInsert = async (tx: DbClient) => {
     if (params.riderType === 'business_owned' && params.businessId && resolvedBranchId) {
+      await assertBranchOperational(tx, params.businessId, resolvedBranchId, 'rider assignment', {
+        allowTemporarilyClosed: true,
+      });
       await assertTransactionalQuota(tx, params.businessId, { checkStaffLimit: true });
     }
 
@@ -708,18 +735,22 @@ export async function registerRider(
 export async function listBusinessRiders(
   db: DbClient,
   businessId: string,
-  includeExternalPool = true
+  includeExternalPool = true,
+  branchIds?: string[] | null
 ) {
+  const hasFilter = Array.isArray(branchIds) && branchIds.length > 0;
+  const branchClause = hasFilter ? `AND r.branch_id IN (${branchIds.map(() => '?').join(', ')})` : '';
+  const args = hasFilter ? [businessId, ...branchIds] : [businessId];
   const ownRiders = (await db
     .prepare(
       `SELECT r.*, br.name AS branch_name,
               (SELECT COUNT(*) FROM deliveries d WHERE d.rider_id = r.id AND d.status IN ('rider_assigned','accepted_by_rider','arrived_at_pickup','picked_up','on_the_way','arrived_at_destination')) AS active_deliveries_count
        FROM riders r
        LEFT JOIN branches br ON br.id = r.branch_id
-       WHERE r.rider_type = 'business_owned' AND r.business_id = ?
+       WHERE r.rider_type = 'business_owned' AND r.business_id = ? ${branchClause}
        ORDER BY r.account_status ASC, r.availability_status DESC, r.full_name ASC`
     )
-    .all(businessId)) as Array<Record<string, unknown>>;
+    .all(...args)) as Array<Record<string, unknown>>;
 
   const externalPoolRiders = includeExternalPool
     ? ((await db
@@ -747,6 +778,7 @@ export async function updateRiderAdminStatus(
     riderId: string;
     businessId?: string | null;
     isSuperAdmin?: boolean;
+    branchId?: string;
     accountStatus?: 'pending' | 'active' | 'suspended';
     isApproved?: boolean;
     availabilityStatus?: 'offline' | 'available' | 'busy';
@@ -760,7 +792,7 @@ export async function updateRiderAdminStatus(
   }
 ) {
   const rider = (await db
-    .prepare(`SELECT id, rider_type, business_id, user_id, account_status, is_approved, availability_status, max_active_deliveries, vehicle_type, vehicle_plate, delivery_zones_json, service_cities_json FROM riders WHERE id = ?`)
+    .prepare(`SELECT id, rider_type, business_id, branch_id, user_id, account_status, is_approved, availability_status, max_active_deliveries, vehicle_type, vehicle_plate, delivery_zones_json, service_cities_json FROM riders WHERE id = ?`)
     .get(params.riderId)) as Record<string, unknown> | undefined;
   if (!rider) throw new DomainError('Rider not found.', 404);
 
@@ -773,7 +805,7 @@ export async function updateRiderAdminStatus(
   const runUpdate = async (tx: DbClient) => {
     const freshRider = (await tx
       .prepare(
-        `SELECT id, rider_type, business_id, user_id, account_status, is_approved, availability_status,
+        `SELECT id, rider_type, business_id, branch_id, user_id, account_status, is_approved, availability_status,
                 max_active_deliveries, vehicle_type, vehicle_plate, delivery_zones_json, service_cities_json
          FROM riders WHERE id = ?`
       )
@@ -783,8 +815,20 @@ export async function updateRiderAdminStatus(
     const prevStatus = String(freshRider.account_status);
     const nextStatus = params.accountStatus || prevStatus;
     const isReactivation = freshRider.rider_type === 'business_owned' && freshRider.business_id && nextStatus === 'active' && prevStatus !== 'active';
+    const nextBranchId =
+      params.branchId !== undefined && freshRider.rider_type === 'business_owned'
+        ? params.branchId.trim() || (freshRider.branch_id ? String(freshRider.branch_id) : null)
+        : freshRider.branch_id
+          ? String(freshRider.branch_id)
+          : null;
+    const branchChanged = Boolean(nextBranchId && nextBranchId !== (freshRider.branch_id ? String(freshRider.branch_id) : null));
 
     if (freshRider.rider_type === 'business_owned' && freshRider.business_id) {
+      if (branchChanged && nextBranchId) {
+        await assertBranchOperational(tx, String(freshRider.business_id), nextBranchId, 'rider branch transfer', {
+          allowTemporarilyClosed: true,
+        });
+      }
       await assertTransactionalQuota(tx, String(freshRider.business_id), { checkStaffLimit: Boolean(isReactivation) });
     }
 
@@ -795,7 +839,8 @@ export async function updateRiderAdminStatus(
     await tx
       .prepare(
         `UPDATE riders
-         SET account_status = ?,
+         SET branch_id = ?,
+             account_status = ?,
              is_approved = ?,
              availability_status = ?,
              max_active_deliveries = ?,
@@ -807,6 +852,7 @@ export async function updateRiderAdminStatus(
          WHERE id = ?`
       )
       .run(
+        nextBranchId,
         nextStatus,
         nextApproved,
         nextAvail,
@@ -819,19 +865,27 @@ export async function updateRiderAdminStatus(
         params.riderId
       );
 
-    if (freshRider.user_id && params.accountStatus) {
+    if (freshRider.user_id && (params.accountStatus || branchChanged)) {
       const empStatus = nextStatus === 'active' ? 'active' : 'suspended';
-      await tx
-        .prepare(`UPDATE users SET is_active = ?, updated_at = ? WHERE id = ?`)
-        .run(nextStatus === 'active' ? 1 : 0, now, String(freshRider.user_id));
+      if (params.accountStatus) {
+        await tx
+          .prepare(`UPDATE users SET is_active = ?, updated_at = ? WHERE id = ?`)
+          .run(nextStatus === 'active' ? 1 : 0, now, String(freshRider.user_id));
+      }
 
       if (freshRider.business_id) {
         await tx
-          .prepare(`UPDATE employees SET status = ?, updated_at = ? WHERE business_id = ? AND user_id = ?`)
-          .run(empStatus, now, String(freshRider.business_id), String(freshRider.user_id));
+          .prepare(
+            `UPDATE employees
+             SET branch_id = COALESCE(?, branch_id),
+                 status = ?,
+                 updated_at = ?
+             WHERE business_id = ? AND user_id = ?`
+          )
+          .run(nextBranchId, empStatus, now, String(freshRider.business_id), String(freshRider.user_id));
       }
 
-      if (nextStatus !== 'active') {
+      if ((params.accountStatus && nextStatus !== 'active') || branchChanged) {
         await revokeAllSessionsForUser(tx, String(freshRider.user_id));
       }
     }
@@ -839,12 +893,14 @@ export async function updateRiderAdminStatus(
     if (params.actorUserId) {
       await recordAuditLog(tx, {
         businessId: freshRider.business_id ? String(freshRider.business_id) : null,
+        branchId: nextBranchId,
         actorUserId: params.actorUserId,
         actorName: params.actorName || 'Admin',
-        action: 'rider_updated',
+        action: branchChanged ? 'rider_branch_transferred' : 'rider_updated',
         entityType: 'rider',
         entityId: params.riderId,
-        newValue: { accountStatus: nextStatus, isApproved: nextApproved, availabilityStatus: nextAvail },
+        previousValue: { branchId: freshRider.branch_id, accountStatus: prevStatus },
+        newValue: { branchId: nextBranchId, accountStatus: nextStatus, isApproved: nextApproved, availabilityStatus: nextAvail },
       });
     }
   };
@@ -1111,6 +1167,18 @@ export async function assignRiderToDelivery(
     if (!selectedRider) {
       throw new DomainError('Rider not found, inactive, or not authorized for this business.', 404);
     }
+    if (
+      selectedRider.rider_type === 'business_owned' &&
+      selectedRider.branch_id &&
+      delivery.branch_id &&
+      String(selectedRider.branch_id) !== String(delivery.branch_id)
+    ) {
+      throw new DomainError(
+        `${selectedRider.full_name} belongs to another branch and cannot be assigned to this delivery.`,
+        403,
+        'FORBIDDEN_BRANCH'
+      );
+    }
     const maxCap = Math.max(1, biz?.allow_grouped_deliveries ? Number(selectedRider.max_active_deliveries || 1) : 1);
     if (Number(selectedRider.active_count || 0) >= maxCap && delivery.rider_id !== selectedRider.id) {
       throw new DomainError(`${selectedRider.full_name} has reached active delivery capacity (${maxCap}).`, 409);
@@ -1135,6 +1203,14 @@ export async function assignRiderToDelivery(
       .filter((r) => {
         if (mode === 'auto_inhouse' && r.rider_type !== 'business_owned') return false;
         if (mode === 'external_pool' && r.rider_type !== 'external_pool') return false;
+        if (
+          r.rider_type === 'business_owned' &&
+          r.branch_id &&
+          delivery.branch_id &&
+          String(r.branch_id) !== String(delivery.branch_id)
+        ) {
+          return false;
+        }
         if (params.vehicleTypePreference && r.vehicle_type !== params.vehicleTypePreference) return false;
         const maxCap = Math.max(1, biz?.allow_grouped_deliveries ? Number(r.max_active_deliveries || 1) : 1);
         if (Number(r.active_count || 0) >= maxCap) return false;
@@ -1361,10 +1437,13 @@ export async function setRiderAvailability(
   availabilityStatus: 'offline' | 'available' | 'busy'
 ) {
   const rider = (await db
-    .prepare(`SELECT id, account_status, business_id FROM riders WHERE id = ?`)
-    .get(riderId)) as { id: string; account_status: string; business_id: string | null } | undefined;
+    .prepare(`SELECT id, account_status, business_id, branch_id FROM riders WHERE id = ?`)
+    .get(riderId)) as { id: string; account_status: string; business_id: string | null; branch_id: string | null } | undefined;
   if (!rider) throw new DomainError('Rider not found.', 404);
   if (rider.account_status !== 'active') throw new DomainError('Suspended or pending riders cannot go online.', 403);
+  if (rider.business_id && rider.branch_id && availabilityStatus !== 'offline') {
+    await assertBranchOperational(db, rider.business_id, rider.branch_id, 'rider availability updates');
+  }
 
   const now = nowIso();
   await db
@@ -1375,6 +1454,7 @@ export async function setRiderAvailability(
     emitBusinessEvent({
       type: 'delivery_update',
       businessId: rider.business_id,
+      branchId: rider.branch_id || undefined,
       riderId,
       summary: `Rider status updated to ${availabilityStatus}`,
       timestamp: now,

@@ -1,8 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, nowIso, withTransaction } from '@/lib/db/client';
-import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
+import {
+  assertBranchAccessOrAlert,
+  buildSqlBranchFilter,
+  requireManagementSession,
+  requirePermission,
+  requireSession,
+  resolveScopedBranchFilter,
+} from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { assertBranchOperational } from '@/lib/domain/branches';
 import { recordStockMovement } from '@/lib/domain/inventory';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { generateRef, handleApiError, roundMoney } from '@/lib/utils/format';
@@ -13,6 +21,10 @@ export async function GET(req: NextRequest) {
     const session = requireManagementSession(rawSession);
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
+    const { searchParams } = new URL(req.url);
+    const branchId = searchParams.get('branchId') || null;
+    const scope = await resolveScopedBranchFilter(session, branchId, 'view purchase orders', { tx: db });
+    const fPo = buildSqlBranchFilter('po.branch_id', scope);
 
     const purchaseOrders = (await db
       .prepare(
@@ -21,10 +33,10 @@ export async function GET(req: NextRequest) {
          LEFT JOIN suppliers s ON s.id = po.supplier_id
          JOIN departments d ON d.id = po.department_id
          JOIN branches b ON b.id = po.branch_id
-         WHERE po.business_id = ?
+         WHERE po.business_id = ? ${fPo.clause}
          ORDER BY po.created_at DESC LIMIT 50`
       )
-      .all(session.businessId)) as Array<Record<string, unknown>>;
+      .all(session.businessId, ...fPo.args)) as Array<Record<string, unknown>>;
 
     const enriched = await Promise.all(
       purchaseOrders.map(async (po) => {
@@ -63,17 +75,30 @@ export async function POST(req: NextRequest) {
         .get(poId, session.businessId)) as Record<string, unknown> | undefined;
 
       if (!po) return NextResponse.json({ error: 'Purchase order not found' }, { status: 404 });
+      await assertBranchAccessOrAlert(session, String(po.branch_id), 'receive purchase order', { tx: db });
+      await assertBranchOperational(db, session.businessId, String(po.branch_id), 'purchase order receiving', {
+        allowTemporarilyClosed: true,
+      });
       if (po.status === 'received') return NextResponse.json({ error: 'Already received' }, { status: 409 });
 
       const items = (await db
         .prepare(`SELECT * FROM purchase_order_items WHERE purchase_order_id = ?`)
         .all(poId)) as Array<{ product_id: string; quantity: number; unit_cost: number }>;
 
+      for (const item of items) {
+        const prod = (await db
+          .prepare(`SELECT id, branch_id FROM products WHERE id = ? AND business_id = ? LIMIT 1`)
+          .get(item.product_id, session.businessId)) as { id: string; branch_id: string } | undefined;
+        if (!prod || String(prod.branch_id) !== String(po.branch_id)) {
+          return NextResponse.json({ error: 'Purchase order contains an invalid or cross-branch product' }, { status: 400 });
+        }
+      }
+
       await withTransaction(async (tx) => {
         for (const item of items) {
           await tx
-            .prepare(`UPDATE products SET purchase_price = ?, date_received = date('now') WHERE id = ?`)
-            .run(item.unit_cost, item.product_id);
+            .prepare(`UPDATE products SET purchase_price = ?, date_received = date('now') WHERE id = ? AND business_id = ?`)
+            .run(item.unit_cost, item.product_id, session.businessId);
           await recordStockMovement(tx, {
             businessId: session.businessId,
             branchId: String(po.branch_id),
@@ -117,9 +142,39 @@ export async function POST(req: NextRequest) {
       .prepare(`SELECT id, branch_id FROM departments WHERE id = ? AND business_id = ?`)
       .get(departmentId, session.businessId)) as { id: string; branch_id: string } | undefined;
     if (!dept) return NextResponse.json({ error: 'Department not found' }, { status: 404 });
+    await assertBranchAccessOrAlert(session, dept.branch_id, 'create purchase order', { tx: db });
+    await assertBranchOperational(db, session.businessId, dept.branch_id, 'purchase order creation', {
+      allowTemporarilyClosed: true,
+    });
+
+    const supplierId = body.supplierId ? String(body.supplierId).trim() : null;
+    if (supplierId) {
+      const sup = await db
+        .prepare(`SELECT id FROM suppliers WHERE id = ? AND business_id = ? LIMIT 1`)
+        .get(supplierId, session.businessId);
+      if (!sup) {
+        return NextResponse.json({ error: 'Selected supplier not found for this business' }, { status: 404 });
+      }
+    }
 
     const items = (body.items || []) as Array<{ productId: string; quantity: number; unitCost: number }>;
     if (items.length === 0) return NextResponse.json({ error: 'At least one PO item required' }, { status: 400 });
+
+    for (const item of items) {
+      const prodId = String(item.productId || '').trim();
+      const prod = (await db
+        .prepare(`SELECT id, branch_id FROM products WHERE id = ? AND business_id = ? LIMIT 1`)
+        .get(prodId, session.businessId)) as { id: string; branch_id: string } | undefined;
+      if (!prod) {
+        return NextResponse.json({ error: `Product not found for this business (${prodId})` }, { status: 404 });
+      }
+      if (String(prod.branch_id) !== dept.branch_id) {
+        return NextResponse.json(
+          { error: 'All purchase order products must belong to the target department branch.' },
+          { status: 400 }
+        );
+      }
+    }
 
     const poId = newId('po');
     const poNumber = generateRef('PO');
@@ -137,7 +192,7 @@ export async function POST(req: NextRequest) {
           session.businessId,
           dept.branch_id,
           dept.id,
-          body.supplierId || null,
+          supplierId,
           totalCost,
           session.userId
         );
@@ -151,7 +206,7 @@ export async function POST(req: NextRequest) {
           .run(
             newId('poi'),
             poId,
-            item.productId,
+            String(item.productId).trim(),
             item.quantity,
             item.unitCost,
             roundMoney(item.quantity * item.unitCost)

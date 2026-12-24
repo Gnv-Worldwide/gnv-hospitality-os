@@ -1,7 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
-import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
+import {
+  assertBranchAccessOrAlert,
+  requireManagementSession,
+  requirePermission,
+  requireSession,
+  resolveScopedBranchFilter,
+} from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
+import { assertBranchOperational } from '@/lib/domain/branches';
 import {
   createPurchaseRequest,
   createSupplierInvoice,
@@ -18,7 +25,14 @@ export async function GET(req: NextRequest) {
     const session = requireManagementSession(rawSession);
     requirePermission(session, PERMISSIONS.INVENTORY_VIEW);
     const db = await getDb();
-    const overview = await listProcurementOverview(db, session.businessId);
+    const { searchParams } = new URL(req.url);
+    const branchId = searchParams.get('branchId') || null;
+    const scope = await resolveScopedBranchFilter(session, branchId, 'view procurement overview', { tx: db });
+    const overview = await listProcurementOverview(
+      db,
+      session.businessId,
+      scope.allBranches ? null : scope.branchIds
+    );
     return NextResponse.json(overview);
   } catch (err) {
     return handleApiError(err);
@@ -36,9 +50,14 @@ export async function POST(req: NextRequest) {
 
     const kind = String(body.kind || '');
     if (kind === 'purchase_request') {
+      const targetBranchId = String(body.branchId || session.branchId || '');
+      await assertBranchAccessOrAlert(session, targetBranchId, 'create purchase request', { tx: db });
+      await assertBranchOperational(db, session.businessId, targetBranchId, 'purchase request', {
+        allowTemporarilyClosed: true,
+      });
       const res = await createPurchaseRequest(db, {
         businessId: session.businessId,
-        branchId: String(body.branchId || session.branchId || ''),
+        branchId: targetBranchId,
         departmentId: body.departmentId ? String(body.departmentId) : null,
         requestedByUserId: session.userId,
         actorName: session.fullName,
@@ -50,9 +69,14 @@ export async function POST(req: NextRequest) {
     }
 
     if (kind === 'supplier_invoice') {
+      const targetBranchId = String(body.branchId || session.branchId || '');
+      await assertBranchAccessOrAlert(session, targetBranchId, 'create supplier invoice', { tx: db });
+      await assertBranchOperational(db, session.businessId, targetBranchId, 'supplier invoice', {
+        allowTemporarilyClosed: true,
+      });
       const res = await createSupplierInvoice(db, {
         businessId: session.businessId,
-        branchId: String(body.branchId || session.branchId || ''),
+        branchId: targetBranchId,
         supplierId: String(body.supplierId || ''),
         purchaseOrderId: body.purchaseOrderId ? String(body.purchaseOrderId) : null,
         grnNumber: body.grnNumber ? String(body.grnNumber) : '',
@@ -68,6 +92,16 @@ export async function POST(req: NextRequest) {
     }
 
     if (kind === 'supplier_payment') {
+      const inv = (await db
+        .prepare(`SELECT id, branch_id FROM supplier_invoices WHERE id = ? AND business_id = ?`)
+        .get(String(body.supplierInvoiceId || ''), session.businessId)) as { id: string; branch_id: string } | undefined;
+      if (!inv) {
+        return NextResponse.json({ error: 'Supplier invoice not found' }, { status: 404 });
+      }
+      await assertBranchAccessOrAlert(session, inv.branch_id, 'record supplier payment', { tx: db });
+      await assertBranchOperational(db, session.businessId, inv.branch_id, 'supplier payment', {
+        allowTemporarilyClosed: true,
+      });
       const res = await recordSupplierPayment(db, {
         businessId: session.businessId,
         supplierInvoiceId: String(body.supplierInvoiceId || ''),
@@ -97,6 +131,16 @@ export async function PATCH(req: NextRequest) {
     await assertSubscriptionAccess(db, session.businessId);
 
     if (body.kind === 'review_purchase_request') {
+      const pr = (await db
+        .prepare(`SELECT id, branch_id FROM purchase_requests WHERE id = ? AND business_id = ?`)
+        .get(String(body.id || ''), session.businessId)) as { id: string; branch_id: string } | undefined;
+      if (!pr) {
+        return NextResponse.json({ error: 'Purchase request not found' }, { status: 404 });
+      }
+      await assertBranchAccessOrAlert(session, pr.branch_id, 'review purchase request', { tx: db });
+      await assertBranchOperational(db, session.businessId, pr.branch_id, 'purchase request review', {
+        allowTemporarilyClosed: true,
+      });
       const status = String(body.status || '') as 'approved' | 'rejected';
       if (!['approved', 'rejected'].includes(status)) {
         return NextResponse.json({ error: 'status must be approved or rejected' }, { status: 400 });

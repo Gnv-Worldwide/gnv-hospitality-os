@@ -1994,7 +1994,7 @@ export async function getBusinessSubscriptionSummary(db: DbClient, businessId: s
     }
   }
 
-  const [bizRow, licence, activeStaffCount, branchRow, invoices, payments, onboarding, notifications, platformBank] =
+  const [bizRow, licence, activeStaffCount, occupiedBranchRow, liveBranchRow, closedBranchRow, archivedBranchRow, invoices, payments, onboarding, notifications, platformBank] =
     await Promise.all([
       db
         .prepare(
@@ -2005,7 +2005,10 @@ export async function getBusinessSubscriptionSummary(db: DbClient, businessId: s
         .get(businessId) as Promise<Record<string, unknown> | undefined>,
       db.prepare(`SELECT * FROM licences WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`).get(businessId) as Promise<Record<string, unknown> | undefined>,
       countBillableActiveStaff(db, businessId),
-      db.prepare(`SELECT COUNT(*) AS cnt FROM branches WHERE business_id = ? AND is_active = 1`).get(businessId) as Promise<{ cnt: number }>,
+      db.prepare(`SELECT COUNT(*) AS cnt FROM branches WHERE business_id = ? AND status IN ('active', 'temporarily_closed')`).get(businessId) as Promise<{ cnt: number }>,
+      db.prepare(`SELECT COUNT(*) AS cnt FROM branches WHERE business_id = ? AND status = 'active'`).get(businessId) as Promise<{ cnt: number }>,
+      db.prepare(`SELECT COUNT(*) AS cnt FROM branches WHERE business_id = ? AND status = 'temporarily_closed'`).get(businessId) as Promise<{ cnt: number }>,
+      db.prepare(`SELECT COUNT(*) AS cnt FROM branches WHERE business_id = ? AND status = 'archived'`).get(businessId) as Promise<{ cnt: number }>,
       db.prepare(`SELECT * FROM subscription_invoices WHERE business_id = ? ORDER BY created_at DESC LIMIT 30`).all(businessId),
       db.prepare(`SELECT * FROM subscription_payments WHERE business_id = ? ORDER BY created_at DESC LIMIT 30`).all(businessId),
       computeOnboardingProgress(db, businessId),
@@ -2071,7 +2074,11 @@ export async function getBusinessSubscriptionSummary(db: DbClient, businessId: s
     usage: {
       activeStaff: activeStaffCount,
       maxStaff: Number(sub.max_staff || 3),
-      activeBranches: Number(branchRow.cnt),
+      activeBranches: Number(occupiedBranchRow.cnt),
+      occupiedBranches: Number(occupiedBranchRow.cnt),
+      liveActiveBranches: Number(liveBranchRow.cnt),
+      temporarilyClosedBranches: Number(closedBranchRow.cnt),
+      archivedBranches: Number(archivedBranchRow.cnt),
       maxBranches: Number(sub.max_branches || 1),
     },
     licence: licence
@@ -2138,6 +2145,23 @@ export async function countBillableActiveStaff(db: DbClient, businessId: string)
   return Number(empRow?.cnt || 0) + Number(unlinkedRiderRow?.cnt || 0);
 }
 
+export async function countOccupiedBranches(db: DbClient, businessId: string): Promise<number> {
+  const row = (await db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM branches
+       WHERE business_id = ? AND status IN ('active', 'temporarily_closed')`
+    )
+    .get(businessId)) as { cnt: number } | undefined;
+  return Number(row?.cnt || 0);
+}
+
+export async function countActiveBranches(db: DbClient, businessId: string): Promise<number> {
+  const row = (await db
+    .prepare(`SELECT COUNT(*) AS cnt FROM branches WHERE business_id = ? AND status = 'active'`)
+    .get(businessId)) as { cnt: number } | undefined;
+  return Number(row?.cnt || 0);
+}
+
 /**
  * Serializes concurrent staff/rider/branch quota checks inside a transaction by locking the business row on Postgres.
  */
@@ -2148,6 +2172,7 @@ export async function assertTransactionalQuota(
     feature?: SaasFeatureKey;
     checkStaffLimit?: boolean;
     checkBranchLimit?: boolean;
+    checkBranchReopenLimit?: boolean;
     allowDuringRestricted?: boolean;
   }
 ) {
@@ -2167,6 +2192,7 @@ export async function assertSubscriptionAccess(
     feature?: SaasFeatureKey;
     checkStaffLimit?: boolean;
     checkBranchLimit?: boolean;
+    checkBranchReopenLimit?: boolean;
     allowDuringRestricted?: boolean;
   }
 ) {
@@ -2242,18 +2268,27 @@ export async function assertSubscriptionAccess(
   }
 
   if (options?.checkBranchLimit) {
-    const branchCount = (
-      (await db
-        .prepare(`SELECT COUNT(*) AS cnt FROM branches WHERE business_id = ? AND is_active = 1`)
-        .get(businessId)) as { cnt: number }
-    ).cnt;
+    const occupiedCount = await countOccupiedBranches(db, businessId);
     const maxBranches = Number(sub.max_branches || 1);
-    if (branchCount >= maxBranches) {
+    if (occupiedCount >= maxBranches) {
       throw new AuthError(
-        `Branch limit reached (${branchCount}/${maxBranches} active branches on ${sub.plan_name} plan). Upgrade to Enterprise or Custom Enterprise to add more branches.`,
+        `Branch limit reached (${occupiedCount}/${maxBranches} occupied branch slots on ${sub.plan_name} plan — active and temporarily closed branches both count toward slots). Archive an unused branch or upgrade your GNV subscription.`,
         403,
         'BRANCH_LIMIT_REACHED'
       );
+    }
+  }
+
+  if (options?.checkBranchReopenLimit) {
+    const occupiedCount = await countOccupiedBranches(db, businessId);
+    const activeCount = await countActiveBranches(db, businessId);
+    const maxBranches = Number(sub.max_branches || 1);
+    if (occupiedCount > maxBranches || activeCount >= maxBranches) {
+      const detail =
+        occupiedCount > maxBranches
+          ? `${occupiedCount}/${maxBranches} branch slots are currently occupied (active + temporarily closed) on ${sub.plan_name} plan. Archive unused branches or upgrade your GNV subscription before reopening.`
+          : `${activeCount}/${maxBranches} active branch(es) already running on ${sub.plan_name} plan. Upgrade your GNV subscription or close/archive another branch first.`;
+      throw new AuthError(`Cannot reopen branch: ${detail}`, 403, 'BRANCH_LIMIT_REACHED');
     }
   }
 

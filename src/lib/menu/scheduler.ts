@@ -129,6 +129,7 @@ export async function evaluateMenuForBusiness(
   params: {
     businessId: string;
     branchId?: string | null;
+    branchIds?: string[] | null;
     referenceDate?: Date;
     includeUnavailable?: boolean;
   }
@@ -140,10 +141,20 @@ export async function evaluateMenuForBusiness(
     | undefined;
   if (!biz) throw new DomainError('Business not found', 404);
 
-  const branch = params.branchId
+  const normalizedBranchIds = Array.isArray(params.branchIds)
+    ? Array.from(new Set(params.branchIds.map((b) => String(b || '').trim()).filter(Boolean)))
+    : null;
+  const singleBranchId =
+    typeof params.branchId === 'string'
+      ? params.branchId.trim()
+      : normalizedBranchIds && normalizedBranchIds.length === 1
+      ? normalizedBranchIds[0]
+      : null;
+
+  const branch = singleBranchId
     ? ((await db
         .prepare(`SELECT id, timezone FROM branches WHERE id = ? AND business_id = ?`)
-        .get(params.branchId, params.businessId)) as { id: string; timezone: string } | undefined)
+        .get(singleBranchId, params.businessId)) as { id: string; timezone: string } | undefined)
     : undefined;
 
   const tz = branch?.timezone || biz.timezone || 'Africa/Lagos';
@@ -152,17 +163,58 @@ export async function evaluateMenuForBusiness(
   const mealPeriods = await listMealPeriods(db, params.businessId);
   const periodMap = new Map(mealPeriods.map((m) => [String(m.period_key), m]));
 
+  // Never fall back to all-branch evaluation when an explicit empty branchId/branchIds was supplied
+  if (
+    (typeof params.branchId === 'string' && params.branchId.trim() === '') ||
+    (Array.isArray(params.branchIds) && (normalizedBranchIds?.length ?? 0) === 0)
+  ) {
+    return {
+      localClock,
+      mealPeriods,
+      activeOverride: null as Record<string, unknown> | null,
+      items: [] as Array<
+        Record<string, unknown> & {
+          id?: string;
+          selling_price: number;
+          availabilityStatus: AvailabilityStatus;
+          availabilityLabel: string;
+          canOrder: boolean;
+          mealPeriods: string[];
+          depletedIngredients: string[];
+          ingredientsTags: string[];
+        }
+      >,
+      allEvaluatedItems: [] as Array<
+        Record<string, unknown> & {
+          id?: string;
+          selling_price: number;
+          availabilityStatus: AvailabilityStatus;
+          availabilityLabel: string;
+          canOrder: boolean;
+          mealPeriods: string[];
+          depletedIngredients: string[];
+          ingredientsTags: string[];
+        }
+      >,
+    };
+  }
+
+  const scopedBranches = singleBranchId ? [singleBranchId] : normalizedBranchIds;
+  const scopedPlaceholders = scopedBranches ? scopedBranches.map(() => '?').join(', ') : '';
+
   // Active special override for today's localDate (branch-specific or business-wide)
   const overrides = (await db
     .prepare(
       `SELECT * FROM special_menu_overrides
        WHERE business_id = ? AND override_date = ? AND is_active = 1
-         AND (branch_id IS NULL ${params.branchId ? 'OR branch_id = ?' : ''})
+         AND (branch_id IS NULL ${scopedBranches ? `OR branch_id IN (${scopedPlaceholders})` : ''})
        ORDER BY branch_id DESC, created_at DESC LIMIT 1`
     )
-    .all(...(params.branchId ? [params.businessId, localClock.localDate, params.branchId] : [params.businessId, localClock.localDate]))) as Array<
-    Record<string, unknown>
-  >;
+    .all(
+      ...(scopedBranches
+        ? [params.businessId, localClock.localDate, ...scopedBranches]
+        : [params.businessId, localClock.localDate])
+    )) as Array<Record<string, unknown>>;
   const activeOverride = overrides[0] || null;
 
   let overrideItemsMap = new Map<
@@ -188,9 +240,9 @@ export async function evaluateMenuForBusiness(
   // Weekly recurring schedules for current day_of_week
   const schedArgs: unknown[] = [params.businessId, localClock.dayOfWeek];
   let schedBranchSql = 'branch_id IS NULL';
-  if (params.branchId) {
-    schedBranchSql = '(branch_id IS NULL OR branch_id = ?)';
-    schedArgs.push(params.branchId);
+  if (scopedBranches) {
+    schedBranchSql = `(branch_id IS NULL OR branch_id IN (${scopedPlaceholders}))`;
+    schedArgs.push(...scopedBranches);
   }
   const todaySchedRows = (await db
     .prepare(
@@ -211,8 +263,8 @@ export async function evaluateMenuForBusiness(
   }
 
   const prodArgs: unknown[] = [params.businessId];
-  const branchClause = params.branchId ? 'AND p.branch_id = ?' : '';
-  if (params.branchId) prodArgs.push(params.branchId);
+  const branchClause = scopedBranches ? `AND p.branch_id IN (${scopedPlaceholders})` : '';
+  if (scopedBranches) prodArgs.push(...scopedBranches);
 
   const products = (await db
     .prepare(

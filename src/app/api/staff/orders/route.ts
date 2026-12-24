@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTransaction } from '@/lib/db/client';
 import {
+  assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
   hasPermission,
   requirePermission,
@@ -19,8 +20,10 @@ export async function POST(req: NextRequest) {
     requirePermission(session, PERMISSIONS.POS_ORDERS_MANAGE);
 
     const body = await req.json();
-    await assertSubscriptionAccess(await getDb(), session.businessId);
+    const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const branchId = String(body.branchId || session.branchId || '');
+    await assertBranchAccessOrAlert(session, branchId, 'create POS order', { tx: db });
     const departmentId = String(body.departmentId || session.departmentId || '');
     if (departmentId) {
       await assertDepartmentAccessOrAlert(session, departmentId, 'create POS order');

@@ -9,6 +9,7 @@ import { getOrCreateOpenShift } from './shifts';
 import { findOpenCashierSessionId } from './cashier';
 import { addChargeToFolio, getOrCreateCustomerFolio, LocationType, recalculateFolioTotals } from './folios';
 import { emitBusinessEvent } from '@/lib/events/bus';
+import { assertBranchOperational } from './branches';
 import { calculateDeliveryQuote, createDeliveryRecordForOrder } from './delivery';
 
 export interface OrderLineInput {
@@ -56,6 +57,7 @@ export async function createAndRouteOrder(
     payments?: PaymentSplitInput[];
     createdByUserId?: string | null;
     createdByName?: string;
+    isCustomerSelfOrder?: boolean;
     clientTxId?: string | null;
     isStaffDiscountAuthorized?: boolean;
   }
@@ -121,11 +123,16 @@ export async function createAndRouteOrder(
     }
   }
 
-  const branch = (await db
-    .prepare(`SELECT id FROM branches WHERE id = ? AND business_id = ? AND is_active = 1`)
-    .get(params.branchId, params.businessId)) as { id: string } | undefined;
-  if (!branch) {
-    throw new DomainError('Branch not found or inactive', 404);
+  const branchOp = await assertBranchOperational(db, params.businessId, params.branchId, 'orders');
+  if (params.orderType === 'delivery' && !branchOp.settings.allowDelivery) {
+    throw new DomainError('Delivery ordering is currently disabled for this branch.', 403, 'DELIVERY_DISABLED');
+  }
+  const isCustomerOrder =
+    params.isCustomerSelfOrder === true ||
+    !params.createdByUserId ||
+    (Boolean(params.customerUserId) && params.createdByUserId === params.customerUserId);
+  if (isCustomerOrder && !branchOp.settings.allowCustomerOrders) {
+    throw new DomainError('Customer self-ordering is currently disabled for this branch.', 403, 'CUSTOMER_ORDERS_DISABLED');
   }
 
   const grouped = new Map<
@@ -161,6 +168,13 @@ export async function createAndRouteOrder(
 
     if (!product) {
       throw new DomainError(`Product ${item.productId} not found`, 404);
+    }
+    if (product.branch_id && String(product.branch_id) !== String(params.branchId)) {
+      throw new DomainError(
+        `Product "${product.name}" does not belong to the selected branch`,
+        403,
+        'FORBIDDEN_BRANCH'
+      );
     }
     if (!product.is_available) {
       throw new DomainError(`Product "${product.name}" is currently SOLD OUT`, 409, 'PRODUCT_UNAVAILABLE');
@@ -280,6 +294,23 @@ export async function createAndRouteOrder(
   let resolvedFolioId = params.folioId ?? null;
   let resolvedLabel = params.tableOrRoomLabel || '';
 
+  if (params.tableId) {
+    const tbl = (await db
+      .prepare(`SELECT id, branch_id FROM tables WHERE id = ? AND business_id = ? LIMIT 1`)
+      .get(params.tableId, params.businessId)) as { id: string; branch_id: string } | undefined;
+    if (!tbl || String(tbl.branch_id) !== params.branchId) {
+      throw new DomainError('Selected dining table does not belong to this branch.', 403, 'FORBIDDEN_BRANCH');
+    }
+  }
+  if (resolvedRoomId) {
+    const rmCheck = (await db
+      .prepare(`SELECT id, branch_id FROM rooms WHERE id = ? AND business_id = ? LIMIT 1`)
+      .get(resolvedRoomId, params.businessId)) as { id: string; branch_id: string } | undefined;
+    if (!rmCheck || String(rmCheck.branch_id) !== params.branchId) {
+      throw new DomainError('Selected room does not belong to this branch.', 403, 'FORBIDDEN_BRANCH');
+    }
+  }
+
   if (params.paymentChoice === 'charge_to_room' || (params.orderType === 'room_service' && params.verifyRoomAccessForCustomer)) {
     const roomQueryNum = resolvedLabel.replace(/^Room\s+/i, '').trim();
     const resRow = (await db
@@ -288,6 +319,8 @@ export async function createAndRouteOrder(
          FROM reservations r
          JOIN rooms rm ON rm.id = r.room_id
          WHERE r.business_id = ?
+           AND r.branch_id = ?
+           AND rm.branch_id = ?
            AND r.status IN ('confirmed', 'checked_in')
            AND (? = '' OR r.customer_id = ?)
            AND ((? != '' AND r.room_id = ?) OR (? != '' AND LOWER(rm.room_number) = LOWER(?)))
@@ -296,6 +329,8 @@ export async function createAndRouteOrder(
       )
       .get(
         params.businessId,
+        params.branchId,
+        params.branchId,
         params.customerId || '',
         params.customerId || '',
         resolvedRoomId || '',

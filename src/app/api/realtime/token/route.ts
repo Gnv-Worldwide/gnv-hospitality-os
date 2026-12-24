@@ -3,7 +3,9 @@ import { getDb } from '@/lib/db/client';
 import {
   assertDepartmentAccessOrAlert,
   assertSameBusinessOrAlert,
+  getAuthorizedBranchIds,
   hasPermission,
+  isBranchAuthorized,
   requireSession,
 } from '@/lib/auth/session';
 import {
@@ -48,10 +50,12 @@ export async function GET(req: NextRequest) {
     } else if (session.riderId) {
       topics.push(getRealtimeTopicForRider(session.riderId));
     } else if (session.businessId) {
+      const authorizedBranches = getAuthorizedBranchIds(session, { allowCentralAccounting: true });
       const hasBusinessWideScope =
-        isCeoAuthority(session) ||
-        isCentralAccountingAuthority(session) ||
-        (isCompanyWideManagementRole(session) && hasPermission(session, PERMISSIONS.REPORTS_EXECUTIVE));
+        authorizedBranches === 'ALL' &&
+        (isCeoAuthority(session) ||
+          isCentralAccountingAuthority(session) ||
+          (isCompanyWideManagementRole(session) && hasPermission(session, PERMISSIONS.REPORTS_EXECUTIVE)));
       const isBranchScopedAuthority =
         isManagementRole(session.role || '') ||
         session.role === 'accountant' ||
@@ -59,8 +63,16 @@ export async function GET(req: NextRequest) {
 
       if (hasBusinessWideScope) {
         topics.push(getRealtimeTopicForBusiness(session.businessId));
-      } else if (isBranchScopedAuthority && session.branchId) {
-        topics.push(getRealtimeTopicForBranch(session.businessId, session.branchId));
+      } else if (isBranchScopedAuthority) {
+        if (authorizedBranches === 'ALL') {
+          if (session.branchId) {
+            topics.push(getRealtimeTopicForBranch(session.businessId, session.branchId));
+          }
+        } else {
+          for (const branchId of authorizedBranches) {
+            topics.push(getRealtimeTopicForBranch(session.businessId, branchId));
+          }
+        }
       }
 
       const requestedDept = new URL(req.url).searchParams.get('departmentId')?.trim() || session.departmentId || '';
@@ -73,7 +85,7 @@ export async function GET(req: NextRequest) {
           return NextResponse.json({ error: 'Department not found' }, { status: 404 });
         }
         await assertSameBusinessOrAlert(session, String(dept.business_id), 'realtime channel department');
-        if (!hasBusinessWideScope && (!session.branchId || String(dept.branch_id) !== session.branchId)) {
+        if (!hasBusinessWideScope && !isBranchAuthorized(session, String(dept.branch_id), { allowCentralAccounting: true })) {
           return NextResponse.json(
             { error: 'Cross-branch department realtime subscription is prohibited.' },
             { status: 403 }

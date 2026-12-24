@@ -1,6 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
-import { requirePermission, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
+import {
+  buildSqlBranchFilter,
+  getAuthorizedBranchIds,
+  requirePermission,
+  requireSession,
+  requireTenantStaffSession,
+  resolveScopedBranchFilter,
+} from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import {
   listBusinessRiders,
@@ -16,16 +23,28 @@ export async function GET(req: NextRequest) {
     const rawSession = await requireSession(req);
     const session = requireTenantStaffSession(rawSession);
     requirePermission(session, PERMISSIONS.DELIVERY_MANAGE);
+    if (getAuthorizedBranchIds(session) !== 'ALL') {
+      return NextResponse.json(
+        { error: 'Company-wide delivery settings require CEO or company-wide management authority.' },
+        { status: 403 }
+      );
+    }
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
+    const { searchParams } = new URL(req.url);
+    const branchId = searchParams.get('branchId') || null;
+    const scope = await resolveScopedBranchFilter(session, branchId, 'view delivery operations', { tx: db });
+    const fBr = buildSqlBranchFilter('id', scope);
+    const fDeliv = buildSqlBranchFilter('d.branch_id', scope);
+    const fDq = buildSqlBranchFilter('dq.branch_id', scope);
 
     // Opportunistically escalate overdue unaccepted department orders
     await runDepartmentOrderEscalationSweep(db, session.businessId).catch(() => 0);
 
     const [
       settings,
-      zones,
-      riders,
+      zonesAll,
+      ridersAll,
       branches,
       deliveries,
       issues,
@@ -41,11 +60,11 @@ export async function GET(req: NextRequest) {
            FROM businesses WHERE id = ?`
         )
         .get(session.businessId),
-      listDeliveryZones(db, session.businessId, null, false),
+      listDeliveryZones(db, session.businessId, branchId, false),
       listBusinessRiders(db, session.businessId, true),
       db
-        .prepare(`SELECT id, name, code, address FROM branches WHERE business_id = ? AND is_active = 1`)
-        .all(session.businessId),
+        .prepare(`SELECT id, name, code, address FROM branches WHERE business_id = ? AND is_active = 1 ${fBr.clause}`)
+        .all(session.businessId, ...fBr.args),
       db
         .prepare(
           `SELECT d.*, o.order_ref, o.total_amount, o.payment_status, o.payment_choice, o.status AS order_status,
@@ -58,21 +77,21 @@ export async function GET(req: NextRequest) {
            LEFT JOIN riders r ON r.id = d.rider_id
            LEFT JOIN branches br ON br.id = d.branch_id
            LEFT JOIN delivery_zones dz ON dz.id = d.zone_id
-           WHERE d.business_id = ?
+           WHERE d.business_id = ? ${fDeliv.clause}
            ORDER BY d.created_at DESC
            LIMIT 100`
         )
-        .all(session.businessId),
+        .all(session.businessId, ...fDeliv.args),
       db
         .prepare(
           `SELECT di.*, d.delivery_ref, o.order_ref
            FROM delivery_issues di
            JOIN deliveries d ON d.id = di.delivery_id
            JOIN orders o ON o.id = di.order_id
-           WHERE di.business_id = ?
+           WHERE di.business_id = ? ${fDeliv.clause}
            ORDER BY di.created_at DESC LIMIT 50`
         )
-        .all(session.businessId),
+        .all(session.businessId, ...fDeliv.args),
       db
         .prepare(
           `SELECT dq.id, dq.order_id, dq.department_id, dq.status, dq.escalated_at, dq.escalation_reason, dq.response_deadline_at,
@@ -80,10 +99,10 @@ export async function GET(req: NextRequest) {
            FROM department_orders dq
            JOIN departments dep ON dep.id = dq.department_id
            JOIN orders o ON o.id = dq.order_id
-           WHERE dq.business_id = ? AND dq.status = 'received' AND dq.escalated_at IS NOT NULL
+           WHERE dq.business_id = ? ${fDq.clause} AND dq.status = 'received' AND dq.escalated_at IS NOT NULL
            ORDER BY dq.escalated_at DESC LIMIT 30`
         )
-        .all(session.businessId),
+        .all(session.businessId, ...fDq.args),
       db
         .prepare(
           `SELECT dq.id, dq.order_id, dq.department_id, dq.status, dq.estimated_prep_minutes, dq.estimated_ready_at,
@@ -92,21 +111,35 @@ export async function GET(req: NextRequest) {
            FROM department_orders dq
            JOIN departments dep ON dep.id = dq.department_id
            JOIN orders o ON o.id = dq.order_id
-           WHERE dq.business_id = ? AND dq.status IN ('received','accepted','preparing','ready')
+           WHERE dq.business_id = ? ${fDq.clause} AND dq.status IN ('received','accepted','preparing','ready')
            ORDER BY dq.created_at DESC LIMIT 60`
         )
-        .all(session.businessId),
+        .all(session.businessId, ...fDq.args),
       db
         .prepare(
           `SELECT l.*, d.delivery_ref, r.full_name AS rider_name
            FROM rider_cash_ledger l
            JOIN deliveries d ON d.id = l.delivery_id
            JOIN riders r ON r.id = l.rider_id
-           WHERE l.business_id = ?
+           WHERE l.business_id = ? ${fDeliv.clause}
            ORDER BY l.created_at DESC LIMIT 60`
         )
-        .all(session.businessId),
+        .all(session.businessId, ...fDeliv.args),
     ]);
+
+    const zones = scope.allBranches
+      ? zonesAll
+      : (zonesAll as Array<Record<string, unknown>>).filter(
+          (z) => !z.branch_id || scope.branchIds.includes(String(z.branch_id))
+        );
+    const riders = scope.allBranches
+      ? ridersAll
+      : {
+          ...ridersAll,
+          ownRiders: ridersAll.ownRiders.filter(
+            (r) => !r.branch_id || scope.branchIds.includes(String(r.branch_id))
+          ),
+        };
 
     const typedDeliveries = deliveries as Array<Record<string, unknown>>;
     const activeDeliveriesCount = typedDeliveries.filter(
@@ -154,6 +187,12 @@ export async function PATCH(req: NextRequest) {
     const rawSession = await requireSession(req);
     const session = requireTenantStaffSession(rawSession);
     requirePermission(session, PERMISSIONS.DELIVERY_MANAGE);
+    if (getAuthorizedBranchIds(session) !== 'ALL') {
+      return NextResponse.json(
+        { error: 'Company-wide delivery settings require CEO or company-wide management authority.' },
+        { status: 403 }
+      );
+    }
     const body = await req.json();
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);

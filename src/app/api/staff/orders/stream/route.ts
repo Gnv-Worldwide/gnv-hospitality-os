@@ -1,11 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
 import {
+  assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
   assertSameBusinessOrAlert,
+  getAuthorizedBranchIds,
   hasPermission,
+  isBranchAuthorized,
   requireSession,
   requireTenantStaffSession,
+  resolveScopedBranchFilter,
 } from '@/lib/auth/session';
 import {
   isCentralAccountingAuthority,
@@ -51,31 +55,19 @@ export async function GET(req: NextRequest) {
     const requestedBranchId = searchParams.get('branchId')?.trim() || '';
     const requestedDeptId = searchParams.get('departmentId')?.trim() || '';
 
-    // 1. Branch validation
-    if (requestedBranchId) {
-      const branch = (await db
-        .prepare(`SELECT id, business_id FROM branches WHERE id = ?`)
-        .get(requestedBranchId)) as { id: string; business_id: string } | undefined;
-      if (!branch) {
-        return NextResponse.json({ error: 'Branch not found' }, { status: 404 });
-      }
-      await assertSameBusinessOrAlert(session, String(branch.business_id), 'staff order stream branch');
-      if (!companyWideAccess && (!session.branchId || String(branch.id) !== session.branchId)) {
-        return NextResponse.json(
-          { error: 'Cross-branch staff order stream access is prohibited.' },
-          { status: 403 }
-        );
-      }
-    } else if (!companyWideAccess && !session.branchId) {
-      return NextResponse.json(
-        { error: 'Assigned branch is required for staff order stream access.' },
-        { status: 403 }
-      );
-    }
-
-    let scopedBranchId: string | null = companyWideAccess
-      ? requestedBranchId || null
-      : session.branchId;
+    // 1. Branch validation (respects delegatedBranchIds)
+    const branchScope = await resolveScopedBranchFilter(
+      session,
+      requestedBranchId || null,
+      'staff order stream branch',
+      { allowCentralAccounting: companyWideAccess, tx: db }
+    );
+    const allowedBranchSet = branchScope.allBranches ? null : new Set(branchScope.branchIds);
+    let scopedBranchId: string | null = requestedBranchId
+      ? requestedBranchId
+      : branchScope.branchIds.length === 1
+      ? branchScope.branchIds[0]
+      : null;
 
     // 2. Department validation: staff assigned to a department cannot override via query params
     const targetDeptId = requestedDeptId || (!isManagementRole(session.role) ? session.departmentId || '' : '');
@@ -90,11 +82,8 @@ export async function GET(req: NextRequest) {
       }
       await assertSameBusinessOrAlert(session, String(dept.business_id), 'staff order stream department');
 
-      if (!companyWideAccess && (!session.branchId || String(dept.branch_id) !== session.branchId)) {
-        return NextResponse.json(
-          { error: 'Cross-branch department stream access is prohibited.' },
-          { status: 403 }
-        );
+      if (!companyWideAccess && !isBranchAuthorized(session, String(dept.branch_id), { allowCentralAccounting: true })) {
+        await assertBranchAccessOrAlert(session, String(dept.branch_id), 'staff order stream department', { tx: db });
       }
       if (requestedBranchId && String(dept.branch_id) !== requestedBranchId) {
         return NextResponse.json(
@@ -105,12 +94,13 @@ export async function GET(req: NextRequest) {
 
       await assertDepartmentAccessOrAlert(session, targetDeptId, 'staff order stream department');
       scopedDepartmentId = String(dept.id);
-      if (!scopedBranchId) {
+      if (!scopedBranchId && (!allowedBranchSet || allowedBranchSet.size <= 1)) {
         scopedBranchId = String(dept.branch_id);
       }
     } else if (session.departmentId && !isManagementRole(session.role)) {
       scopedDepartmentId = session.departmentId;
     }
+    void getAuthorizedBranchIds;
 
     const encoder = new TextEncoder();
     let unsubscribe: (() => void) | null = null;
@@ -157,6 +147,7 @@ export async function GET(req: NextRequest) {
 
         unsubscribe = subscribeBusinessEvents(session.businessId, (ev) => {
           if (ev.businessId !== session.businessId) return;
+          if (allowedBranchSet && (!ev.branchId || !allowedBranchSet.has(ev.branchId))) return;
           if (scopedBranchId && ev.branchId !== scopedBranchId) return;
           if (scopedDepartmentId && ev.departmentId !== scopedDepartmentId) return;
           send('department_event', ev);

@@ -16,6 +16,7 @@ import {
 } from './guest-registration-types';
 import { encryptSecret } from '@/lib/auth/crypto';
 import { emitBusinessEvent } from '@/lib/events/bus';
+import { assertBranchOperational } from './branches';
 
 export function computeNights(checkInDate: string, checkOutDate: string): number {
   const start = new Date(`${checkInDate.slice(0, 10)}T00:00:00Z`).getTime();
@@ -107,6 +108,14 @@ export async function createReservation(
 
   if (!room) {
     throw new DomainError('Room not found', 404);
+  }
+  if (params.branchId && String(room.branch_id) !== String(params.branchId).trim()) {
+    throw new DomainError('Selected room does not belong to the requested branch.', 403, 'FORBIDDEN_BRANCH');
+  }
+
+  const branchOp = await assertBranchOperational(db, params.businessId, room.branch_id, 'reservations');
+  if (params.source === 'online' && !branchOp.settings.allowReservations) {
+    throw new DomainError('Online reservations are currently paused for this branch.', 403, 'RESERVATIONS_DISABLED');
   }
   if (room.status === 'maintenance') {
     throw new DomainError(`Room ${room.room_number} is currently under maintenance`, 409, 'ROOM_MAINTENANCE');

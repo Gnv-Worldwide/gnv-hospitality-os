@@ -1,8 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, withTenantTransaction } from '@/lib/db/client';
-import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
+import {
+  assertBranchAccessOrAlert,
+  buildSqlBranchFilter,
+  requireManagementSession,
+  requirePermission,
+  requireSession,
+  resolveScopedBranchFilter,
+} from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { assertBranchOperational } from '@/lib/domain/branches';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
@@ -10,17 +18,21 @@ export async function GET(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
     const session = requireManagementSession(rawSession);
+    const { searchParams } = new URL(req.url);
+    const branchId = searchParams.get('branchId') || null;
     const db = await getDb();
+    const scope = await resolveScopedBranchFilter(session, branchId, 'view departments', { tx: db });
+    const fD = buildSqlBranchFilter('d.branch_id', scope);
     const departments = await db
       .prepare(
         `SELECT d.*, b.name AS branch_name,
                 (SELECT COUNT(*) FROM employees e WHERE e.department_id = d.id AND e.status = 'active' AND e.role != 'ceo') AS staff_count
          FROM departments d
          JOIN branches b ON b.id = d.branch_id
-         WHERE d.business_id = ?
+         WHERE d.business_id = ? ${fD.clause}
          ORDER BY d.is_active DESC, b.name ASC, d.name ASC`
       )
-      .all(session.businessId);
+      .all(session.businessId, ...fD.args);
     return NextResponse.json({ departments });
   } catch (err) {
     return handleApiError(err);
@@ -51,6 +63,10 @@ export async function POST(req: NextRequest) {
       if (!branch) {
         throw new Error('DEPARTMENT_BRANCH_NOT_FOUND');
       }
+      await assertBranchAccessOrAlert(session, branchId, 'create department', { tx });
+      await assertBranchOperational(tx, session.businessId, branchId, 'department creation', {
+        allowTemporarilyClosed: true,
+      });
 
       await tx
         .prepare(
@@ -98,6 +114,24 @@ export async function PATCH(req: NextRequest) {
       if (!existing) {
         throw new Error('DEPARTMENT_NOT_FOUND');
       }
+      await assertBranchAccessOrAlert(session, String(existing.branch_id), 'update department', { tx });
+      const isDeactivationOnly =
+        body.isActive === false &&
+        body.name === undefined &&
+        body.type === undefined &&
+        body.description === undefined &&
+        body.custodianUserId === undefined &&
+        body.config === undefined &&
+        body.defaultPrepMinutes === undefined &&
+        body.responseSlaMinutes === undefined &&
+        body.notificationSoundEnabled === undefined;
+      await assertBranchOperational(
+        tx,
+        session.businessId,
+        String(existing.branch_id),
+        body.isActive === true ? 'department reactivation' : 'department updates',
+        { allowTemporarilyClosed: isDeactivationOnly }
+      );
 
       if (body.isActive === false) {
         const openShift = await tx

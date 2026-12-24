@@ -1,11 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, withTenantTransaction } from '@/lib/db/client';
 import {
+  assertBranchAccessOrAlert,
   assertSameBusinessOrAlert,
+  isBranchAuthorized,
   requireManagementSession,
   requirePermission,
   requireSession,
 } from '@/lib/auth/session';
+import { AuthError } from '@/lib/auth/errors';
 import { isCompanyWideManagementRole, PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
 import {
@@ -29,13 +32,20 @@ async function validateBankAccountBranchAssignment(
   | { valid: false; error: string; status: number }
 > {
   if (rawBranchId === undefined || rawBranchId === null || String(rawBranchId).trim() === '') {
+    if (!isCompanyWideManagementRole(session)) {
+      return {
+        valid: false,
+        error: 'Branch-scoped managers must assign settlement bank accounts to an authorized branch.',
+        status: 403,
+      };
+    }
     return { valid: true, branchId: null };
   }
   const branchId = String(rawBranchId).trim();
   const db = await getDb();
   const branch = (await db
-    .prepare(`SELECT id, business_id, is_active FROM branches WHERE id = ?`)
-    .get(branchId)) as { id: string; business_id: string; is_active: number } | undefined;
+    .prepare(`SELECT id, business_id, is_active, status FROM branches WHERE id = ?`)
+    .get(branchId)) as { id: string; business_id: string; is_active: number; status?: string } | undefined;
 
   if (!branch) {
     await withTenantTransaction(session.businessId, (tx) =>
@@ -71,7 +81,7 @@ async function validateBankAccountBranchAssignment(
     await assertSameBusinessOrAlert(session, String(branch.business_id), `bank account ${contextAction}`);
   }
 
-  if (Number(branch.is_active) !== 1) {
+  if (Number(branch.is_active) !== 1 || (branch.status && branch.status !== 'active')) {
     await withTenantTransaction(session.businessId, (tx) =>
       recordAuditLog(tx, {
         businessId: session.businessId,
@@ -86,7 +96,7 @@ async function validateBankAccountBranchAssignment(
     return { valid: false, error: 'Cannot assign bank account to an inactive branch.', status: 400 };
   }
 
-  if (!isCompanyWideManagementRole(session) && (!session.branchId || branchId !== session.branchId)) {
+  if (!isBranchAuthorized(session, branchId)) {
     await withTenantTransaction(session.businessId, (tx) =>
       recordAuditLog(tx, {
         businessId: session.businessId,
@@ -99,14 +109,41 @@ async function validateBankAccountBranchAssignment(
         newValue: { contextAction, suppliedBranchId: branchId, callerBranchId: session.branchId },
       })
     ).catch(() => {});
-    return {
-      valid: false,
-      error: 'Cross-branch bank account assignment is prohibited.',
-      status: 403,
-    };
+    await assertBranchAccessOrAlert(session, branchId, `bank account ${contextAction}`);
   }
 
   return { valid: true, branchId };
+}
+
+async function assertExistingBankAccountBranchAccess(
+  session: ReturnType<typeof requireManagementSession>,
+  existingBranchId: unknown,
+  contextAction: string
+): Promise<void> {
+  const branchId = existingBranchId ? String(existingBranchId).trim() : '';
+  if (!branchId) {
+    if (!isCompanyWideManagementRole(session)) {
+      await withTenantTransaction(session.businessId, (tx) =>
+        recordAuditLog(tx, {
+          businessId: session.businessId,
+          branchId: session.branchId,
+          actorUserId: session.userId,
+          actorName: session.fullName,
+          action: 'bank_account_cross_branch_rejected',
+          entityType: 'business_bank_account',
+          entityId: 'company_wide',
+          newValue: { contextAction, callerBranchId: session.branchId },
+        })
+      ).catch(() => {});
+      throw new AuthError(
+        'Company-wide settlement bank accounts can only be modified by company-wide executive management.',
+        403,
+        'FORBIDDEN_BRANCH'
+      );
+    }
+    return;
+  }
+  await assertBranchAccessOrAlert(session, branchId, `bank account ${contextAction}`);
 }
 
 export async function GET(req: NextRequest) {
@@ -255,6 +292,8 @@ export async function POST(req: NextRequest) {
         .get(id, session.businessId)) as Record<string, unknown> | undefined;
       if (!existing) return NextResponse.json({ error: 'Bank account not found' }, { status: 404 });
 
+      await assertExistingBankAccountBranchAccess(session, existing.branch_id, 'edit_bank_account');
+
       let nextBranchId: string | null = (existing.branch_id as string | null) ?? null;
       if (body.branchId !== undefined) {
         const branchCheck = await validateBankAccountBranchAssignment(session, body.branchId, 'edit_bank_account');
@@ -322,6 +361,8 @@ export async function POST(req: NextRequest) {
         .get(id, session.businessId)) as Record<string, unknown> | undefined;
       if (!existing) return NextResponse.json({ error: 'Active bank account not found' }, { status: 404 });
 
+      await assertExistingBankAccountBranchAccess(session, existing.branch_id, 'set_default_bank_account');
+
       await withTenantTransaction(session.businessId, async (tx) => {
         await tx.prepare(`UPDATE business_bank_accounts SET is_default = 0 WHERE business_id = ?`).run(session.businessId);
         await tx
@@ -342,10 +383,12 @@ export async function POST(req: NextRequest) {
 
     if (action === 'verify_bank_account') {
       const id = String(body.id || '');
-      const existing = await db
+      const existing = (await db
         .prepare(`SELECT * FROM business_bank_accounts WHERE id = ? AND business_id = ?`)
-        .get(id, session.businessId);
+        .get(id, session.businessId)) as Record<string, unknown> | undefined;
       if (!existing) return NextResponse.json({ error: 'Bank account not found' }, { status: 404 });
+
+      await assertExistingBankAccountBranchAccess(session, existing.branch_id, 'verify_bank_account');
 
       await withTenantTransaction(session.businessId, (tx) =>
         tx
@@ -359,10 +402,12 @@ export async function POST(req: NextRequest) {
 
     if (action === 'deactivate_bank_account') {
       const id = String(body.id || '');
-      const existing = await db
+      const existing = (await db
         .prepare(`SELECT * FROM business_bank_accounts WHERE id = ? AND business_id = ?`)
-        .get(id, session.businessId);
+        .get(id, session.businessId)) as Record<string, unknown> | undefined;
       if (!existing) return NextResponse.json({ error: 'Bank account not found' }, { status: 404 });
+
+      await assertExistingBankAccountBranchAccess(session, existing.branch_id, 'deactivate_bank_account');
 
       await withTenantTransaction(session.businessId, async (tx) => {
         await tx

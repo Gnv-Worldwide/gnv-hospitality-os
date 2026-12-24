@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTenantTransaction } from '@/lib/db/client';
 import {
+  assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
   assertSameBusinessOrAlert,
+  isBranchAuthorized,
   requirePermission,
   requireSession,
   requireTenantStaffSession,
@@ -10,6 +12,7 @@ import {
 import {
   isCentralAccountingAuthority,
   isCompanyWideManagementRole,
+  isManagementRole,
   PERMISSIONS,
 } from '@/lib/auth/permissions';
 import { processOrderPaymentOrRefund } from '@/lib/domain/orders';
@@ -42,18 +45,13 @@ export async function POST(
       return NextResponse.json({ error: 'Order not found' }, { status: 404 });
     }
     await assertSameBusinessOrAlert(session, order.business_id, 'order payment/refund');
+    await assertBranchAccessOrAlert(session, String(order.branch_id), 'order payment/refund', {
+      allowCentralAccounting: true,
+      tx: db,
+    });
 
-    // Enforce branch restriction for non-company-wide roles
     const canActCrossBranch =
       isCompanyWideManagementRole(session) || isCentralAccountingAuthority(session);
-    if (!canActCrossBranch) {
-      if (!session.branchId || session.branchId !== String(order.branch_id)) {
-        return NextResponse.json(
-          { error: 'Staff members can only settle or refund orders in their assigned branch.' },
-          { status: 403 }
-        );
-      }
-    }
 
     const deptOrders = (await db
       .prepare(
@@ -67,9 +65,12 @@ export async function POST(
     const requestedDeptId = body.departmentId ? String(body.departmentId).trim() : '';
     const canCollectAcrossDeptsInBranch =
       canActCrossBranch ||
-      session.role === 'branch_manager' ||
-      session.role === 'accountant' ||
-      session.role === 'cashier';
+      ((session.role === 'branch_manager' ||
+        session.role === 'delivery_manager' ||
+        session.role === 'accountant' ||
+        session.role === 'cashier' ||
+        isManagementRole(session.role)) &&
+        isBranchAuthorized(session, String(order.branch_id), { allowCentralAccounting: true }));
 
     let verifiedDeptId = '';
     if (session.departmentId && !canCollectAcrossDeptsInBranch) {

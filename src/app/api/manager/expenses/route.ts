@@ -1,8 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId } from '@/lib/db/client';
-import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
+import {
+  assertBranchAccessOrAlert,
+  buildSqlBranchFilter,
+  requireManagementSession,
+  requirePermission,
+  requireSession,
+  resolveScopedBranchFilter,
+} from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { assertBranchOperational } from '@/lib/domain/branches';
 import { SAAS_FEATURES } from '@/lib/saas/plans';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError, roundMoney } from '@/lib/utils/format';
@@ -14,6 +22,8 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const branchId = searchParams.get('branchId') || null;
     const db = await getDb();
+    const scope = await resolveScopedBranchFilter(session, branchId, 'view expenses', { tx: db });
+    const fE = buildSqlBranchFilter('e.branch_id', scope);
 
     const expenses = await db
       .prepare(
@@ -22,10 +32,10 @@ export async function GET(req: NextRequest) {
          JOIN branches b ON b.id = e.branch_id
          LEFT JOIN departments d ON d.id = e.department_id
          LEFT JOIN users u ON u.id = e.recorded_by_user_id
-         WHERE e.business_id = ? ${branchId ? 'AND e.branch_id = ?' : ''}
+         WHERE e.business_id = ? ${fE.clause}
          ORDER BY e.expense_date DESC, e.created_at DESC LIMIT 100`
       )
-      .all(...(branchId ? [session.businessId, branchId] : [session.businessId]));
+      .all(session.businessId, ...fE.args);
 
     return NextResponse.json({ expenses });
   } catch (err) {
@@ -52,6 +62,10 @@ export async function POST(req: NextRequest) {
 
     const branchId = String(body.branchId || session.branchId || '');
     const db = await getDb();
+    await assertBranchAccessOrAlert(session, branchId, 'record expense', { tx: db });
+    await assertBranchOperational(db, session.businessId, branchId, 'expense recording', {
+      allowTemporarilyClosed: true,
+    });
     const id = newId('exp');
     const requireApproval = Boolean(body.requireApproval);
     const status = requireApproval ? 'pending_approval' : 'approved';
@@ -120,6 +134,7 @@ export async function PATCH(req: NextRequest) {
     if (!existing) {
       return NextResponse.json({ error: 'Expense not found' }, { status: 404 });
     }
+    await assertBranchAccessOrAlert(session, existing.branch_id, 'approve or reject expense', { tx: db });
 
     await db
       .prepare(

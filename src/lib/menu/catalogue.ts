@@ -653,6 +653,9 @@ export async function adoptCatalogueItemsForBusiness(
   if (!dept) {
     throw new DomainError('Target department not found for this business.', 404);
   }
+  if (params.branchId && String(dept.branch_id) !== params.branchId) {
+    throw new DomainError('Target department does not belong to the requested branch.', 400, 'BRANCH_MISMATCH');
+  }
 
   const createdIds: string[] = [];
   const now = nowIso();

@@ -26,6 +26,44 @@ export async function submitApprovalRequest(
   if (!params.reason.trim()) {
     throw new DomainError('A clear reason is required for management approval', 400);
   }
+  if (!params.entityId || !String(params.entityId).trim()) {
+    throw new DomainError('Target entityId is required for management approval', 400);
+  }
+
+  if (
+    params.entityType === 'product' ||
+    params.requestType === 'price_change' ||
+    params.requestType === 'inventory_adjustment'
+  ) {
+    const product = (await db
+      .prepare(`SELECT id, branch_id, department_id FROM products WHERE id = ? AND business_id = ? LIMIT 1`)
+      .get(params.entityId, params.businessId)) as
+      | { id: string; branch_id: string; department_id: string }
+      | undefined;
+    if (!product) {
+      throw new DomainError('Referenced product not found for this business', 404);
+    }
+    if (String(product.branch_id) !== params.branchId) {
+      throw new DomainError('Referenced product belongs to another branch', 403, 'FORBIDDEN_BRANCH');
+    }
+    if (params.departmentId && String(product.department_id) !== params.departmentId) {
+      throw new DomainError('Referenced product belongs to another department', 403, 'FORBIDDEN_DEPARTMENT');
+    }
+  } else if (
+    params.entityType === 'order' ||
+    params.requestType === 'refund' ||
+    params.requestType === 'sale_reversal'
+  ) {
+    const order = (await db
+      .prepare(`SELECT id, branch_id FROM orders WHERE id = ? AND business_id = ? LIMIT 1`)
+      .get(params.entityId, params.businessId)) as { id: string; branch_id: string } | undefined;
+    if (!order) {
+      throw new DomainError('Referenced order not found for this business', 404);
+    }
+    if (String(order.branch_id) !== params.branchId) {
+      throw new DomainError('Referenced order belongs to another branch', 403, 'FORBIDDEN_BRANCH');
+    }
+  }
 
   const id = newId('apr');
   await db
@@ -97,7 +135,15 @@ export async function reviewApprovalRequest(
   let executionResult: unknown = null;
 
   if (params.decision === 'approved') {
+    const reqBranchId = reqRow.branch_id ? String(reqRow.branch_id) : '';
     if (requestType === 'refund') {
+      const orderCheck = (await db
+        .prepare(`SELECT id, branch_id FROM orders WHERE id = ? AND business_id = ? LIMIT 1`)
+        .get(String(reqRow.entity_id), params.businessId)) as { id: string; branch_id: string } | undefined;
+      if (!orderCheck) throw new DomainError('Order not found', 404);
+      if (reqBranchId && String(orderCheck.branch_id) !== reqBranchId) {
+        throw new DomainError('Referenced order belongs to another branch', 403, 'FORBIDDEN_BRANCH');
+      }
       executionResult = await processOrderPaymentOrRefund(db, {
         businessId: params.businessId,
         orderId: String(reqRow.entity_id),
@@ -114,6 +160,9 @@ export async function reviewApprovalRequest(
         .prepare(`SELECT * FROM products WHERE id = ? AND business_id = ?`)
         .get(String(reqRow.entity_id), params.businessId)) as Record<string, unknown> | undefined;
       if (!product) throw new DomainError('Product not found', 404);
+      if (reqBranchId && String(product.branch_id || '') !== reqBranchId) {
+        throw new DomainError('Referenced product belongs to another branch', 403, 'FORBIDDEN_BRANCH');
+      }
       const newSellingPrice = roundMoney(Number(payload.newSellingPrice ?? product.selling_price));
       await db
         .prepare(`UPDATE products SET selling_price = ?, updated_at = datetime('now') WHERE id = ?`)
@@ -124,6 +173,9 @@ export async function reviewApprovalRequest(
         .prepare(`SELECT * FROM products WHERE id = ? AND business_id = ?`)
         .get(String(reqRow.entity_id), params.businessId)) as Record<string, unknown> | undefined;
       if (!product) throw new DomainError('Product not found', 404);
+      if (reqBranchId && String(product.branch_id || '') !== reqBranchId) {
+        throw new DomainError('Referenced product belongs to another branch', 403, 'FORBIDDEN_BRANCH');
+      }
       executionResult = await recordStockMovement(db, {
         businessId: params.businessId,
         branchId: String(product.branch_id),
@@ -141,6 +193,9 @@ export async function reviewApprovalRequest(
         .prepare(`SELECT * FROM orders WHERE id = ? AND business_id = ?`)
         .get(String(reqRow.entity_id), params.businessId)) as Record<string, unknown> | undefined;
       if (!order) throw new DomainError('Order not found', 404);
+      if (reqBranchId && String(order.branch_id || '') !== reqBranchId) {
+        throw new DomainError('Referenced order belongs to another branch', 403, 'FORBIDDEN_BRANCH');
+      }
       if (order.status === 'cancelled') throw new DomainError('Order is already cancelled/reversed', 409);
 
       await db

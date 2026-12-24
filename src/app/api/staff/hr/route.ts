@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, nowIso } from '@/lib/db/client';
-import { requireSession, requireTenantStaffSession } from '@/lib/auth/session';
+import { assertBranchAccessOrAlert, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
+import { assertBranchOperational } from '@/lib/domain/branches';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
 
@@ -55,6 +56,13 @@ export async function POST(req: NextRequest) {
     const today = now.slice(0, 10);
 
     if (body.action === 'clock_in') {
+      const targetBranchId = String(body.branchId || session.branchId || '').trim();
+      if (!targetBranchId) {
+        return NextResponse.json({ error: 'Assigned branch is required to clock in.' }, { status: 400 });
+      }
+      await assertBranchAccessOrAlert(session, targetBranchId, 'staff attendance clock-in', { tx: db });
+      await assertBranchOperational(db, session.businessId, targetBranchId, 'staff attendance clock-in');
+
       const existing = await db
         .prepare(`SELECT id, clock_in_at FROM employee_attendance WHERE employee_id = ? AND attendance_date = ?`)
         .get(session.employeeId!, today);
@@ -71,7 +79,7 @@ export async function POST(req: NextRequest) {
         .run(
           id,
           session.businessId,
-          session.branchId || '',
+          targetBranchId,
           session.employeeId!,
           session.userId,
           today,

@@ -51,6 +51,7 @@ const BusinessEmailPreferencesPanel = dynamic(() => import('@/components/manager
 const DeviceSessionsPanel = dynamic(() => import('@/components/ui/DeviceSessionsPanel').then((m) => m.DeviceSessionsPanel), { loading: () => <PanelSkeleton /> });
 const DeliveryControlCentrePanel = dynamic(() => import('@/components/manager/DeliveryControlCentrePanel').then((m) => m.DeliveryControlCentrePanel), { loading: () => <PanelSkeleton /> });
 const EnterpriseOperationsPanel = dynamic(() => import('@/components/manager/EnterpriseOperationsPanel').then((m) => m.EnterpriseOperationsPanel), { loading: () => <PanelSkeleton /> });
+const BranchManagementPanel = dynamic(() => import('@/components/manager/BranchManagementPanel').then((m) => m.BranchManagementPanel), { loading: () => <PanelSkeleton /> });
 
 export default function ManagerPortalPage() {
   const router = useRouter();
@@ -73,15 +74,29 @@ export default function ManagerPortalPage() {
   const [employees, setEmployees] = useState<Array<Record<string, unknown>>>([]);
   const [expenses, setExpenses] = useState<Array<Record<string, unknown>>>([]);
   const [sessionUserId, setSessionUserId] = useState<string | null>(null);
+  const [sessionRole, setSessionRole] = useState<string>('');
+  const [sessionPermissions, setSessionPermissions] = useState<string[]>([]);
   const [sessionPolicy, setSessionPolicy] = useState<ClientSessionPolicy | null>(null);
   const [msg, setMsg] = useState('');
+  const [msgTone, setMsgTone] = useState<'ok' | 'error'>('ok');
+  const showMsg = (text: string, isError = false) => {
+    setMsg(text);
+    setMsgTone(isError ? 'error' : 'ok');
+  };
   const seededDefaultBranchRef = useRef(false);
 
   // Forms
-  const [branchForm, setBranchForm] = useState({ name: '', code: '', address: '', city: '', state: '', closingTime: '00:00' });
   const [deptForm, setDeptForm] = useState({ branchId: '', name: '', type: 'custom', description: '' });
   const [empForm, setEmpForm] = useState({ fullName: '', email: '', phone: '', password: '', role: 'receptionist', branchId: '', departmentId: '' });
   const [expForm, setExpForm] = useState({ branchId: '', category: 'Utilities', description: '', amount: '', paymentMethod: 'cash' });
+  const [editingEmployee, setEditingEmployee] = useState<Record<string, unknown> | null>(null);
+  const [empTransferForm, setEmpTransferForm] = useState<{
+    branchId: string;
+    departmentId: string;
+    role: string;
+    status: string;
+    delegatedBranchIds: string[];
+  }>({ branchId: '', departmentId: '', role: 'waiter', status: 'active', delegatedBranchIds: [] });
 
   const loadAll = useCallback(async () => {
     try {
@@ -113,6 +128,12 @@ export default function ManagerPortalPage() {
         return;
       }
       setSessionUserId(String(authCheck.user.userId || authCheck.user.id || ''));
+      setSessionRole(String(authCheck.user.role || ''));
+      setSessionPermissions(
+        Array.isArray(authCheck.user.permissions)
+          ? authCheck.user.permissions.map((p) => String(p))
+          : []
+      );
       if (authCheck.sessionPolicy) {
         setSessionPolicy(authCheck.sessionPolicy);
       }
@@ -163,7 +184,9 @@ export default function ManagerPortalPage() {
         setOverview(ov);
         if (!seededDefaultBranchRef.current && ov.branches?.[0]) {
           seededDefaultBranchRef.current = true;
-          const bId = ov.branches[0].id;
+          const bId =
+            (ov.branches as Array<{ id: string; status?: string }>).find((b) => (b.status || 'active') !== 'archived')
+              ?.id || ov.branches[0].id;
           setDeptForm((d) => ({ ...d, branchId: d.branchId || bId }));
           setEmpForm((e) => ({
             ...e,
@@ -265,7 +288,12 @@ export default function ManagerPortalPage() {
   }
 
   const business = overview.business as Record<string, unknown>;
-  const branches = (overview.branches || []) as Array<{ id: string; name: string; code: string; city: string; address: string; closing_time: string; is_active: number }>;
+  const branches = (overview.branches || []) as Array<{ id: string; name: string; code: string; city: string; address: string; closing_time: string; is_active: number; status?: string }>;
+  const nonArchivedBranches = branches.filter((b) => (b.status || 'active') !== 'archived');
+  const canManageBranches =
+    sessionRole === 'ceo' ||
+    (sessionRole === 'manager' && sessionPermissions.includes('branches.manage'));
+  const canDelegateBranches = sessionRole === 'ceo' || sessionRole === 'manager';
   const departments = (overview.departments || []) as Array<{ id: string; name: string; type: string; branch_id: string; branch_name: string; is_active: number }>;
   const metrics = overview.metrics as {
     totalRevenue: number;
@@ -427,10 +455,22 @@ export default function ManagerPortalPage() {
             >
               <option value="">All Branches Consolidated ({branches.length})</option>
               {branches.map((b) => (
-                <option key={b.id} value={b.id}>{b.name} ({b.city})</option>
+                <option key={b.id} value={b.id}>
+                  {b.name} ({b.city}){b.status === 'temporarily_closed' ? ' [Closed]' : b.status === 'archived' ? ' [Archived]' : ''}
+                </option>
               ))}
             </select>
-            {msg && <span className="text-xs px-3 py-1 rounded-lg bg-emerald-500/15 text-emerald-400">{msg}</span>}
+            {msg && (
+              <span
+                className={`text-xs px-3 py-1 rounded-lg ${
+                  msgTone === 'error'
+                    ? 'bg-rose-500/15 text-rose-300 border border-rose-500/40'
+                    : 'bg-emerald-500/15 text-emerald-400'
+                }`}
+              >
+                {msg}
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -588,51 +628,18 @@ export default function ManagerPortalPage() {
 
         {/* BRANCHES */}
         {activeTab === 'branches' && (
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 text-xs">
-            <div className="lg:col-span-2 space-y-3">
-              {branches.map((b) => (
-                <div key={b.id} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex items-center justify-between">
-                  <div>
-                    <div className="font-bold text-sm">{b.name} ({b.code})</div>
-                    <div className="text-[var(--text-secondary)]">{b.address}, {b.city}</div>
-                    <div className="text-[11px] text-sky-400">Auto-Close Cutoff: {b.closing_time}</div>
-                  </div>
-                  <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 font-semibold">
-                    {b.is_active ? 'Active' : 'Inactive'}
-                  </span>
-                </div>
-              ))}
-            </div>
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                const res = await fetch('/api/manager/branches', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify(branchForm),
-                });
-                if (res.ok) {
-                  setBranchForm({ name: '', code: '', address: '', city: '', state: '', closingTime: '00:00' });
-                  setMsg('Branch created.');
-                  loadAll();
-                }
-              }}
-              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 h-fit"
-            >
-              <h3 className="text-sm font-semibold">Add New Branch</h3>
-              <input required placeholder="Branch Name" value={branchForm.name} onChange={(e) => setBranchForm((f) => ({ ...f, name: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
-              <input placeholder="Branch Code (e.g. ABJ-02)" value={branchForm.code} onChange={(e) => setBranchForm((f) => ({ ...f, code: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
-              <input required placeholder="Street Address" value={branchForm.address} onChange={(e) => setBranchForm((f) => ({ ...f, address: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
-              <input required placeholder="City" value={branchForm.city} onChange={(e) => setBranchForm((f) => ({ ...f, city: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
-              <div>
-                <label className="block text-[var(--text-secondary)] mb-1">Branch Closing Cutoff</label>
-                <input type="time" value={branchForm.closingTime} onChange={(e) => setBranchForm((f) => ({ ...f, closingTime: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
-              </div>
-              <button type="submit" className="w-full rounded-xl bg-sky-600 text-white py-2 font-semibold">
-                Create Branch
-              </button>
-            </form>
-          </div>
+          <BranchManagementPanel
+            currency={currency}
+            employees={employees.map((e) => ({
+              user_id: String(e.user_id),
+              full_name: String(e.full_name),
+              role: String(e.role),
+              status: String(e.status || 'active'),
+            }))}
+            canManageBranches={canManageBranches}
+            onNavigateTab={setActiveTab}
+            onChanged={loadAll}
+          />
         )}
 
         {/* DEPARTMENTS */}
@@ -670,22 +677,29 @@ export default function ManagerPortalPage() {
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                const res = await fetch('/api/manager/departments', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify(deptForm),
-                });
-                if (res.ok) {
+                try {
+                  const res = await fetch('/api/manager/departments', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(deptForm),
+                  });
+                  const json = await res.json().catch(() => ({}));
+                  if (!res.ok) {
+                    showMsg(json.error || 'Could not create department.', true);
+                    return;
+                  }
                   setDeptForm((d) => ({ ...d, name: '', description: '' }));
-                  setMsg('Department created.');
+                  showMsg('Department created.');
                   loadAll();
+                } catch {
+                  showMsg('Network error while creating department.', true);
                 }
               }}
               className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 h-fit"
             >
               <h3 className="text-sm font-semibold">Create Department</h3>
               <select value={deptForm.branchId} onChange={(e) => setDeptForm((d) => ({ ...d, branchId: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2">
-                {branches.map((b) => (
+                {nonArchivedBranches.map((b) => (
                   <option key={b.id} value={b.id}>{b.name}</option>
                 ))}
               </select>
@@ -758,13 +772,17 @@ export default function ManagerPortalPage() {
                 <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
                   <tr>
                     <th className="py-2 pr-3">Employee</th>
-                    <th className="py-2 pr-3">Role / Dept</th>
+                    <th className="py-2 pr-3">Role / Branch & Dept</th>
                     <th className="py-2 pr-3">Status</th>
                     <th className="py-2">Control</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">
-                  {employees.map((e) => (
+                  {employees.map((e) => {
+                    const delegatedIds = Array.isArray(e.delegatedBranchIds)
+                      ? (e.delegatedBranchIds as string[])
+                      : [];
+                    return (
                     <tr key={String(e.id)}>
                       <td className="py-2 pr-3">
                         <div className="font-semibold">{String(e.full_name)}</div>
@@ -772,7 +790,14 @@ export default function ManagerPortalPage() {
                       </td>
                       <td className="py-2 pr-3">
                         <div className="uppercase font-medium">{String(e.role)}</div>
-                        <div className="text-[11px] text-[var(--text-secondary)]">{String(e.department_name || 'All Departments')}</div>
+                        <div className="text-[11px] text-[var(--text-secondary)]">
+                          {String(e.branch_name || 'Primary Branch')} • {String(e.department_name || 'All Departments')}
+                        </div>
+                        {delegatedIds.length > 0 && (
+                          <div className="text-[10px] text-purple-300 mt-0.5">
+                            +{delegatedIds.length} delegated branch(es)
+                          </div>
+                        )}
                       </td>
                       <td className="py-2 pr-3">
                         <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${e.status === 'active' ? 'bg-emerald-500/15 text-emerald-400' : 'bg-rose-500/15 text-rose-400'}`}>
@@ -781,24 +806,53 @@ export default function ManagerPortalPage() {
                       </td>
                       <td className="py-2">
                         {e.role !== 'ceo' && (
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await fetch('/api/manager/employees', {
-                                method: 'PATCH',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({ id: e.id, status: e.status === 'active' ? 'suspended' : 'active' }),
-                              });
-                              loadAll();
-                            }}
-                            className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)]"
-                          >
-                            {e.status === 'active' ? 'Suspend' : 'Reactivate'}
-                          </button>
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingEmployee(e);
+                                setEmpTransferForm({
+                                  branchId: String(e.branch_id || ''),
+                                  departmentId: String(e.department_id || ''),
+                                  role: String(e.role || 'waiter'),
+                                  status: String(e.status || 'active'),
+                                  delegatedBranchIds: delegatedIds,
+                                });
+                              }}
+                              className="px-2.5 py-1 rounded-lg border border-sky-500/40 text-sky-400 hover:bg-sky-500/15"
+                            >
+                              Transfer / Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  const res = await fetch('/api/manager/employees', {
+                                    method: 'PATCH',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ id: e.id, status: e.status === 'active' ? 'suspended' : 'active' }),
+                                  });
+                                  const json = await res.json().catch(() => ({}));
+                                  if (!res.ok) {
+                                    showMsg(json.error || 'Could not update employee status.', true);
+                                    return;
+                                  }
+                                  showMsg(e.status === 'active' ? 'Employee suspended.' : 'Employee reactivated.');
+                                  loadAll();
+                                } catch {
+                                  showMsg('Network error while updating employee status.', true);
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)]"
+                            >
+                              {e.status === 'active' ? 'Suspend' : 'Reactivate'}
+                            </button>
+                          </div>
                         )}
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -806,16 +860,20 @@ export default function ManagerPortalPage() {
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                const res = await fetch('/api/manager/employees', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ ...empForm, departmentId: empForm.departmentId || null }),
-                });
-                const json = await res.json();
-                setMsg(res.ok ? `Staff account created for ${json.fullName}` : json.error);
-                if (res.ok) {
-                  setEmpForm((f) => ({ ...f, fullName: '', email: '', phone: '', password: '' }));
-                  loadAll();
+                try {
+                  const res = await fetch('/api/manager/employees', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ...empForm, departmentId: empForm.departmentId || null }),
+                  });
+                  const json = await res.json().catch(() => ({}));
+                  showMsg(res.ok ? `Staff account created for ${json.fullName}` : json.error || 'Could not create employee.', !res.ok);
+                  if (res.ok) {
+                    setEmpForm((f) => ({ ...f, fullName: '', email: '', phone: '', password: '' }));
+                    loadAll();
+                  }
+                } catch {
+                  showMsg('Network error while creating employee account.', true);
                 }
               }}
               className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 h-fit"
@@ -839,22 +897,208 @@ export default function ManagerPortalPage() {
                 <option value="branch_manager">Branch Manager</option>
                 <option value="manager">General Manager</option>
               </select>
-              <select value={empForm.branchId} onChange={(e) => setEmpForm((f) => ({ ...f, branchId: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2">
-                {branches.map((b) => (
+              <select
+                value={empForm.branchId}
+                onChange={(e) => {
+                  const nextBranchId = e.target.value;
+                  setEmpForm((f) => ({
+                    ...f,
+                    branchId: nextBranchId,
+                    departmentId:
+                      departments.some((d) => d.id === f.departmentId && d.branch_id === nextBranchId)
+                        ? f.departmentId
+                        : '',
+                  }));
+                }}
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+              >
+                {nonArchivedBranches.map((b) => (
                   <option key={b.id} value={b.id}>{b.name}</option>
                 ))}
               </select>
               <select value={empForm.departmentId} onChange={(e) => setEmpForm((f) => ({ ...f, departmentId: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2">
                 <option value="">All Departments (Management)</option>
-                {departments.map((d) => (
-                  <option key={d.id} value={d.id}>{d.name} ({d.branch_name})</option>
-                ))}
+                {departments
+                  .filter((d) => !empForm.branchId || d.branch_id === empForm.branchId)
+                  .map((d) => (
+                    <option key={d.id} value={d.id}>{d.name} ({d.branch_name})</option>
+                  ))}
               </select>
               <button type="submit" className="w-full rounded-xl bg-emerald-600 text-white py-2 font-semibold">
                 Create Employee Account
               </button>
             </form>
             </div>
+
+            {/* EMPLOYEE BRANCH TRANSFER & DELEGATION MODAL */}
+            {editingEmployee && (
+              <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 overflow-y-auto">
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    try {
+                      const res = await fetch('/api/manager/employees', {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          id: editingEmployee.id,
+                          branchId: empTransferForm.branchId,
+                          departmentId: empTransferForm.departmentId || null,
+                          role: empTransferForm.role,
+                          status: empTransferForm.status,
+                          ...(canDelegateBranches ? { delegatedBranchIds: empTransferForm.delegatedBranchIds } : {}),
+                        }),
+                      });
+                      const json = await res.json().catch(() => ({}));
+                      showMsg(
+                        res.ok
+                          ? `Updated branch assignment for ${String(editingEmployee.full_name)}. Active sessions rotated cleanly.`
+                          : json.error || 'Could not update employee assignment.',
+                        !res.ok
+                      );
+                      if (res.ok) {
+                        setEditingEmployee(null);
+                        loadAll();
+                      }
+                    } catch {
+                      showMsg('Network error while updating employee assignment.', true);
+                    }
+                  }}
+                  className="w-full max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 space-y-4 max-h-[90vh] overflow-y-auto"
+                >
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-bold">
+                      Edit / Transfer Staff — {String(editingEmployee.full_name)}
+                    </h3>
+                    <button type="button" onClick={() => setEditingEmployee(null)} className="text-[var(--text-secondary)]">
+                      Close
+                    </button>
+                  </div>
+                  <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-[11px] text-sky-200">
+                    Transferring an employee&apos;s primary branch or multi-branch delegations updates their access scope immediately and rotates active sessions for security.
+                  </div>
+                  <div className="space-y-3">
+                    <div>
+                      <label className="block text-[11px] text-[var(--text-secondary)] mb-1">Primary Branch</label>
+                      <select
+                        value={empTransferForm.branchId}
+                        onChange={(e) => {
+                          const nextBr = e.target.value;
+                          setEmpTransferForm((f) => ({
+                            ...f,
+                            branchId: nextBr,
+                            departmentId: departments.some((d) => d.id === f.departmentId && d.branch_id === nextBr)
+                              ? f.departmentId
+                              : '',
+                            delegatedBranchIds: f.delegatedBranchIds.filter((id) => id !== nextBr),
+                          }));
+                        }}
+                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                      >
+                        {nonArchivedBranches.map((b) => (
+                          <option key={b.id} value={b.id}>{b.name} ({b.city})</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-[var(--text-secondary)] mb-1">Department</label>
+                      <select
+                        value={empTransferForm.departmentId}
+                        onChange={(e) => setEmpTransferForm((f) => ({ ...f, departmentId: e.target.value }))}
+                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                      >
+                        <option value="">All Departments in Branch (Management / Floating)</option>
+                        {departments
+                          .filter((d) => !empTransferForm.branchId || d.branch_id === empTransferForm.branchId)
+                          .map((d) => (
+                            <option key={d.id} value={d.id}>{d.name}</option>
+                          ))}
+                      </select>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] text-[var(--text-secondary)] mb-1">Role</label>
+                        <select
+                          value={empTransferForm.role}
+                          onChange={(e) => setEmpTransferForm((f) => ({ ...f, role: e.target.value }))}
+                          className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                        >
+                          <option value="receptionist">Receptionist</option>
+                          <option value="kitchen">Kitchen Staff</option>
+                          <option value="bar">Bar Attendant</option>
+                          <option value="waiter">Waiter / Waitress</option>
+                          <option value="cashier">Cashier</option>
+                          <option value="housekeeping">Housekeeping</option>
+                          <option value="storekeeper">Storekeeper</option>
+                          <option value="inventory_officer">Inventory Officer</option>
+                          <option value="accountant">Accountant</option>
+                          <option value="security">Security</option>
+                          <option value="supervisor">Supervisor</option>
+                          <option value="branch_manager">Branch Manager</option>
+                          <option value="manager">General Manager</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-[var(--text-secondary)] mb-1">Account Status</label>
+                        <select
+                          value={empTransferForm.status}
+                          onChange={(e) => setEmpTransferForm((f) => ({ ...f, status: e.target.value }))}
+                          className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                        >
+                          <option value="active">Active</option>
+                          <option value="suspended">Suspended</option>
+                          <option value="archived">Archived</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    {canDelegateBranches && (
+                      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3 space-y-2">
+                        <div className="font-semibold text-[11px]">
+                          Additional Delegated Branches (Multi-Branch Access)
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-36 overflow-y-auto">
+                          {nonArchivedBranches
+                            .filter((b) => b.id !== empTransferForm.branchId)
+                            .map((b) => {
+                              const checked = empTransferForm.delegatedBranchIds.includes(b.id);
+                              return (
+                                <label key={b.id} className="inline-flex items-center gap-2 cursor-pointer text-[11px]">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(e) => {
+                                      setEmpTransferForm((f) => ({
+                                        ...f,
+                                        delegatedBranchIds: e.target.checked
+                                          ? [...f.delegatedBranchIds, b.id]
+                                          : f.delegatedBranchIds.filter((id) => id !== b.id),
+                                      }));
+                                    }}
+                                  />
+                                  <span className="truncate">{b.name}</span>
+                                </label>
+                              );
+                            })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditingEmployee(null)}
+                      className="px-4 py-2 rounded-xl border border-[var(--border-subtle)]"
+                    >
+                      Cancel
+                    </button>
+                    <button type="submit" className="px-4 py-2 rounded-xl bg-sky-600 text-white font-semibold">
+                      Save Changes
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
           </div>
         )}
 
@@ -1011,15 +1255,22 @@ export default function ManagerPortalPage() {
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                const res = await fetch('/api/manager/expenses', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ ...expForm, amount: Number(expForm.amount) }),
-                });
-                if (res.ok) {
+                try {
+                  const res = await fetch('/api/manager/expenses', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ...expForm, amount: Number(expForm.amount) }),
+                  });
+                  const json = await res.json().catch(() => ({}));
+                  if (!res.ok) {
+                    showMsg(json.error || 'Could not record operating expense.', true);
+                    return;
+                  }
                   setExpForm((f) => ({ ...f, description: '', amount: '' }));
-                  setMsg('Operating expense recorded.');
+                  showMsg('Operating expense recorded.');
                   loadAll();
+                } catch {
+                  showMsg('Network error while recording operating expense.', true);
                 }
               }}
               className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 h-fit"

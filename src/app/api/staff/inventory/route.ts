@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTransaction } from '@/lib/db/client';
 import {
+  assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
   assertSameBusinessOrAlert,
   hasPermission,
@@ -9,6 +10,7 @@ import {
   requireTenantStaffSession,
 } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
+import { assertBranchOperational } from '@/lib/domain/branches';
 import { MovementType, recordStockMovement } from '@/lib/domain/inventory';
 import { createLossPreventionAlert } from '@/lib/domain/loss-prevention';
 import { getOrCreateOpenShift } from '@/lib/domain/shifts';
@@ -29,6 +31,13 @@ export async function GET(req: NextRequest) {
     await assertDepartmentAccessOrAlert(session, departmentId, 'view department inventory');
 
     const db = await getDb();
+    const deptRow = (await db
+      .prepare(`SELECT id, branch_id FROM departments WHERE id = ? AND business_id = ?`)
+      .get(departmentId, session.businessId)) as { id: string; branch_id: string } | undefined;
+    if (!deptRow) {
+      return NextResponse.json({ error: 'Department not found' }, { status: 404 });
+    }
+    await assertBranchAccessOrAlert(session, deptRow.branch_id, 'view department inventory', { tx: db });
     const products = await db
       .prepare(
         `SELECT * FROM products WHERE business_id = ? AND department_id = ? AND is_active = 1 ORDER BY name ASC`
@@ -71,6 +80,10 @@ export async function POST(req: NextRequest) {
     }
 
     await assertSameBusinessOrAlert(session, product.business_id, 'staff inventory movement');
+    await assertBranchAccessOrAlert(session, product.branch_id, 'staff inventory movement', { tx: db });
+    await assertBranchOperational(db, session.businessId, product.branch_id, 'staff inventory movement', {
+      allowTemporarilyClosed: true,
+    });
     await assertDepartmentAccessOrAlert(session, product.department_id, 'staff inventory movement');
 
     if (body.action === 'toggle_availability') {

@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTransaction } from '@/lib/db/client';
-import { requireManagementSession, requireSession } from '@/lib/auth/session';
+import {
+  assertBranchAccessOrAlert,
+  buildSqlBranchFilter,
+  requireManagementSession,
+  requireSession,
+  resolveScopedBranchFilter,
+} from '@/lib/auth/session';
 import { reviewApprovalRequest } from '@/lib/domain/approvals';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
@@ -14,11 +20,13 @@ export async function GET(req: NextRequest) {
     const status = searchParams.get('status') || null;
 
     const db = await getDb();
+    const scope = await resolveScopedBranchFilter(session, branchId, 'view approval requests', { tx: db });
+    const fAr = buildSqlBranchFilter('ar.branch_id', scope);
     const conditions = ['ar.business_id = ?'];
     const args: string[] = [session.businessId];
-    if (branchId) {
-      conditions.push('ar.branch_id = ?');
-      args.push(branchId);
+    if (fAr.clause) {
+      conditions.push(fAr.clause.replace(/^\s*AND\s+/, ''));
+      args.push(...fAr.args);
     }
     if (status) {
       conditions.push('ar.status = ?');
@@ -50,6 +58,12 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
+    const existingReq = (await db
+      .prepare(`SELECT id, branch_id FROM approval_requests WHERE id = ? AND business_id = ?`)
+      .get(String(body.requestId || ''), session.businessId)) as { id: string; branch_id: string } | undefined;
+    if (existingReq) {
+      await assertBranchAccessOrAlert(session, existingReq.branch_id, 'review approval request', { tx: db });
+    }
 
     const result = await withTransaction((tx) =>
       reviewApprovalRequest(tx, {

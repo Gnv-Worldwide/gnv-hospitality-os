@@ -1,13 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTenantTransaction } from '@/lib/db/client';
 import {
+  assertBranchAccessOrAlert,
   assertSameBusinessOrAlert,
   hasPermission,
   requireAccountantSession,
   requirePermission,
   requireSession,
 } from '@/lib/auth/session';
-import { isCentralAccountingAuthority, PERMISSIONS } from '@/lib/auth/permissions';
+import { PERMISSIONS } from '@/lib/auth/permissions';
 import { applyPaymentToFolio } from '@/lib/domain/folios';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
@@ -32,15 +33,10 @@ export async function POST(
       return NextResponse.json({ error: 'Customer folio not found' }, { status: 404 });
     }
     await assertSameBusinessOrAlert(session, folio.business_id, 'collect folio payment');
-
-    if (!isCentralAccountingAuthority(session)) {
-      if (!session.branchId || session.branchId !== String(folio.branch_id)) {
-        return NextResponse.json(
-          { error: 'Cross-branch folio settlement is prohibited for branch-scoped roles.' },
-          { status: 403 }
-        );
-      }
-    }
+    await assertBranchAccessOrAlert(session, String(folio.branch_id), 'collect folio payment', {
+      allowCentralAccounting: true,
+      tx: db,
+    });
 
     const body = await req.json();
     const isDiscountAuth = hasPermission(session, PERMISSIONS.POS_DISCOUNT_APPLY);

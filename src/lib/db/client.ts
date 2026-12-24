@@ -206,7 +206,19 @@ const globalForDb = globalThis as unknown as {
   __hospitalitySqlite?: NodeDatabaseSync;
   __hospitalitySqlitePath?: string;
   __hospitalitySqliteTxQueue?: Promise<unknown>;
+  __hospitalitySqliteInTx?: boolean;
+  __hospitalitySqlitePostRollback?: Array<(db: DbClient) => Promise<void>>;
 };
+
+export function deferSqlitePostRollbackTask(task: (db: DbClient) => Promise<void>): boolean {
+  if (!useSqlite() || !globalForDb.__hospitalitySqliteInTx) {
+    return false;
+  }
+  const list = globalForDb.__hospitalitySqlitePostRollback ?? [];
+  list.push(task);
+  globalForDb.__hospitalitySqlitePostRollback = list;
+  return true;
+}
 
 function useSqlite(): boolean {
   loadDotEnvIfNeeded();
@@ -275,10 +287,19 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
   ensureColumnSqlite(database, 'businesses', 'owner_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
   ensureColumnSqlite(database, 'businesses', 'owner_email_canonical', "TEXT NOT NULL DEFAULT ''");
   ensureColumnSqlite(database, 'businesses', 'owner_phone_normalized', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'branches', 'email', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'branches', 'description', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'branches', 'operating_hours', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'branches', 'manager_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'branches', 'settings_json', "TEXT NOT NULL DEFAULT '{}'");
   ensureColumnSqlite(database, 'branches', 'status', "TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'temporarily_closed', 'archived'))");
   ensureColumnSqlite(database, 'branches', 'closed_reason', "TEXT NOT NULL DEFAULT ''");
   ensureColumnSqlite(database, 'branches', 'closed_at', 'TEXT');
+  ensureColumnSqlite(database, 'branches', 'reopened_at', 'TEXT');
+  ensureColumnSqlite(database, 'branches', 'reopened_by_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'branches', 'archive_reason', "TEXT NOT NULL DEFAULT ''");
   ensureColumnSqlite(database, 'branches', 'archived_at', 'TEXT');
+  ensureColumnSqlite(database, 'branches', 'archived_by_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
   ensureColumnSqlite(database, 'branches', 'closed_by_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
   ensureColumnSqlite(database, 'branches', 'updated_at', "TEXT NOT NULL DEFAULT ''");
   ensureColumnSqlite(database, 'departments', 'status', "TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'inactive', 'archived'))");
@@ -569,6 +590,8 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
   database.exec(`
     CREATE INDEX IF NOT EXISTS idx_businesses_owner_user ON businesses(owner_user_id) WHERE owner_user_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_branches_biz_active_count ON branches(business_id) WHERE status = 'active';
+    CREATE INDEX IF NOT EXISTS idx_branches_biz_occupied_slots ON branches(business_id) WHERE status IN ('active', 'temporarily_closed');
+    CREATE INDEX IF NOT EXISTS idx_branches_manager_user ON branches(manager_user_id) WHERE manager_user_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_departments_biz_active ON departments(business_id, branch_id) WHERE status = 'active';
     CREATE INDEX IF NOT EXISTS idx_employees_biz_status_role ON employees(business_id, status, role) WHERE status = 'active';
     CREATE INDEX IF NOT EXISTS idx_audit_logs_biz_action_created ON audit_logs(business_id, action, created_at DESC);
@@ -1263,16 +1286,30 @@ export async function withTransaction<T>(fn: (tx: DbClient) => Promise<T>): Prom
     const runTx = prev.then(async () => {
       const raw = getSqliteInstance();
       const txClient = createSqliteClient(raw);
+      globalForDb.__hospitalitySqliteInTx = true;
+      globalForDb.__hospitalitySqlitePostRollback = [];
       raw.exec('BEGIN IMMEDIATE');
       try {
         const result = await fn(txClient);
         raw.exec('COMMIT');
+        globalForDb.__hospitalitySqliteInTx = false;
+        globalForDb.__hospitalitySqlitePostRollback = [];
         return result;
       } catch (err) {
         try {
           raw.exec('ROLLBACK');
         } catch {
           // ignore rollback error if transaction wasn't open
+        }
+        globalForDb.__hospitalitySqliteInTx = false;
+        const postRollback = globalForDb.__hospitalitySqlitePostRollback ?? [];
+        globalForDb.__hospitalitySqlitePostRollback = [];
+        for (const task of postRollback) {
+          try {
+            await task(txClient);
+          } catch {
+            // do not mask original transaction error
+          }
         }
         throw err;
       }

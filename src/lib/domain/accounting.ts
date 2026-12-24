@@ -67,13 +67,49 @@ export interface FinancialDashboardMetrics {
   paymentReconciliation: Array<{ method: string; total: number }>;
 }
 
+export type AccountingBranchScope =
+  | string
+  | { allBranches: boolean; branchIds: string[] }
+  | null
+  | undefined;
+
+function buildBranchClause(
+  columnExpr: string,
+  scope: AccountingBranchScope
+): { clause: string; args: string[] } {
+  if (!scope) {
+    return { clause: '', args: [] };
+  }
+  const branchIds = typeof scope === 'string' ? [scope] : scope.allBranches ? null : scope.branchIds;
+  if (branchIds === null) {
+    return { clause: '', args: [] };
+  }
+  if (branchIds.length === 0) {
+    return { clause: ' AND 1 = 0', args: [] };
+  }
+  if (branchIds.length === 1) {
+    return { clause: ` AND ${columnExpr} = ?`, args: [branchIds[0]] };
+  }
+  return {
+    clause: ` AND ${columnExpr} IN (${branchIds.map(() => '?').join(', ')})`,
+    args: branchIds,
+  };
+}
+
 export async function computeExecutiveMetrics(
   db: DbClient,
   businessId: string,
-  branchId?: string | null
+  branchScope?: AccountingBranchScope
 ): Promise<FinancialDashboardMetrics> {
-  const branchFilter = branchId ? ` AND branch_id = ?` : '';
-  const baseArgs = branchId ? [businessId, branchId] : [businessId];
+  const plainFilter = buildBranchClause('branch_id', branchScope);
+  const oFilter = buildBranchClause('o.branch_id', branchScope);
+  const dFilter = buildBranchClause('d.branch_id', branchScope);
+  const bFilter = buildBranchClause('b.id', branchScope);
+  const pFilter = buildBranchClause('p.branch_id', branchScope);
+  const dqFilter = buildBranchClause('dq.branch_id', branchScope);
+  const lpaFilter = buildBranchClause('lpa.branch_id', branchScope);
+  const eFilter = buildBranchClause('e.branch_id', branchScope);
+  const baseArgs = [businessId, ...plainFilter.args];
   const now = new Date();
   const quarterMonth = Math.floor(now.getUTCMonth() / 3) * 3;
   const quarterStartIso = new Date(Date.UTC(now.getUTCFullYear(), quarterMonth, 1)).toISOString();
@@ -114,26 +150,26 @@ export async function computeExecutiveMetrics(
            COALESCE(SUM(CASE WHEN reservation_id IS NOT NULL AND payment_type IN ('payment', 'deposit') THEN amount ELSE 0 END), 0) AS accom_rev,
            COALESCE(SUM(CASE WHEN order_id IS NOT NULL AND payment_type IN ('payment', 'deposit') THEN amount ELSE 0 END), 0) AS order_rev
          FROM payments
-         WHERE business_id = ? AND status = 'completed' ${branchFilter}`
+         WHERE business_id = ? AND status = 'completed' ${plainFilter.clause}`
       )
       .get(...baseArgs) as Promise<Record<string, number>>,
     db
       .prepare(
         `SELECT COALESCE(SUM(CASE WHEN payment_type IN ('payment', 'deposit') THEN amount ELSE -ABS(amount) END), 0) AS quarter_rev
          FROM payments
-         WHERE business_id = ? AND status = 'completed' AND created_at >= ? ${branchFilter}`
+         WHERE business_id = ? AND status = 'completed' AND created_at >= ? ${plainFilter.clause}`
       )
-      .get(businessId, quarterStartIso, ...(branchId ? [branchId] : [])) as Promise<{ quarter_rev: number }>,
+      .get(businessId, quarterStartIso, ...plainFilter.args) as Promise<{ quarter_rev: number }>,
     db
       .prepare(
         `SELECT COALESCE(SUM(tax_amount), 0) AS tax_total, COALESCE(SUM(discount_amount), 0) AS disc_total
-         FROM orders WHERE business_id = ? AND status NOT IN ('cancelled', 'rejected') ${branchFilter}`
+         FROM orders WHERE business_id = ? AND status NOT IN ('cancelled', 'rejected') ${plainFilter.clause}`
       )
       .get(...baseArgs) as Promise<{ tax_total: number; disc_total: number }>,
     db
       .prepare(
         `SELECT COALESCE(SUM(delivery_fee), 0) AS deliv_rev
-         FROM deliveries WHERE business_id = ? AND status NOT IN ('cancelled', 'failed') ${branchFilter}`
+         FROM deliveries WHERE business_id = ? AND status NOT IN ('cancelled', 'failed') ${plainFilter.clause}`
       )
       .get(...baseArgs) as Promise<{ deliv_rev: number }>,
     db
@@ -141,31 +177,31 @@ export async function computeExecutiveMetrics(
         `SELECT COALESCE(SUM(oi.line_cost), 0) AS total_cogs
          FROM order_items oi
          JOIN orders o ON o.id = oi.order_id
-         WHERE o.business_id = ? AND o.status != 'cancelled' ${branchId ? 'AND o.branch_id = ?' : ''}`
+         WHERE o.business_id = ? AND o.status != 'cancelled' ${oFilter.clause}`
       )
-      .get(...baseArgs) as Promise<{ total_cogs: number }>,
+      .get(businessId, ...oFilter.args) as Promise<{ total_cogs: number }>,
     db
       .prepare(
         `SELECT COALESCE(SUM(amount), 0) AS total_exp, COUNT(*) AS exp_count
-         FROM expenses WHERE business_id = ? AND COALESCE(status, 'approved') = 'approved' ${branchFilter}`
+         FROM expenses WHERE business_id = ? AND COALESCE(status, 'approved') = 'approved' ${plainFilter.clause}`
       )
       .get(...baseArgs) as Promise<{ total_exp: number; exp_count: number }>,
     db
       .prepare(
         `SELECT COALESCE(SUM(current_qty * purchase_price), 0) AS inv_val
-         FROM products WHERE business_id = ? AND is_active = 1 ${branchFilter}`
+         FROM products WHERE business_id = ? AND is_active = 1 ${plainFilter.clause}`
       )
       .get(...baseArgs) as Promise<{ inv_val: number }>,
     db
       .prepare(
         `SELECT COALESCE(SUM(CASE WHEN total_amount > amount_paid THEN total_amount - amount_paid ELSE 0 END), 0) AS out_orders
-         FROM orders WHERE business_id = ? AND status != 'cancelled' ${branchFilter}`
+         FROM orders WHERE business_id = ? AND status != 'cancelled' ${plainFilter.clause}`
       )
       .get(...baseArgs) as Promise<{ out_orders: number }>,
     db
       .prepare(
         `SELECT COALESCE(SUM(balance_due), 0) AS out_res
-         FROM reservations WHERE business_id = ? AND status != 'cancelled' ${branchFilter}`
+         FROM reservations WHERE business_id = ? AND status != 'cancelled' ${plainFilter.clause}`
       )
       .get(...baseArgs) as Promise<{ out_res: number }>,
     db
@@ -175,7 +211,7 @@ export async function computeExecutiveMetrics(
            COALESCE(SUM(CASE WHEN movement_type = 'expired' THEN ABS(quantity_delta) * unit_cost ELSE 0 END), 0) AS expired_val,
            COALESCE(SUM(CASE WHEN movement_type = 'wastage' THEN ABS(quantity_delta) * unit_cost ELSE 0 END), 0) AS wastage_val,
            COALESCE(SUM(CASE WHEN movement_type = 'returned' THEN ABS(quantity_delta) * unit_cost ELSE 0 END), 0) AS returned_val
-         FROM stock_movements WHERE business_id = ? ${branchFilter}`
+         FROM stock_movements WHERE business_id = ? ${plainFilter.clause}`
       )
       .get(...baseArgs) as Promise<{ damaged_val: number; expired_val: number; wastage_val: number; returned_val: number }>,
     db
@@ -186,7 +222,7 @@ export async function computeExecutiveMetrics(
            SUM(CASE WHEN status = 'reserved' THEN 1 ELSE 0 END) AS reserved,
            SUM(CASE WHEN status = 'available' THEN 1 ELSE 0 END) AS available,
            SUM(CASE WHEN status = 'maintenance' THEN 1 ELSE 0 END) AS maintenance
-         FROM rooms WHERE business_id = ? AND is_active = 1 ${branchFilter}`
+         FROM rooms WHERE business_id = ? AND is_active = 1 ${plainFilter.clause}`
       )
       .get(...baseArgs) as Promise<Record<string, number>>,
     db
@@ -195,22 +231,22 @@ export async function computeExecutiveMetrics(
                 COALESCE(SUM(CASE WHEN p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE -ABS(p.amount) END), 0) AS total
          FROM departments d
          LEFT JOIN payments p ON p.department_id = d.id AND p.status = 'completed'
-         WHERE d.business_id = ? AND d.is_active = 1 ${branchId ? 'AND d.branch_id = ?' : ''}
+         WHERE d.business_id = ? AND d.is_active = 1 ${dFilter.clause}
          GROUP BY d.id, d.name, d.type
          ORDER BY total DESC`
       )
-      .all(...baseArgs) as Promise<Array<{ departmentId: string; departmentName: string; departmentType: string; total: number }>>,
+      .all(businessId, ...dFilter.args) as Promise<Array<{ departmentId: string; departmentName: string; departmentType: string; total: number }>>,
     db
       .prepare(
         `SELECT b.id AS "branchId", b.name AS "branchName",
                 COALESCE(SUM(CASE WHEN p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE -ABS(p.amount) END), 0) AS total
          FROM branches b
          LEFT JOIN payments p ON p.branch_id = b.id AND p.status = 'completed'
-         WHERE b.business_id = ? AND b.is_active = 1
+         WHERE b.business_id = ? AND COALESCE(b.status, 'active') != 'archived' ${bFilter.clause}
          GROUP BY b.id, b.name
          ORDER BY total DESC`
       )
-      .all(businessId) as Promise<Array<{ branchId: string; branchName: string; total: number }>>,
+      .all(businessId, ...bFilter.args) as Promise<Array<{ branchId: string; branchName: string; total: number }>>,
     db
       .prepare(
         `SELECT b.id AS "branchId", b.name AS "branchName", b.city AS city,
@@ -221,10 +257,10 @@ export async function computeExecutiveMetrics(
                 (SELECT COUNT(*) FROM rooms rm WHERE rm.branch_id = b.id AND rm.is_active = 1) AS "roomsCount",
                 (SELECT COUNT(*) FROM loss_prevention_alerts lpa WHERE lpa.branch_id = b.id AND lpa.investigation_status IN ('open', 'investigating')) AS "openAlertsCount"
          FROM branches b
-         WHERE b.business_id = ? AND b.is_active = 1
+         WHERE b.business_id = ? AND COALESCE(b.status, 'active') != 'archived' ${bFilter.clause}
          ORDER BY b.is_primary DESC, b.name ASC`
       )
-      .all(businessId) as Promise<
+      .all(businessId, ...bFilter.args) as Promise<
       Array<{
         branchId: string;
         branchName: string;
@@ -242,30 +278,37 @@ export async function computeExecutiveMetrics(
                 COALESCE(d.name, 'Management') AS "departmentName",
                 br.name AS "branchName",
                 (SELECT COALESCE(SUM(CASE WHEN p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE 0 END), 0)
-                 FROM payments p WHERE p.recorded_by_user_id = u.id AND p.business_id = e.business_id AND p.status = 'completed' ${branchId ? 'AND p.branch_id = ?' : ''}) AS total,
+                 FROM payments p WHERE p.recorded_by_user_id = u.id AND p.business_id = e.business_id AND p.status = 'completed' ${pFilter.clause}) AS total,
                 (SELECT COUNT(*)
-                 FROM payments p WHERE p.recorded_by_user_id = u.id AND p.business_id = e.business_id AND p.status = 'completed' ${branchId ? 'AND p.branch_id = ?' : ''}) AS "txCount",
-                ((SELECT COUNT(*) FROM orders o WHERE o.created_by_user_id = u.id AND o.business_id = e.business_id ${branchId ? 'AND o.branch_id = ?' : ''}) +
-                 (SELECT COUNT(*) FROM department_orders dq WHERE dq.handled_by_user_id = u.id AND dq.business_id = e.business_id ${branchId ? 'AND dq.branch_id = ?' : ''})) AS "ordersProcessed",
+                 FROM payments p WHERE p.recorded_by_user_id = u.id AND p.business_id = e.business_id AND p.status = 'completed' ${pFilter.clause}) AS "txCount",
+                ((SELECT COUNT(*) FROM orders o WHERE o.created_by_user_id = u.id AND o.business_id = e.business_id ${oFilter.clause}) +
+                 (SELECT COUNT(*) FROM department_orders dq WHERE dq.handled_by_user_id = u.id AND dq.business_id = e.business_id ${dqFilter.clause})) AS "ordersProcessed",
                 (SELECT COUNT(*)
-                 FROM payments p WHERE p.recorded_by_user_id = u.id AND p.business_id = e.business_id AND p.payment_type IN ('refund', 'reversal') ${branchId ? 'AND p.branch_id = ?' : ''}) AS "refundsCount",
+                 FROM payments p WHERE p.recorded_by_user_id = u.id AND p.business_id = e.business_id AND p.payment_type IN ('refund', 'reversal') ${pFilter.clause}) AS "refundsCount",
                 (SELECT COALESCE(SUM(ABS(p.amount)), 0)
-                 FROM payments p WHERE p.recorded_by_user_id = u.id AND p.business_id = e.business_id AND p.payment_type IN ('refund', 'reversal') ${branchId ? 'AND p.branch_id = ?' : ''}) AS "refundsTotal",
+                 FROM payments p WHERE p.recorded_by_user_id = u.id AND p.business_id = e.business_id AND p.payment_type IN ('refund', 'reversal') ${pFilter.clause}) AS "refundsTotal",
                 (SELECT COUNT(*)
-                 FROM loss_prevention_alerts lpa WHERE lpa.employee_user_id = u.id AND lpa.business_id = e.business_id ${branchId ? 'AND lpa.branch_id = ?' : ''}) AS "discrepanciesCount",
+                 FROM loss_prevention_alerts lpa WHERE lpa.employee_user_id = u.id AND lpa.business_id = e.business_id ${lpaFilter.clause}) AS "discrepanciesCount",
                 (SELECT COALESCE(SUM(ABS(lpa.difference)), 0)
-                 FROM loss_prevention_alerts lpa WHERE lpa.employee_user_id = u.id AND lpa.business_id = e.business_id ${branchId ? 'AND lpa.branch_id = ?' : ''}) AS "discrepanciesValue"
+                 FROM loss_prevention_alerts lpa WHERE lpa.employee_user_id = u.id AND lpa.business_id = e.business_id ${lpaFilter.clause}) AS "discrepanciesValue"
          FROM employees e
          JOIN users u ON u.id = e.user_id
          JOIN branches br ON br.id = e.branch_id
          LEFT JOIN departments d ON d.id = e.department_id
-         WHERE e.business_id = ? ${branchId ? 'AND e.branch_id = ?' : ''}
+         WHERE e.business_id = ? ${eFilter.clause}
          ORDER BY total DESC, "ordersProcessed" DESC`
       )
       .all(
-        ...(branchId
-          ? [branchId, branchId, branchId, branchId, branchId, branchId, branchId, branchId, businessId, branchId]
-          : [businessId])
+        ...pFilter.args,
+        ...pFilter.args,
+        ...oFilter.args,
+        ...dqFilter.args,
+        ...pFilter.args,
+        ...pFilter.args,
+        ...lpaFilter.args,
+        ...lpaFilter.args,
+        businessId,
+        ...eFilter.args
       ) as Promise<
       Array<{
         userId: string;
@@ -286,7 +329,7 @@ export async function computeExecutiveMetrics(
       .prepare(
         `SELECT payment_method AS method,
                 COALESCE(SUM(CASE WHEN payment_type IN ('payment', 'deposit') THEN amount ELSE -ABS(amount) END), 0) AS total
-         FROM payments WHERE business_id = ? AND status = 'completed' ${branchFilter}
+         FROM payments WHERE business_id = ? AND status = 'completed' ${plainFilter.clause}
          GROUP BY payment_method`
       )
       .all(...baseArgs) as Promise<Array<{ method: string; total: number }>>,

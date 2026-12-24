@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
-import { requirePermission, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
+import {
+  assertBranchAccessOrAlert,
+  assertDepartmentAccessOrAlert,
+  requirePermission,
+  requireSession,
+  requireTenantStaffSession,
+} from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { evaluateMenuForBusiness, setProductLiveAvailability } from '@/lib/menu/scheduler';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
@@ -21,6 +27,13 @@ export async function GET(req: NextRequest) {
       branchId,
       includeUnavailable: true,
     });
+
+    if (branchId) {
+      await assertBranchAccessOrAlert(session, branchId, 'view staff branch menu', { tx: db });
+    }
+    if (departmentId) {
+      await assertDepartmentAccessOrAlert(session, departmentId, 'view staff department menu');
+    }
 
     const filtered = departmentId
       ? evaluated.allEvaluatedItems.filter((item) => String((item as Record<string, unknown>).department_id) === departmentId)
@@ -45,6 +58,16 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
+    const prod = (await db
+      .prepare(`SELECT id, branch_id, department_id FROM products WHERE id = ? AND business_id = ?`)
+      .get(String(body.productId || ''), session.businessId)) as
+      | { id: string; branch_id: string; department_id: string }
+      | undefined;
+    if (!prod) {
+      return NextResponse.json({ error: 'Product not found' }, { status: 404 });
+    }
+    await assertBranchAccessOrAlert(session, prod.branch_id, 'update staff menu item availability', { tx: db });
+    await assertDepartmentAccessOrAlert(session, prod.department_id, 'update staff menu item availability');
     const res = await setProductLiveAvailability(db, {
       businessId: session.businessId,
       productId: String(body.productId || ''),

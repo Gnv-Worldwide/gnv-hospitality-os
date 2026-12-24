@@ -2,8 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTenantTransaction } from '@/lib/db/client';
 import {
   assertSameBusinessOrAlert,
+  buildSqlBranchFilter,
   requireAccountantSession,
   requireSession,
+  resolveScopedBranchFilter,
 } from '@/lib/auth/session';
 import { isCentralAccountingAuthority } from '@/lib/auth/permissions';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
@@ -30,45 +32,16 @@ export async function GET(req: NextRequest) {
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
 
-    if (!centralAccess) {
-      if (!session.branchId) {
-        return NextResponse.json(
-          { error: 'Assigned branch is required to access branch financial records.' },
-          { status: 403 }
-        );
-      }
-      if (requestedBranchId && requestedBranchId !== session.branchId) {
-        const foreignBranch = (await db
-          .prepare(`SELECT id, business_id FROM branches WHERE id = ?`)
-          .get(requestedBranchId)) as { id: string; business_id: string } | undefined;
-        if (foreignBranch && foreignBranch.business_id !== session.businessId) {
-          await assertSameBusinessOrAlert(
-            session,
-            String(foreignBranch.business_id),
-            'view cross-business accountant dashboard'
-          );
-        }
-        return NextResponse.json(
-          { error: 'Cross-branch financial access is prohibited for branch-scoped roles.' },
-          { status: 403 }
-        );
-      }
-    } else if (requestedBranchId) {
-      const targetBranch = (await db
-        .prepare(`SELECT id, business_id FROM branches WHERE id = ?`)
-        .get(requestedBranchId)) as { id: string; business_id: string } | undefined;
-      if (!targetBranch) {
-        return NextResponse.json({ error: 'Branch not found' }, { status: 404 });
-      }
-      await assertSameBusinessOrAlert(
-        session,
-        String(targetBranch.business_id),
-        'view accountant dashboard branch'
-      );
-    }
-
-    const effectiveBranchId = centralAccess ? requestedBranchId : session.branchId;
+    const scope = await resolveScopedBranchFilter(
+      session,
+      requestedBranchId,
+      'view accountant dashboard',
+      { allowCentralAccounting: centralAccess, tx: db }
+    );
+    const singleBranchId =
+      requestedBranchId || (!scope.allBranches && scope.branchIds.length === 1 ? scope.branchIds[0] : null);
     let effectiveDepartmentId = requestedDepartmentId;
+    void assertSameBusinessOrAlert;
 
     if (requestedDepartmentId) {
       const dept = (await db
@@ -78,9 +51,15 @@ export async function GET(req: NextRequest) {
         return NextResponse.json({ error: 'Department not found' }, { status: 404 });
       }
       await assertSameBusinessOrAlert(session, String(dept.business_id), 'view accountant dashboard department');
-      if (effectiveBranchId && String(dept.branch_id) !== effectiveBranchId) {
+      if (!scope.allBranches && !scope.branchIds.includes(String(dept.branch_id))) {
         return NextResponse.json(
           { error: 'Cross-branch department financial access is prohibited.' },
+          { status: 403 }
+        );
+      }
+      if (requestedBranchId && String(dept.branch_id) !== requestedBranchId) {
+        return NextResponse.json(
+          { error: 'Department does not belong to the requested branch.' },
           { status: 403 }
         );
       }
@@ -102,15 +81,21 @@ export async function GET(req: NextRequest) {
     }
 
     const payload = await withTenantTransaction(session.businessId, async (tx) => {
-      const baseArgs = effectiveBranchId ? [session.businessId, effectiveBranchId] : [session.businessId];
-      const brPayClause = effectiveBranchId ? 'AND p.branch_id = ?' : '';
-      const brChgClause = effectiveBranchId ? 'AND fc.branch_id = ?' : '';
+      const fPlain = buildSqlBranchFilter('branch_id', scope);
+      const fP = buildSqlBranchFilter('p.branch_id', scope);
+      const fFc = buildSqlBranchFilter('fc.branch_id', scope);
+      const fF = buildSqlBranchFilter('f.branch_id', scope);
+      const fBts = buildSqlBranchFilter('bts.branch_id', scope);
+      const fR = buildSqlBranchFilter('r.branch_id', scope);
+      const fB = buildSqlBranchFilter('id', scope);
+      const fE = buildSqlBranchFilter('e.branch_id', scope);
+      void singleBranchId;
 
       const feedConds = ['fc.business_id = ?'];
       const feedArgs: string[] = [session.businessId];
-      if (effectiveBranchId) {
-        feedConds.push('fc.branch_id = ?');
-        feedArgs.push(effectiveBranchId);
+      if (fFc.clause) {
+        feedConds.push(fFc.clause.replace(/^\s*AND\s+/, ''));
+        feedArgs.push(...fFc.args);
       }
       if (effectiveDepartmentId) {
         feedConds.push('fc.department_id = ?');
@@ -142,9 +127,9 @@ export async function GET(req: NextRequest) {
 
       const folioConds = ['f.business_id = ?'];
       const folioArgs: string[] = [session.businessId];
-      if (effectiveBranchId) {
-        folioConds.push('f.branch_id = ?');
-        folioArgs.push(effectiveBranchId);
+      if (fF.clause) {
+        folioConds.push(fF.clause.replace(/^\s*AND\s+/, ''));
+        folioArgs.push(...fF.args);
       }
       if (q) {
         folioConds.push(
@@ -156,9 +141,9 @@ export async function GET(req: NextRequest) {
 
       const payConds = ['p.business_id = ?'];
       const payArgs: string[] = [session.businessId];
-      if (effectiveBranchId) {
-        payConds.push('p.branch_id = ?');
-        payArgs.push(effectiveBranchId);
+      if (fP.clause) {
+        payConds.push(fP.clause.replace(/^\s*AND\s+/, ''));
+        payArgs.push(...fP.args);
       }
       if (effectiveDepartmentId) {
         payConds.push('p.department_id = ?');
@@ -181,10 +166,12 @@ export async function GET(req: NextRequest) {
         payArgs.push(dateTo);
       }
 
-      const filterBranchCond = !centralAccess && effectiveBranchId ? 'AND id = ?' : '';
-      const filterBranchArgs = !centralAccess && effectiveBranchId ? [session.businessId, effectiveBranchId] : [session.businessId];
-      const filterDeptCond = !centralAccess && effectiveBranchId ? 'AND branch_id = ?' : '';
-      const filterEmpCond = !centralAccess && effectiveBranchId ? 'AND e.branch_id = ?' : '';
+      const bankAccountBranchCond = scope.allBranches
+        ? ''
+        : `AND (branch_id IS NULL OR ${fPlain.clause.replace(/^\s*AND\s+/, '')})`;
+      const bankAccountBranchArgs = scope.allBranches
+        ? [session.businessId]
+        : [session.businessId, ...fPlain.args];
 
       const [
         business,
@@ -220,9 +207,9 @@ export async function GET(req: NextRequest) {
                COALESCE(SUM(CASE WHEN p.payment_method = 'pos_card' AND p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE 0 END), 0) AS pos_card_payments,
                COALESCE(SUM(CASE WHEN p.payment_method IN ('paystack', 'online') AND p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE 0 END), 0) AS online_payments
              FROM payments p
-             WHERE p.business_id = ? AND p.status = 'completed' ${brPayClause}`
+             WHERE p.business_id = ? AND p.status = 'completed' ${fP.clause}`
           )
-          .get(...baseArgs) as Promise<Record<string, number>>,
+          .get(session.businessId, ...fP.args) as Promise<Record<string, number>>,
         tx
           .prepare(
             `SELECT
@@ -234,16 +221,16 @@ export async function GET(req: NextRequest) {
                SUM(CASE WHEN fc.payment_status = 'partial' THEN 1 ELSE 0 END) AS partial_count
              FROM folio_charges fc
              JOIN departments d ON d.id = fc.department_id
-             WHERE fc.business_id = ? ${brChgClause}`
+             WHERE fc.business_id = ? ${fFc.clause}`
           )
-          .get(...baseArgs) as Promise<Record<string, number>>,
+          .get(session.businessId, ...fFc.args) as Promise<Record<string, number>>,
         tx
           .prepare(
             `SELECT COALESCE(SUM(balance_due), 0) AS total_outstanding
              FROM customer_folios
-             WHERE business_id = ? AND status IN ('open', 'partial') ${effectiveBranchId ? 'AND branch_id = ?' : ''}`
+             WHERE business_id = ? AND status IN ('open', 'partial') ${fPlain.clause}`
           )
-          .get(...baseArgs) as Promise<{ total_outstanding: number }>,
+          .get(session.businessId, ...fPlain.args) as Promise<{ total_outstanding: number }>,
         tx
           .prepare(
             `SELECT fc.*, f.folio_ref, f.customer_id, f.customer_name, f.customer_phone,
@@ -296,49 +283,49 @@ export async function GET(req: NextRequest) {
              LEFT JOIN business_bank_accounts bba ON bba.id = bts.bank_account_id
              LEFT JOIN orders o ON o.id = bts.order_id
              LEFT JOIN reservations r ON r.id = bts.reservation_id
-             WHERE bts.business_id = ? ${effectiveBranchId ? 'AND bts.branch_id = ?' : ''}
+             WHERE bts.business_id = ? ${fBts.clause}
              ORDER BY CASE bts.status WHEN 'awaiting_verification' THEN 0 ELSE 1 END, bts.created_at DESC LIMIT 60`
           )
-          .all(...baseArgs),
+          .all(session.businessId, ...fBts.args),
         tx
           .prepare(
             `SELECT id, branch_id, bank_name, account_name, account_number, purpose, is_default
              FROM business_bank_accounts
-             WHERE business_id = ? AND is_active = 1 ${effectiveBranchId ? 'AND (branch_id IS NULL OR branch_id = ?)' : ''}`
+             WHERE business_id = ? AND is_active = 1 ${bankAccountBranchCond}`
           )
-          .all(...baseArgs),
+          .all(...bankAccountBranchArgs),
         tx
           .prepare(
             `SELECT r.*, d.name AS department_name, b.name AS branch_name
              FROM daily_closing_reports r
              JOIN departments d ON d.id = r.department_id
              JOIN branches b ON b.id = r.branch_id
-             WHERE r.business_id = ? ${effectiveBranchId ? 'AND r.branch_id = ?' : ''}
+             WHERE r.business_id = ? ${fR.clause}
              ORDER BY r.closed_at DESC LIMIT 40`
           )
-          .all(...baseArgs),
+          .all(session.businessId, ...fR.args),
         tx
           .prepare(
             `SELECT id, name, city
              FROM branches
-             WHERE business_id = ? AND is_active = 1 ${filterBranchCond}`
+             WHERE business_id = ? AND is_active = 1 ${fB.clause}`
           )
-          .all(...filterBranchArgs),
+          .all(session.businessId, ...fB.args),
         tx
           .prepare(
             `SELECT id, name, type, branch_id
              FROM departments
-             WHERE business_id = ? AND is_active = 1 ${filterDeptCond}`
+             WHERE business_id = ? AND is_active = 1 ${fPlain.clause}`
           )
-          .all(...filterBranchArgs),
+          .all(session.businessId, ...fPlain.args),
         tx
           .prepare(
             `SELECT u.id, u.full_name, e.role, e.branch_id
              FROM employees e
              JOIN users u ON u.id = e.user_id
-             WHERE e.business_id = ? ${filterEmpCond}`
+             WHERE e.business_id = ? ${fE.clause}`
           )
-          .all(...filterBranchArgs),
+          .all(session.businessId, ...fE.args),
       ]);
 
       return {

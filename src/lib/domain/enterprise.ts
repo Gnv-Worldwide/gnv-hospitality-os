@@ -6,7 +6,57 @@ import { recordAuditLog } from './audit';
 // ============================================================
 // PHASE 3: PROCUREMENT (PURCHASE REQUESTS, SUPPLIER INVOICES, GRN & PAYMENTS)
 // ============================================================
-export async function listProcurementOverview(db: DbClient, businessId: string) {
+export async function listProcurementOverview(
+  db: DbClient,
+  businessId: string,
+  allowedBranchIds?: string[] | null
+) {
+  if (Array.isArray(allowedBranchIds) && allowedBranchIds.length === 0) {
+    return {
+      requests: [],
+      invoices: [],
+      supplierBalances: [],
+      reorderAlerts: [],
+      expiryAlerts: [],
+    };
+  }
+
+  const branchClause = (col: string) => {
+    if (!Array.isArray(allowedBranchIds)) return { clause: '', args: [] as string[] };
+    return {
+      clause: ` AND ${col} IN (${allowedBranchIds.map(() => '?').join(', ')})`,
+      args: allowedBranchIds,
+    };
+  };
+
+  const fPr = branchClause('pr.branch_id');
+  const fSi = branchClause('si.branch_id');
+  const fProd = branchClause('branch_id');
+
+  const supplierSql = Array.isArray(allowedBranchIds)
+    ? `SELECT s.id, s.name, s.phone,
+              COALESCE(SUM(si.total_amount), 0) AS total_billed,
+              COALESCE(SUM(si.amount_paid), 0) AS total_paid,
+              COALESCE(SUM(si.balance_due), 0) AS balance_due
+       FROM suppliers s
+       JOIN supplier_invoices si ON si.supplier_id = s.id AND si.business_id = s.business_id ${fSi.clause}
+       WHERE s.business_id = ?
+       GROUP BY s.id, s.name, s.phone
+       ORDER BY balance_due DESC, s.name ASC`
+    : `SELECT s.id, s.name, s.phone,
+              COALESCE(SUM(si.total_amount), 0) AS total_billed,
+              COALESCE(SUM(si.amount_paid), 0) AS total_paid,
+              COALESCE(SUM(si.balance_due), 0) AS balance_due
+       FROM suppliers s
+       LEFT JOIN supplier_invoices si ON si.supplier_id = s.id AND si.business_id = s.business_id
+       WHERE s.business_id = ?
+       GROUP BY s.id, s.name, s.phone
+       ORDER BY balance_due DESC, s.name ASC`;
+
+  const supplierArgs = Array.isArray(allowedBranchIds)
+    ? [...fSi.args, businessId]
+    : [businessId];
+
   const [requests, invoices, supplierBalances, reorderAlerts, expiryAlerts] = await Promise.all([
     db
       .prepare(
@@ -15,50 +65,38 @@ export async function listProcurementOverview(db: DbClient, businessId: string) 
          JOIN branches b ON b.id = pr.branch_id
          LEFT JOIN departments d ON d.id = pr.department_id
          LEFT JOIN users u ON u.id = pr.requested_by_user_id
-         WHERE pr.business_id = ?
+         WHERE pr.business_id = ? ${fPr.clause}
          ORDER BY pr.created_at DESC LIMIT 80`
       )
-      .all(businessId),
+      .all(businessId, ...fPr.args),
     db
       .prepare(
         `SELECT si.*, s.name AS supplier_name, b.name AS branch_name
          FROM supplier_invoices si
          JOIN suppliers s ON s.id = si.supplier_id
          JOIN branches b ON b.id = si.branch_id
-         WHERE si.business_id = ?
+         WHERE si.business_id = ? ${fSi.clause}
          ORDER BY si.created_at DESC LIMIT 100`
       )
-      .all(businessId),
+      .all(businessId, ...fSi.args),
+    db.prepare(supplierSql).all(...supplierArgs),
     db
       .prepare(
-        `SELECT s.id, s.name, s.phone,
-                COALESCE(SUM(si.total_amount), 0) AS total_billed,
-                COALESCE(SUM(si.amount_paid), 0) AS total_paid,
-                COALESCE(SUM(si.balance_due), 0) AS balance_due
-         FROM suppliers s
-         LEFT JOIN supplier_invoices si ON si.supplier_id = s.id AND si.business_id = s.business_id
-         WHERE s.business_id = ?
-         GROUP BY s.id, s.name, s.phone
-         ORDER BY balance_due DESC, s.name ASC`
-      )
-      .all(businessId),
-    db
-      .prepare(
-        `SELECT id, name, sku, unit, current_qty, min_stock_level, reorder_level, location_label
+        `SELECT id, branch_id, name, sku, unit, current_qty, min_stock_level, reorder_level, location_label
          FROM products
-         WHERE business_id = ? AND is_active = 1 AND (current_qty <= min_stock_level OR current_qty <= reorder_level)
+         WHERE business_id = ? ${fProd.clause} AND is_active = 1 AND (current_qty <= min_stock_level OR current_qty <= reorder_level)
          ORDER BY current_qty ASC LIMIT 60`
       )
-      .all(businessId),
+      .all(businessId, ...fProd.args),
     db
       .prepare(
-        `SELECT id, name, sku, batch_number, expiry_date, current_qty, unit
+        `SELECT id, branch_id, name, sku, batch_number, expiry_date, current_qty, unit
          FROM products
-         WHERE business_id = ? AND is_active = 1 AND expiry_date != ''
+         WHERE business_id = ? ${fProd.clause} AND is_active = 1 AND expiry_date != ''
            AND expiry_date <= ?
          ORDER BY expiry_date ASC LIMIT 60`
       )
-      .all(businessId, new Date(Date.now() + 30 * 86400_000).toISOString().slice(0, 10)),
+      .all(businessId, ...fProd.args, new Date(Date.now() + 30 * 86400_000).toISOString().slice(0, 10)),
   ]);
 
   return { requests, invoices, supplierBalances, reorderAlerts, expiryAlerts };
@@ -78,6 +116,17 @@ export async function createPurchaseRequest(
   }
 ) {
   if (!params.title.trim()) throw new DomainError('Purchase request title is required.', 400);
+  if (params.departmentId) {
+    const dept = (await db
+      .prepare(`SELECT id, branch_id FROM departments WHERE id = ? AND business_id = ? LIMIT 1`)
+      .get(params.departmentId, params.businessId)) as { id: string; branch_id: string } | undefined;
+    if (!dept) {
+      throw new DomainError('Selected department was not found for this business.', 404);
+    }
+    if (String(dept.branch_id) !== params.branchId) {
+      throw new DomainError('Selected department does not belong to the requested branch.', 400, 'BRANCH_MISMATCH');
+    }
+  }
   const est = roundMoney(
     (params.items || []).reduce((a, b) => a + Math.max(0, Number(b.quantity || 0)) * Math.max(0, Number(b.estimatedUnitCost || 0)), 0)
   );
@@ -177,6 +226,23 @@ export async function createSupplierInvoice(
     .prepare(`SELECT id FROM suppliers WHERE id = ? AND business_id = ?`)
     .get(params.supplierId, params.businessId);
   if (!sup) throw new DomainError('Supplier not found for this business.', 404);
+
+  if (params.purchaseOrderId) {
+    const po = (await db
+      .prepare(`SELECT id, branch_id, supplier_id FROM purchase_orders WHERE id = ? AND business_id = ? LIMIT 1`)
+      .get(params.purchaseOrderId, params.businessId)) as
+      | { id: string; branch_id: string; supplier_id: string | null }
+      | undefined;
+    if (!po) {
+      throw new DomainError('Referenced purchase order not found for this business.', 404);
+    }
+    if (String(po.branch_id) !== params.branchId) {
+      throw new DomainError('Referenced purchase order belongs to another branch.', 400, 'BRANCH_MISMATCH');
+    }
+    if (po.supplier_id && String(po.supplier_id) !== params.supplierId) {
+      throw new DomainError('Supplier does not match the referenced purchase order.', 400);
+    }
+  }
 
   const tax = roundMoney(Math.max(0, params.taxAmount || 0));
   const total = roundMoney(params.subtotal + tax);
@@ -356,7 +422,7 @@ export async function listHrWorkspace(db: DbClient, businessId: string) {
       .all(businessId),
     db
       .prepare(
-        `SELECT lr.*, u.full_name, e.employee_code, e.role
+        `SELECT lr.*, u.full_name, e.employee_code, e.role, e.branch_id
          FROM employee_leave_requests lr
          JOIN employees e ON e.id = lr.employee_id
          JOIN users u ON u.id = lr.user_id
@@ -366,7 +432,7 @@ export async function listHrWorkspace(db: DbClient, businessId: string) {
       .all(businessId),
     db
       .prepare(
-        `SELECT dr.*, u.full_name AS employee_name, e.employee_code, rec.full_name AS recorded_by_name
+        `SELECT dr.*, u.full_name AS employee_name, e.employee_code, e.branch_id, rec.full_name AS recorded_by_name
          FROM employee_disciplinary_records dr
          JOIN employees e ON e.id = dr.employee_id
          JOIN users u ON u.id = e.user_id

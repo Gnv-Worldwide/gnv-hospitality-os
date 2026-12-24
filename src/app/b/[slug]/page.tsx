@@ -111,6 +111,9 @@ function PublicBusinessContent() {
     business: Record<string, unknown>;
     branches: Array<{ id: string; name: string; address: string; city: string; state: string }>;
     activeBranchId: string;
+    branchUnavailable?: boolean;
+    requestedBranchStatus?: string | null;
+    requestedBranchClosedReason?: string | null;
     rooms: RoomItem[];
     menuItems: MenuItem[];
     tables: Array<{ id: string; table_number: string; zone: string }>;
@@ -175,6 +178,8 @@ function PublicBusinessContent() {
       if (!qrToken && json.rooms?.length > 0 && json.menuItems?.length === 0) {
         setActiveTab('rooms');
       }
+    } catch {
+      setData(null);
     } finally {
       setLoading(false);
     }
@@ -220,7 +225,7 @@ function PublicBusinessContent() {
   const activeBranch = data?.branches.find((b) => b.id === data.activeBranchId) || data?.branches[0];
 
   const bizMeta: CartBusinessMeta | null = useMemo(() => {
-    if (!data) return null;
+    if (!data || data.branchUnavailable || !data.activeBranchId) return null;
     return {
       businessId: String(data.business.id),
       businessSlug: String(data.business.slug),
@@ -235,9 +240,36 @@ function PublicBusinessContent() {
     };
   }, [data, activeBranch, currency, taxRate, serviceRate]);
 
-  const isSameCartBiz = Boolean(cartBiz && bizMeta && cartBiz.businessId === bizMeta.businessId);
+  const isSameCartBiz = Boolean(
+    cartBiz &&
+      bizMeta &&
+      cartBiz.businessId === bizMeta.businessId &&
+      (!cartBiz.branchId || !bizMeta.branchId || cartBiz.branchId === bizMeta.branchId)
+  );
   const visibleCartItems = isSameCartBiz ? cartItems : [];
   const visibleCartCount = isSameCartBiz ? totalCount : 0;
+
+  const handleBranchChange = useCallback(
+    (nextBranchId: string) => {
+      if (
+        nextBranchId &&
+        cartBiz &&
+        data?.business?.id &&
+        cartBiz.businessId === String(data.business.id) &&
+        cartBiz.branchId &&
+        cartBiz.branchId !== nextBranchId &&
+        cartItems.length > 0
+      ) {
+        clearCart();
+        setOrderFeedback({
+          ok: true,
+          message: 'Cart cleared because you switched to another branch location.',
+        });
+      }
+      setSelectedBranchId(nextBranchId);
+    },
+    [cartBiz, data?.business?.id, cartItems.length, clearCart]
+  );
 
   const nights = useMemo(() => {
     const s = new Date(`${checkIn}T00:00:00Z`).getTime();
@@ -341,6 +373,9 @@ function PublicBusinessContent() {
         });
       }
       loadBusiness();
+    } catch {
+      setBookingModalError('Network error while submitting reservation. Please check your connection and retry.');
+      setBookingStatus({ ok: false, message: 'Network error while submitting reservation.' });
     } finally {
       setSubmitting(false);
     }
@@ -385,6 +420,8 @@ function PublicBusinessContent() {
       });
       clearCart();
       setQrInstructions('');
+    } catch {
+      setOrderFeedback({ ok: false, message: 'Network error while submitting QR order. Please try again.' });
     } finally {
       setSubmitting(false);
     }
@@ -518,7 +555,7 @@ function PublicBusinessContent() {
                 <label className="block text-xs text-[var(--text-secondary)] mb-1">Select Branch Location</label>
                 <select
                   value={selectedBranchId}
-                  onChange={(e) => setSelectedBranchId(e.target.value)}
+                  onChange={(e) => handleBranchChange(e.target.value)}
                   className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 text-sm"
                 >
                   {data.branches.map((br) => (
@@ -531,6 +568,31 @@ function PublicBusinessContent() {
             )}
           </div>
         </section>
+
+        {data.branchUnavailable && (
+          <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 flex flex-wrap items-center justify-between gap-3 text-sm">
+            <div>
+              <div className="font-bold text-amber-300">
+                {data.requestedBranchStatus === 'temporarily_closed'
+                  ? 'This branch is temporarily closed'
+                  : 'This branch is currently unavailable for ordering or bookings'}
+              </div>
+              <div className="text-xs text-[var(--text-secondary)] mt-0.5">
+                {data.requestedBranchClosedReason ||
+                  'Please choose an open branch below or check back later.'}
+              </div>
+            </div>
+            {data.branches.length > 0 && (
+              <button
+                type="button"
+                onClick={() => handleBranchChange(data.branches[0].id)}
+                className="rounded-xl bg-amber-500 text-slate-950 font-semibold px-3 py-1.5 text-xs"
+              >
+                Switch to {data.branches[0].name}
+              </button>
+            )}
+          </div>
+        )}
 
         {scheduleCtx?.activeOverride && (
           <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -546,7 +608,7 @@ function PublicBusinessContent() {
           </div>
         )}
 
-        {qrToken && (
+        {qrToken && !data.branchUnavailable && (
           <div className="rounded-2xl border border-sky-500/40 bg-sky-500/10 p-4 flex items-center gap-3 text-xs">
             <QrCode className="w-5 h-5 text-sky-400 shrink-0" />
             <div>
@@ -778,9 +840,9 @@ function PublicBusinessContent() {
                             <div className="text-[10px] text-[var(--text-secondary)]">per {item.unit}</div>
                           </div>
 
-                          {!isOrderable ? (
+                          {!isOrderable || data.branchUnavailable || !bizMeta ? (
                             <span className="px-3 py-1.5 rounded-xl bg-[var(--bg-elevated)] text-[11px] font-semibold text-[var(--text-secondary)]">
-                              {item.availabilityLabel || 'Unavailable'}
+                              {data.branchUnavailable ? 'Branch Unavailable' : item.availabilityLabel || 'Unavailable'}
                             </span>
                           ) : qty === 0 ? (
                             <button
@@ -875,13 +937,15 @@ function PublicBusinessContent() {
                       <input
                         placeholder="Your Name (optional)"
                         value={qrGuestName}
+                        disabled={Boolean(data.branchUnavailable)}
                         onChange={(e) => setQrGuestName(e.target.value)}
-                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 disabled:opacity-50"
                       />
                       <select
                         value={qrOrderTypeState}
+                        disabled={Boolean(data.branchUnavailable)}
                         onChange={(e) => setQrOrderTypeState(e.target.value as 'dine_in' | 'room_service')}
-                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 disabled:opacity-50"
                       >
                         <option value="dine_in">Dine-In (Table QR)</option>
                         <option value="room_service">Room Service (Room QR)</option>
@@ -889,31 +953,34 @@ function PublicBusinessContent() {
                       <input
                         placeholder="Table / Room Label"
                         value={qrTableLabel}
+                        disabled={Boolean(data.branchUnavailable)}
                         onChange={(e) => setQrTableLabel(e.target.value)}
-                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 disabled:opacity-50"
                       />
                       <input
                         placeholder="Special instructions..."
                         value={qrInstructions}
+                        disabled={Boolean(data.branchUnavailable)}
                         onChange={(e) => setQrInstructions(e.target.value)}
-                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 disabled:opacity-50"
                       />
                       <button
                         type="button"
-                        disabled={submitting}
+                        disabled={submitting || Boolean(data.branchUnavailable)}
                         onClick={handleQrSubmitOrder}
-                        className="w-full rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white py-2.5 text-sm font-semibold"
+                        className="w-full rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:text-slate-400 text-white py-2.5 text-sm font-semibold"
                       >
-                        {submitting ? 'Routing QR Order...' : 'Submit QR Order Now'}
+                        {data.branchUnavailable ? 'Branch Unavailable' : submitting ? 'Routing QR Order...' : 'Submit QR Order Now'}
                       </button>
                     </div>
                   ) : (
                     <button
                       type="button"
+                      disabled={Boolean(data.branchUnavailable)}
                       onClick={() => router.push('/customer?tab=cart')}
-                      className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white py-3 text-sm font-semibold"
+                      className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:text-slate-400 text-white py-3 text-sm font-semibold"
                     >
-                      Proceed to Checkout <ArrowRight className="w-4 h-4" />
+                      {data.branchUnavailable ? 'Branch Unavailable' : <>Proceed to Checkout <ArrowRight className="w-4 h-4" /></>}
                     </button>
                   )}
                 </>
@@ -1021,11 +1088,11 @@ function PublicBusinessContent() {
                         </div>
                         <button
                           type="button"
-                          disabled={!rm.availableForDates}
+                          disabled={!rm.availableForDates || Boolean(data.branchUnavailable)}
                           onClick={() => setBookingRoom(rm)}
                           className="rounded-xl bg-sky-600 hover:bg-sky-500 disabled:bg-slate-700 disabled:text-slate-400 text-white px-4 py-2 text-xs font-semibold transition"
                         >
-                          {rm.availableForDates ? 'Reserve Room' : 'Unavailable'}
+                          {data.branchUnavailable ? 'Unavailable' : rm.availableForDates ? 'Reserve Room' : 'Unavailable'}
                         </button>
                       </div>
                     </div>
@@ -1059,7 +1126,7 @@ function PublicBusinessContent() {
       </main>
 
       {/* Mobile Persistent Cart Footer Bar */}
-      {visibleCartCount > 0 && !qrToken && (
+      {visibleCartCount > 0 && !qrToken && !data.branchUnavailable && (
         <div className="fixed bottom-4 left-4 right-4 z-40 lg:hidden">
           <button
             type="button"

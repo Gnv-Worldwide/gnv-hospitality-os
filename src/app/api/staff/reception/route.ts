@@ -1,10 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTenantTransaction } from '@/lib/db/client';
 import {
+  assertBranchAccessOrAlert,
   assertSameBusinessOrAlert,
+  buildSqlBranchFilter,
   requirePermission,
   requireSession,
   requireTenantStaffSession,
+  resolveScopedBranchFilter,
 } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { createReservation } from '@/lib/domain/reservations';
@@ -27,8 +30,15 @@ export async function GET(req: NextRequest) {
     const canViewGuestId = session.permissions.includes(PERMISSIONS.GUEST_ID_VIEW);
 
     const { searchParams } = new URL(req.url);
-    const branchId = searchParams.get('branchId') || session.branchId;
+    const branchId = searchParams.get('branchId') || null;
     const customerSearch = (searchParams.get('customerSearch') || '').trim().toLowerCase();
+
+    const db = await getDb();
+    const scope = await resolveScopedBranchFilter(session, branchId, 'view reception desk and reservations', {
+      tx: db,
+    });
+    const fRoom = buildSqlBranchFilter('r.branch_id', scope);
+    const fPay = buildSqlBranchFilter('branch_id', scope);
 
     const {
       guestRegistrationConfig,
@@ -44,10 +54,10 @@ export async function GET(req: NextRequest) {
           `SELECT r.*, rc.name AS category_name, rc.max_occupancy, rc.amenities_json
            FROM rooms r
            JOIN room_categories rc ON rc.id = r.category_id
-           WHERE r.business_id = ? ${branchId ? 'AND r.branch_id = ?' : ''} AND r.is_active = 1
+           WHERE r.business_id = ? ${fRoom.clause} AND r.is_active = 1
            ORDER BY r.room_number ASC`
         )
-        .all(...(branchId ? [session.businessId, branchId] : [session.businessId]))) as Array<Record<string, unknown>>;
+        .all(session.businessId, ...fRoom.args)) as Array<Record<string, unknown>>;
 
       const mappedRooms = roomsRaw.map((rm) => ({
         ...rm,
@@ -79,10 +89,10 @@ export async function GET(req: NextRequest) {
            LEFT JOIN users u_cr ON u_cr.id = r.created_by_user_id
            LEFT JOIN users u_ci ON u_ci.id = r.checked_in_by_user_id
            LEFT JOIN users u_co ON u_co.id = r.checked_out_by_user_id
-           WHERE r.business_id = ? ${branchId ? 'AND r.branch_id = ?' : ''}
+           WHERE r.business_id = ? ${fRoom.clause}
            ORDER BY r.created_at DESC LIMIT 100`
         )
-        .all(...(branchId ? [session.businessId, branchId] : [session.businessId]))) as Array<Record<string, unknown>>;
+        .all(session.businessId, ...fRoom.args)) as Array<Record<string, unknown>>;
 
       const sanitizedReservations = rawReservations.map((r) => {
         const sanitized: Record<string, unknown> = { ...r };
@@ -112,9 +122,9 @@ export async function GET(req: NextRequest) {
       const dailyRevRow = (await tx
         .prepare(
           `SELECT COALESCE(SUM(amount), 0) AS total FROM payments
-           WHERE business_id = ? AND reservation_id IS NOT NULL AND status = 'completed' AND date(created_at) = date('now')`
+           WHERE business_id = ? ${fPay.clause} AND reservation_id IS NOT NULL AND status = 'completed' AND date(created_at) = date('now')`
         )
-        .get(session.businessId)) as { total: number };
+        .get(session.businessId, ...fPay.args)) as { total: number };
 
       const today = new Date().toISOString().slice(0, 10);
       const computedKpis = {
@@ -177,6 +187,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Room not found' }, { status: 404 });
     }
     await assertSameBusinessOrAlert(session, room.business_id, 'create walk-in reservation');
+    await assertBranchAccessOrAlert(session, room.branch_id, 'create walk-in reservation', { tx: db });
 
     const regConfig = await getBusinessGuestRegistrationConfig(db, session.businessId);
     const immediateCheckIn = Boolean(body.immediateCheckIn);

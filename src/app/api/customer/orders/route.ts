@@ -326,6 +326,7 @@ export async function POST(req: NextRequest) {
         payments: [],
         createdByUserId: session.userId,
         createdByName: String(body.customerName || session.fullName),
+        isCustomerSelfOrder: true,
         clientTxId: body.clientTxId || null,
       })
     );

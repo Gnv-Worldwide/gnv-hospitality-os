@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTransaction } from '@/lib/db/client';
 import {
+  assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
   assertSameBusinessOrAlert,
   requirePermission,
@@ -37,14 +38,15 @@ export async function PATCH(
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
     const existing = (await db
-      .prepare(`SELECT business_id, department_id FROM department_orders WHERE id = ?`)
-      .get(id)) as { business_id: string; department_id: string } | undefined;
+      .prepare(`SELECT business_id, branch_id, department_id FROM department_orders WHERE id = ?`)
+      .get(id)) as { business_id: string; branch_id: string; department_id: string } | undefined;
 
     if (!existing) {
       return NextResponse.json({ error: 'Department order not found' }, { status: 404 });
     }
 
     await assertSameBusinessOrAlert(session, existing.business_id, 'update department order status');
+    await assertBranchAccessOrAlert(session, existing.branch_id, 'update department order status', { tx: db });
     await assertDepartmentAccessOrAlert(session, existing.department_id, 'update department order status');
 
     const result = await withTransaction((tx) =>

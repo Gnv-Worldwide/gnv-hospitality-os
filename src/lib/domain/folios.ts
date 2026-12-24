@@ -95,41 +95,66 @@ export async function getOrCreateCustomerFolio(
 ): Promise<{ id: string; folio_ref: string }> {
   if (params.folioId) {
     const existing = (await db
-      .prepare(`SELECT id, folio_ref FROM customer_folios WHERE id = ? AND business_id = ?`)
-      .get(params.folioId, params.businessId)) as { id: string; folio_ref: string } | undefined;
-    if (existing) return existing;
+      .prepare(`SELECT id, folio_ref, branch_id FROM customer_folios WHERE id = ? AND business_id = ?`)
+      .get(params.folioId, params.businessId)) as { id: string; folio_ref: string; branch_id: string } | undefined;
+    if (existing) {
+      if (String(existing.branch_id) !== params.branchId) {
+        throw new DomainError('Customer folio belongs to another branch.', 403, 'FORBIDDEN_BRANCH');
+      }
+      return { id: existing.id, folio_ref: existing.folio_ref };
+    }
   }
 
   if (params.reservationId) {
+    const resRow = (await db
+      .prepare(`SELECT id, branch_id FROM reservations WHERE id = ? AND business_id = ? LIMIT 1`)
+      .get(params.reservationId, params.businessId)) as { id: string; branch_id: string } | undefined;
+    if (resRow && String(resRow.branch_id) !== params.branchId) {
+      throw new DomainError('Reservation belongs to another branch.', 403, 'FORBIDDEN_BRANCH');
+    }
     const resFolio = (await db
       .prepare(
         `SELECT id, folio_ref FROM customer_folios
-         WHERE business_id = ? AND reservation_id = ? AND status != 'closed'
+         WHERE business_id = ? AND branch_id = ? AND reservation_id = ? AND status != 'closed'
          ORDER BY created_at DESC LIMIT 1`
       )
-      .get(params.businessId, params.reservationId)) as { id: string; folio_ref: string } | undefined;
+      .get(params.businessId, params.branchId, params.reservationId)) as { id: string; folio_ref: string } | undefined;
     if (resFolio) return resFolio;
   }
 
   if (params.roomId) {
+    const roomRow = (await db
+      .prepare(`SELECT id, branch_id FROM rooms WHERE id = ? AND business_id = ? LIMIT 1`)
+      .get(params.roomId, params.businessId)) as { id: string; branch_id: string } | undefined;
+    if (roomRow && String(roomRow.branch_id) !== params.branchId) {
+      throw new DomainError('Room belongs to another branch.', 403, 'FORBIDDEN_BRANCH');
+    }
     const roomFolio = (await db
       .prepare(
         `SELECT id, folio_ref FROM customer_folios
-         WHERE business_id = ? AND room_id = ? AND status != 'closed'
+         WHERE business_id = ? AND branch_id = ? AND room_id = ? AND status != 'closed'
          ORDER BY created_at DESC LIMIT 1`
       )
-      .get(params.businessId, params.roomId)) as { id: string; folio_ref: string } | undefined;
+      .get(params.businessId, params.branchId, params.roomId)) as { id: string; folio_ref: string } | undefined;
     if (roomFolio) return roomFolio;
   }
 
   if (params.tableId && params.customerId) {
+    const tableRow = (await db
+      .prepare(`SELECT id, branch_id FROM tables WHERE id = ? AND business_id = ? LIMIT 1`)
+      .get(params.tableId, params.businessId)) as { id: string; branch_id: string } | undefined;
+    if (tableRow && String(tableRow.branch_id) !== params.branchId) {
+      throw new DomainError('Table belongs to another branch.', 403, 'FORBIDDEN_BRANCH');
+    }
     const tableFolio = (await db
       .prepare(
         `SELECT id, folio_ref FROM customer_folios
-         WHERE business_id = ? AND table_id = ? AND customer_id = ? AND status IN ('open', 'partial')
+         WHERE business_id = ? AND branch_id = ? AND table_id = ? AND customer_id = ? AND status IN ('open', 'partial')
          ORDER BY created_at DESC LIMIT 1`
       )
-      .get(params.businessId, params.tableId, params.customerId)) as { id: string; folio_ref: string } | undefined;
+      .get(params.businessId, params.branchId, params.tableId, params.customerId)) as
+      | { id: string; folio_ref: string }
+      | undefined;
     if (tableFolio) return tableFolio;
   }
 

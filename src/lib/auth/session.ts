@@ -1,6 +1,12 @@
 import { cookies } from 'next/headers';
 import { NextRequest } from 'next/server';
-import { getDb, newId, type DbClient } from '@/lib/db/client';
+import {
+  deferSqlitePostRollbackTask,
+  getDb,
+  newId,
+  withTenantTransaction,
+  type DbClient,
+} from '@/lib/db/client';
 import { generateToken, hashToken, signSessionCookie, verifySessionCookie } from './crypto';
 import { AuthError } from './errors';
 import {
@@ -11,6 +17,8 @@ import {
 import {
   ALL_PERMISSIONS,
   isCeoAuthority,
+  isCentralAccountingAuthority,
+  isCompanyWideManagementRole,
   isManagementRole,
   isValidStaffRole,
   Permission,
@@ -53,6 +61,7 @@ export interface AuthSession {
   platformRole: string | null;
   businessId: string | null;
   branchId: string | null;
+  delegatedBranchIds?: string[];
   departmentId: string | null;
   departmentType: string | null;
   departmentName: string | null;
@@ -138,7 +147,7 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
               s.expires_at, s.revoked_at,
               u.email, u.full_name, u.portal_type, u.platform_role, u.email_verified, u.is_active AS user_active,
               e.id AS employee_id, e.business_id AS emp_business_id, e.branch_id AS emp_branch_id,
-              e.department_id, e.role, e.permissions_json, e.status AS emp_status,
+              e.delegated_branches_json, e.department_id, e.role, e.permissions_json, e.status AS emp_status,
               d.type AS department_type, d.name AS department_name,
               c.id AS customer_id,
               rd.id AS rider_id, rd.rider_type, rd.business_id AS rider_business_id, rd.branch_id AS rider_branch_id, rd.account_status AS rider_status
@@ -178,6 +187,20 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
     permissions = [...permissions, PERMISSIONS.RIDER_OPERATIONS];
   }
 
+  let delegatedBranchIds: string[] = [];
+  if (typeof row.delegated_branches_json === 'string') {
+    try {
+      const parsed = JSON.parse(row.delegated_branches_json);
+      if (Array.isArray(parsed)) {
+        delegatedBranchIds = Array.from(
+          new Set(parsed.filter((b): b is string => typeof b === 'string' && b.trim().length > 0).map((b) => b.trim()))
+        );
+      }
+    } catch {
+      delegatedBranchIds = [];
+    }
+  }
+
   return {
     sessionId: String(row.session_id),
     userId: String(row.user_id),
@@ -187,6 +210,7 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
     platformRole: (row.platform_role || null) as string | null,
     businessId: (row.emp_business_id || row.rider_business_id || row.session_business_id || null) as string | null,
     branchId: (row.emp_branch_id || row.rider_branch_id || row.session_branch_id || null) as string | null,
+    delegatedBranchIds,
     departmentId: (row.department_id || null) as string | null,
     departmentType: (row.department_type || null) as string | null,
     departmentName: (row.department_name || null) as string | null,
@@ -341,6 +365,7 @@ export interface TrustedEmployeeAuthority {
   employeeId: string;
   businessId: string;
   branchId: string;
+  delegatedBranchIds: string[];
   departmentId: string | null;
   portalType: 'staff' | 'ceo';
   role: StaffRole;
@@ -361,7 +386,7 @@ export async function getTrustedEmployeeAuthority(
   const row = (await db
     .prepare(
       `SELECT u.id AS user_id, u.portal_type, u.is_active AS user_active,
-              e.id AS employee_id, e.business_id, e.branch_id, e.department_id,
+              e.id AS employee_id, e.business_id, e.branch_id, e.delegated_branches_json, e.department_id,
               e.role, e.permissions_json, e.status AS emp_status
        FROM employees e
        JOIN users u ON u.id = e.user_id
@@ -399,11 +424,26 @@ export async function getTrustedEmployeeAuthority(
     }
   }
 
+  let delegatedBranchIds: string[] = [];
+  if (typeof row.delegated_branches_json === 'string') {
+    try {
+      const parsed = JSON.parse(row.delegated_branches_json);
+      if (Array.isArray(parsed)) {
+        delegatedBranchIds = Array.from(
+          new Set(parsed.filter((b): b is string => typeof b === 'string' && b.trim().length > 0).map((b) => b.trim()))
+        );
+      }
+    } catch {
+      delegatedBranchIds = [];
+    }
+  }
+
   return {
     userId: String(row.user_id),
     employeeId: String(row.employee_id),
     businessId: String(row.business_id),
     branchId: String(row.branch_id || ''),
+    delegatedBranchIds,
     departmentId: row.department_id ? String(row.department_id) : null,
     portalType,
     role: rawRole,
@@ -477,6 +517,156 @@ export async function assertDepartmentAccessOrAlert(
   }
 
   throw new AuthError('Access restricted to your assigned department', 403, 'FORBIDDEN_DEPARTMENT');
+}
+
+export type AuthorizedBranchScope = 'ALL' | Set<string>;
+
+export function getAuthorizedBranchIds(
+  caller: {
+    portalType?: string | null;
+    role?: string | null;
+    permissions?: string[];
+    branchId?: string | null;
+    delegatedBranchIds?: string[];
+  },
+  options?: { allowCentralAccounting?: boolean }
+): AuthorizedBranchScope {
+  if (isCompanyWideManagementRole(caller)) {
+    return 'ALL';
+  }
+  if (options?.allowCentralAccounting && isCentralAccountingAuthority(caller)) {
+    return 'ALL';
+  }
+  const set = new Set<string>();
+  if (caller.branchId && String(caller.branchId).trim()) {
+    set.add(String(caller.branchId).trim());
+  }
+  if (Array.isArray(caller.delegatedBranchIds)) {
+    for (const id of caller.delegatedBranchIds) {
+      if (typeof id === 'string' && id.trim()) {
+        set.add(id.trim());
+      }
+    }
+  }
+  return set;
+}
+
+export function isBranchAuthorized(
+  caller: {
+    portalType?: string | null;
+    role?: string | null;
+    permissions?: string[];
+    branchId?: string | null;
+    delegatedBranchIds?: string[];
+  },
+  targetBranchId: string | null | undefined,
+  options?: { allowCentralAccounting?: boolean }
+): boolean {
+  if (!targetBranchId) return false;
+  const scope = getAuthorizedBranchIds(caller, options);
+  return scope === 'ALL' || scope.has(targetBranchId);
+}
+
+export async function assertBranchAccessOrAlert(
+  session: AuthSession,
+  targetBranchId: string | null | undefined,
+  contextDescription: string,
+  options?: { allowCentralAccounting?: boolean; tx?: DbClient }
+): Promise<void> {
+  if (!session.businessId) {
+    throw new AuthError('Tenant context missing', 403, 'FORBIDDEN_TENANT');
+  }
+  const tenantBusinessId = session.businessId;
+  const branchId = targetBranchId ? String(targetBranchId).trim() : '';
+  if (!branchId) {
+    throw new AuthError('Branch selection is required for this operation.', 400, 'BRANCH_REQUIRED');
+  }
+  const exec = options?.tx ?? (await getDb());
+  const branchRow = (await exec
+    .prepare(`SELECT id, business_id FROM branches WHERE id = ? LIMIT 1`)
+    .get(branchId)) as { id: string; business_id: string } | undefined;
+  if (branchRow && String(branchRow.business_id) !== session.businessId) {
+    await assertSameBusinessOrAlert(session, String(branchRow.business_id), contextDescription);
+  }
+  if (isBranchAuthorized(session, branchId, options)) {
+    return;
+  }
+
+  const writeAlert = async (exec: DbClient) => {
+    await exec
+      .prepare(
+        `INSERT INTO loss_prevention_alerts
+         (id, business_id, branch_id, department_id, employee_user_id, alert_type, risk_level, explanation)
+         VALUES (?, ?, ?, ?, ?, 'cross_branch_attempt', 'high', ?)`
+      )
+      .run(
+        newId('lpa'),
+        session.businessId,
+        session.branchId,
+        session.departmentId,
+        session.userId,
+        `User ${session.fullName} (Branch: ${session.branchId ?? 'none'}) attempted unauthorized branch access targeting ${branchId} (${contextDescription}).`
+      );
+  };
+
+  const persistAlert = async () => {
+    const db = await getDb();
+    if (db.dialect === 'postgres') {
+      // Execute in an isolated RLS-enforced transaction so denied access
+      // telemetry still commits even if the caller's transaction rolls back.
+      await withTenantTransaction(tenantBusinessId, writeAlert);
+      return;
+    }
+    if (deferSqlitePostRollbackTask(writeAlert)) {
+      return;
+    }
+    await writeAlert(db);
+  };
+
+  try {
+    await persistAlert();
+  } catch {
+    // Do not mask the 403 FORBIDDEN_BRANCH response if alerting fails
+  }
+
+  throw new AuthError('Access restricted to your assigned branch(es)', 403, 'FORBIDDEN_BRANCH');
+}
+
+export async function resolveScopedBranchFilter(
+  session: AuthSession,
+  requestedBranchId: string | null | undefined,
+  contextDescription: string,
+  options?: { allowCentralAccounting?: boolean; tx?: DbClient }
+): Promise<{ allBranches: boolean; branchIds: string[] }> {
+  const normalized = requestedBranchId ? String(requestedBranchId).trim() : '';
+  if (normalized) {
+    await assertBranchAccessOrAlert(session, normalized, contextDescription, options);
+    return { allBranches: false, branchIds: [normalized] };
+  }
+  const scope = getAuthorizedBranchIds(session, options);
+  if (scope === 'ALL') {
+    return { allBranches: true, branchIds: [] };
+  }
+  if (scope.size === 0) {
+    throw new AuthError('No authorized branch is assigned to your account.', 403, 'FORBIDDEN_BRANCH');
+  }
+  return { allBranches: false, branchIds: Array.from(scope) };
+}
+
+export function buildSqlBranchFilter(columnExpr: string, filter: { allBranches: boolean; branchIds: string[] }): {
+  clause: string;
+  args: string[];
+} {
+  if (filter.allBranches) {
+    return { clause: '', args: [] };
+  }
+  if (filter.branchIds.length === 1) {
+    return { clause: `AND ${columnExpr} = ?`, args: [filter.branchIds[0]] };
+  }
+  return {
+    clause: `AND ${columnExpr} IN (${filter.branchIds.map(() => '?').join(', ')})`,
+    args: [...filter.branchIds],
+  };
 }
 
 export async function revokeSessionById(sessionId: string): Promise<void> {

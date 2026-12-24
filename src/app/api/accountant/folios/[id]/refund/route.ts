@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, withTenantTransaction } from '@/lib/db/client';
 import {
+  assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
   assertSameBusinessOrAlert,
   requirePermission,
@@ -8,7 +9,7 @@ import {
   requireTenantStaffSession,
 } from '@/lib/auth/session';
 import { AuthError } from '@/lib/auth/errors';
-import { isCentralAccountingAuthority, PERMISSIONS } from '@/lib/auth/permissions';
+import { isCentralAccountingAuthority, isManagementRole, PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { refundFolioPayment } from '@/lib/domain/folios';
 import {
@@ -52,22 +53,18 @@ export async function POST(
     await assertSubscriptionAccess(db, session.businessId);
 
     const folioPre = (await db
-      .prepare(`SELECT id, business_id, branch_id, total_paid FROM customer_folios WHERE id = ?`)
-      .get(id)) as { id: string; business_id: string; branch_id: string; total_paid: number } | undefined;
+      .prepare(`SELECT id, business_id, branch_id, folio_type, total_paid FROM customer_folios WHERE id = ?`)
+      .get(id)) as { id: string; business_id: string; branch_id: string; folio_type: string; total_paid: number } | undefined;
     if (!folioPre) {
       return NextResponse.json({ error: 'Folio not found' }, { status: 404 });
     }
     await assertSameBusinessOrAlert(session, folioPre.business_id, 'issue folio refund');
+    await assertBranchAccessOrAlert(session, String(folioPre.branch_id), 'issue folio refund', {
+      allowCentralAccounting: true,
+      tx: db,
+    });
 
-    const centralAccess = isCentralAccountingAuthority(session);
-    if (!centralAccess) {
-      if (!session.branchId || session.branchId !== String(folioPre.branch_id)) {
-        return NextResponse.json(
-          { error: 'Cross-branch folio refunds are prohibited for branch-scoped roles.' },
-          { status: 403 }
-        );
-      }
-    }
+    const centralAccess = isCentralAccountingAuthority(session) || isManagementRole(session.role);
 
     const folioChargeId = body.folioChargeId ? String(body.folioChargeId).trim() : null;
     if (folioChargeId) {
@@ -83,12 +80,10 @@ export async function POST(
       if (String(chg.folio_id) !== id) {
         return NextResponse.json({ error: 'Folio charge does not belong to this folio.' }, { status: 400 });
       }
-      if (!centralAccess && (!session.branchId || session.branchId !== String(chg.branch_id))) {
-        return NextResponse.json(
-          { error: 'Cross-branch folio charge refunds are prohibited.' },
-          { status: 403 }
-        );
-      }
+      await assertBranchAccessOrAlert(session, String(chg.branch_id), 'refund folio charge', {
+        allowCentralAccounting: true,
+        tx: db,
+      });
       if (
         !centralAccess &&
         session.role !== 'branch_manager' &&
@@ -113,6 +108,28 @@ export async function POST(
       if (!deptCharge) {
         return NextResponse.json(
           { error: 'Department-scoped staff can only refund folios containing paid charges from their own department.' },
+          { status: 403 }
+        );
+      }
+
+      // Reject unscoped refunds without a folioChargeId when the folio contains
+      // room charges or charges belonging to other/unassigned departments.
+      if (folioPre.folio_type === 'room_folio') {
+        return NextResponse.json(
+          { error: 'Department-scoped staff must specify folioChargeId when refunding a room folio.' },
+          { status: 403 }
+        );
+      }
+      const foreignCharge = (await db
+        .prepare(
+          `SELECT id FROM folio_charges
+           WHERE folio_id = ? AND business_id = ? AND (department_id IS NULL OR department_id != ?)
+           LIMIT 1`
+        )
+        .get(id, session.businessId, session.departmentId)) as { id: string } | undefined;
+      if (foreignCharge) {
+        return NextResponse.json(
+          { error: 'Specify folioChargeId belonging to your department when refunding a multi-department folio.' },
           { status: 403 }
         );
       }

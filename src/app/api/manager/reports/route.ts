@@ -1,6 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTransaction } from '@/lib/db/client';
-import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
+import {
+  assertBranchAccessOrAlert,
+  buildSqlBranchFilter,
+  requireManagementSession,
+  requirePermission,
+  requireSession,
+  resolveScopedBranchFilter,
+} from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { computeExecutiveMetrics } from '@/lib/domain/accounting';
 import { recordAuditLog } from '@/lib/domain/audit';
@@ -21,12 +28,17 @@ export async function GET(req: NextRequest) {
 
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
+    const scope = await resolveScopedBranchFilter(session, branchId, 'view manager reports', { tx: db });
+    const fR = buildSqlBranchFilter('r.branch_id', scope);
+    const fP = buildSqlBranchFilter('p.branch_id', scope);
+    const fSm = buildSqlBranchFilter('sm.branch_id', scope);
+    const fRes = buildSqlBranchFilter('res.branch_id', scope);
 
     const conditions: string[] = ['r.business_id = ?'];
     const args: Array<string> = [session.businessId];
-    if (branchId) {
-      conditions.push('r.branch_id = ?');
-      args.push(branchId);
+    if (fR.clause) {
+      conditions.push(fR.clause.replace(/^\s*AND\s+/, ''));
+      args.push(...fR.args);
     }
     if (departmentId) {
       conditions.push('r.department_id = ?');
@@ -64,10 +76,10 @@ export async function GET(req: NextRequest) {
          FROM products p
          JOIN departments d ON d.id = p.department_id
          JOIN branches b ON b.id = p.branch_id
-         WHERE p.business_id = ? AND p.is_active = 1 ${branchId ? 'AND p.branch_id = ?' : ''} ${departmentId ? 'AND p.department_id = ?' : ''}
+         WHERE p.business_id = ? AND p.is_active = 1 ${fP.clause} ${departmentId ? 'AND p.department_id = ?' : ''}
          ORDER BY d.name ASC, p.name ASC`
       )
-      .all(...[session.businessId, ...(branchId ? [branchId] : []), ...(departmentId ? [departmentId] : [])]);
+      .all(session.businessId, ...fP.args, ...(departmentId ? [departmentId] : []));
 
     const stockVarianceReport = await db
       .prepare(
@@ -77,12 +89,12 @@ export async function GET(req: NextRequest) {
          JOIN departments d ON d.id = sm.department_id
          LEFT JOIN users u ON u.id = sm.performed_by_user_id
          WHERE sm.business_id = ? AND sm.movement_type IN ('physical_count', 'damaged', 'expired', 'wastage', 'adjusted')
-           ${branchId ? 'AND sm.branch_id = ?' : ''} ${departmentId ? 'AND sm.department_id = ?' : ''}
+           ${fSm.clause} ${departmentId ? 'AND sm.department_id = ?' : ''}
          ORDER BY sm.created_at DESC LIMIT 200`
       )
-      .all(...[session.businessId, ...(branchId ? [branchId] : []), ...(departmentId ? [departmentId] : [])]);
+      .all(session.businessId, ...fSm.args, ...(departmentId ? [departmentId] : []));
 
-    const metrics = await computeExecutiveMetrics(db, session.businessId, branchId);
+    const metrics = await computeExecutiveMetrics(db, session.businessId, scope);
 
     const roomBookingsReport = await db
       .prepare(
@@ -91,10 +103,10 @@ export async function GET(req: NextRequest) {
          JOIN rooms rm ON rm.id = res.room_id
          JOIN room_categories rc ON rc.id = rm.category_id
          JOIN branches b ON b.id = res.branch_id
-         WHERE res.business_id = ? ${branchId ? 'AND res.branch_id = ?' : ''}
+         WHERE res.business_id = ? ${fRes.clause}
          ORDER BY res.created_at DESC LIMIT 200`
       )
-      .all(...[session.businessId, ...(branchId ? [branchId] : [])]);
+      .all(session.businessId, ...fRes.args);
 
     return NextResponse.json({
       closingReports,
@@ -129,6 +141,7 @@ export async function POST(req: NextRequest) {
     if (!rpt) {
       return NextResponse.json({ error: 'Closing report not found' }, { status: 404 });
     }
+    await assertBranchAccessOrAlert(session, String(rpt.branch_id), 'unlock daily closing report', { tx: db });
 
     await withTransaction(async (tx) => {
       await tx

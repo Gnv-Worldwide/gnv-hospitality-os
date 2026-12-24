@@ -83,6 +83,11 @@ CREATE TABLE IF NOT EXISTS branches (
   latitude REAL,
   longitude REAL,
   phone TEXT DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  operating_hours TEXT NOT NULL DEFAULT '',
+  manager_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  settings_json TEXT NOT NULL DEFAULT '{}',
   timezone TEXT NOT NULL DEFAULT 'Africa/Lagos',
   closing_time TEXT NOT NULL DEFAULT '00:00',
   is_primary INTEGER NOT NULL DEFAULT 0,
@@ -90,8 +95,12 @@ CREATE TABLE IF NOT EXISTS branches (
   status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'temporarily_closed', 'archived')),
   closed_reason TEXT NOT NULL DEFAULT '',
   closed_at TEXT,
-  archived_at TEXT,
   closed_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  reopened_at TEXT,
+  reopened_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  archive_reason TEXT NOT NULL DEFAULT '',
+  archived_at TEXT,
+  archived_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE(business_id, code)
@@ -99,6 +108,8 @@ CREATE TABLE IF NOT EXISTS branches (
 CREATE INDEX IF NOT EXISTS idx_branches_business ON branches(business_id);
 CREATE INDEX IF NOT EXISTS idx_branches_location ON branches(city, state, country);
 CREATE INDEX IF NOT EXISTS idx_branches_biz_active_count ON branches(business_id) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_branches_biz_occupied_slots ON branches(business_id) WHERE status IN ('active', 'temporarily_closed');
+CREATE INDEX IF NOT EXISTS idx_branches_manager_user ON branches(manager_user_id) WHERE manager_user_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,

@@ -4,6 +4,7 @@ import {
   assertSameBusinessOrAlert,
   requireAccountantSession,
   requireSession,
+  resolveScopedBranchFilter,
 } from '@/lib/auth/session';
 import { isCentralAccountingAuthority } from '@/lib/auth/permissions';
 import { subscribeBusinessEvents } from '@/lib/events/bus';
@@ -24,44 +25,16 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const requestedBranchId = searchParams.get('branchId')?.trim() || null;
 
-    if (!centralAccess) {
-      if (!session.branchId) {
-        return NextResponse.json(
-          { error: 'Assigned branch is required to subscribe to financial events.' },
-          { status: 403 }
-        );
-      }
-      if (requestedBranchId && requestedBranchId !== session.branchId) {
-        const foreignBranch = (await db
-          .prepare(`SELECT id, business_id FROM branches WHERE id = ?`)
-          .get(requestedBranchId)) as { id: string; business_id: string } | undefined;
-        if (foreignBranch && foreignBranch.business_id !== session.businessId) {
-          await assertSameBusinessOrAlert(
-            session,
-            String(foreignBranch.business_id),
-            'subscribe cross-business accountant stream'
-          );
-        }
-        return NextResponse.json(
-          { error: 'Cross-branch financial event stream access is prohibited for branch-scoped roles.' },
-          { status: 403 }
-        );
-      }
-    } else if (requestedBranchId) {
-      const targetBranch = (await db
-        .prepare(`SELECT id, business_id FROM branches WHERE id = ?`)
-        .get(requestedBranchId)) as { id: string; business_id: string } | undefined;
-      if (!targetBranch) {
-        return NextResponse.json({ error: 'Branch not found' }, { status: 404 });
-      }
-      await assertSameBusinessOrAlert(
-        session,
-        String(targetBranch.business_id),
-        'subscribe accountant stream branch'
-      );
-    }
-
-    const scopedBranchId = centralAccess ? requestedBranchId : session.branchId;
+    const scope = await resolveScopedBranchFilter(
+      session,
+      requestedBranchId,
+      'subscribe accountant stream',
+      { allowCentralAccounting: centralAccess, tx: db }
+    );
+    const scopedBranchId =
+      requestedBranchId || (scope.allBranches ? null : scope.branchIds.length === 1 ? scope.branchIds[0] : null);
+    const allowedSet = scope.allBranches ? null : new Set(scope.branchIds);
+    void assertSameBusinessOrAlert;
 
     const encoder = new TextEncoder();
     let unsubscribe: (() => void) | null = null;
@@ -106,7 +79,7 @@ export async function GET(req: NextRequest) {
         });
 
         unsubscribe = subscribeBusinessEvents(session.businessId, (ev) => {
-          if (scopedBranchId && ev.branchId !== scopedBranchId) {
+          if (allowedSet && (!ev.branchId || !allowedSet.has(ev.branchId))) {
             return;
           }
           send('financial_event', ev);

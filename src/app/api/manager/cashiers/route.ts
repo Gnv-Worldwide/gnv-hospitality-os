@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
-import { requireManagementSession, requireSession } from '@/lib/auth/session';
+import {
+  buildSqlBranchFilter,
+  requireManagementSession,
+  requireSession,
+  resolveScopedBranchFilter,
+} from '@/lib/auth/session';
 import { computeCashierDrawerMetrics } from '@/lib/domain/cashier';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
@@ -14,16 +19,19 @@ export async function GET(req: NextRequest) {
 
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
+    const scope = await resolveScopedBranchFilter(session, branchId, 'view cashier drawers and stock audits', { tx: db });
+    const fCs = buildSqlBranchFilter('cs.branch_id', scope);
+    const fSca = buildSqlBranchFilter('sca.branch_id', scope);
     const rows = (await db
       .prepare(
         `SELECT cs.*, b.name AS branch_name, d.name AS department_name
          FROM cashier_sessions cs
          JOIN branches b ON b.id = cs.branch_id
          JOIN departments d ON d.id = cs.department_id
-         WHERE cs.business_id = ? ${branchId ? 'AND cs.branch_id = ?' : ''}
+         WHERE cs.business_id = ? ${fCs.clause}
          ORDER BY cs.opened_at DESC LIMIT 100`
       )
-      .all(...(branchId ? [session.businessId, branchId] : [session.businessId]))) as Array<Record<string, unknown>>;
+      .all(session.businessId, ...fCs.args)) as Array<Record<string, unknown>>;
 
     const sessions = await Promise.all(
       rows.map(async (r) => ({
@@ -40,10 +48,10 @@ export async function GET(req: NextRequest) {
          JOIN products p ON p.id = sca.product_id
          JOIN branches b ON b.id = sca.branch_id
          JOIN departments d ON d.id = sca.department_id
-         WHERE sca.business_id = ? ${branchId ? 'AND sca.branch_id = ?' : ''}
+         WHERE sca.business_id = ? ${fSca.clause}
          ORDER BY sca.created_at DESC LIMIT 80`
       )
-      .all(...(branchId ? [session.businessId, branchId] : [session.businessId]));
+      .all(session.businessId, ...fSca.args);
 
     return NextResponse.json({ sessions, stockAudits });
   } catch (err) {

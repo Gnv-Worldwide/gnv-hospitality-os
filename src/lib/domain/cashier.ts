@@ -4,6 +4,7 @@ import { DomainError, roundMoney } from '@/lib/utils/format';
 import { recordAuditLog } from './audit';
 import { createLossPreventionAlert } from './loss-prevention';
 import { getOrCreateOpenShift } from './shifts';
+import { assertBranchOperational } from './branches';
 
 export interface CashierSessionSummary {
   id: string;
@@ -160,6 +161,8 @@ export async function openCashierSession(
     throw new DomainError('You already have an open cashier drawer for this department.', 409, 'DRAWER_ALREADY_OPEN');
   }
 
+  await assertBranchOperational(db, params.businessId, params.branchId, 'cashier sessions');
+
   const openingCash = roundMoney(Math.max(0, params.openingCash));
   const shift = await getOrCreateOpenShift(db, {
     businessId: params.businessId,
@@ -227,6 +230,13 @@ export async function recordCashierDrawerExpense(
   if (!session) {
     throw new DomainError('Open cashier drawer session not found', 404);
   }
+  if (String(session.branch_id) !== params.branchId || String(session.department_id) !== params.departmentId) {
+    throw new DomainError(
+      'Cashier drawer session does not belong to the authorized branch and department.',
+      403,
+      'FORBIDDEN_BRANCH'
+    );
+  }
   if (params.amount <= 0 || !params.description.trim()) {
     throw new DomainError('Expense amount and description are required', 400);
   }
@@ -269,6 +279,8 @@ export async function closeCashierSession(
   params: {
     businessId: string;
     cashierSessionId: string;
+    branchId?: string;
+    departmentId?: string;
     closedByUserId: string;
     closedByName: string;
     actualCash: number;
@@ -281,6 +293,12 @@ export async function closeCashierSession(
 
   if (!sessionRow) {
     throw new DomainError('Cashier session not found', 404);
+  }
+  if (params.branchId && String(sessionRow.branch_id) !== params.branchId) {
+    throw new DomainError('Cashier drawer session belongs to another branch.', 403, 'FORBIDDEN_BRANCH');
+  }
+  if (params.departmentId && String(sessionRow.department_id) !== params.departmentId) {
+    throw new DomainError('Cashier drawer session belongs to another department.', 403, 'FORBIDDEN_DEPARTMENT');
   }
   if (sessionRow.status === 'closed') {
     throw new DomainError('Cashier session is already closed', 409);

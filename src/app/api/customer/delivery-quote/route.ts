@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
 import { calculateDeliveryQuote, listDeliveryZones } from '@/lib/domain/delivery';
-import { handleApiError } from '@/lib/utils/format';
+import { DomainError, handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
@@ -11,6 +11,14 @@ export async function GET(req: NextRequest) {
     const branchId = searchParams.get('branchId') || null;
     if (!businessId) {
       return NextResponse.json({ error: 'businessId is required' }, { status: 400 });
+    }
+    if (branchId) {
+      const br = (await db
+        .prepare(`SELECT id, status, is_active FROM branches WHERE id = ? AND business_id = ?`)
+        .get(branchId, businessId)) as { id: string; status: string; is_active: number } | undefined;
+      if (!br || br.status !== 'active' || Number(br.is_active) !== 1) {
+        return NextResponse.json({ error: 'Branch is not active for delivery' }, { status: 403 });
+      }
     }
     const zones = await listDeliveryZones(db, businessId, branchId, true);
     const biz = (await db
@@ -34,6 +42,14 @@ export async function POST(req: NextRequest) {
     const businessId = String(body.businessId || '').trim();
     if (!businessId) {
       return NextResponse.json({ error: 'businessId is required' }, { status: 400 });
+    }
+    if (body.branchId) {
+      const br = (await db
+        .prepare(`SELECT id, status, is_active FROM branches WHERE id = ? AND business_id = ?`)
+        .get(String(body.branchId), businessId)) as { id: string; status: string; is_active: number } | undefined;
+      if (!br || br.status !== 'active' || Number(br.is_active) !== 1) {
+        throw new DomainError('Selected branch is not accepting delivery orders.', 403, 'BRANCH_UNAVAILABLE');
+      }
     }
     const quote = await calculateDeliveryQuote(db, {
       businessId,

@@ -99,8 +99,23 @@ export async function getOrCreateOpenShift(
   if (existing) return existing;
 
   const branch = (await db
-    .prepare(`SELECT timezone, closing_time FROM branches WHERE id = ? AND business_id = ?`)
-    .get(params.branchId, params.businessId)) as { timezone: string; closing_time: string } | undefined;
+    .prepare(`SELECT timezone, closing_time, status, is_active FROM branches WHERE id = ? AND business_id = ?`)
+    .get(params.branchId, params.businessId)) as
+    | { timezone: string; closing_time: string; status?: string; is_active?: number }
+    | undefined;
+  if (!branch) {
+    throw new DomainError('Branch not found', 404);
+  }
+  if (branch.status === 'archived') {
+    throw new DomainError('Cannot open shifts for an archived branch.', 403, 'BRANCH_ARCHIVED');
+  }
+  if (branch.status === 'temporarily_closed' || Number(branch.is_active) !== 1) {
+    throw new DomainError(
+      'Cannot open new shifts while this branch is temporarily closed.',
+      403,
+      'BRANCH_TEMPORARILY_CLOSED'
+    );
+  }
 
   const tz = branch?.timezone || 'Africa/Lagos';
   const closingTime = branch?.closing_time || '00:00';

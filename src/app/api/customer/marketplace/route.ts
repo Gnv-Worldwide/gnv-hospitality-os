@@ -38,7 +38,7 @@ export async function GET(req: NextRequest) {
            FROM rooms r
            JOIN room_categories rc ON rc.id = r.category_id
            JOIN businesses b ON b.id = r.business_id AND b.status = 'active'
-           JOIN branches br ON br.id = r.branch_id
+           JOIN branches br ON br.id = r.branch_id AND br.is_active = 1 AND br.status = 'active'
            WHERE r.is_active = 1 AND r.status IN ('available', 'reserved')
            ORDER BY r.price_per_night ASC
            LIMIT 24`
@@ -57,7 +57,7 @@ export async function GET(req: NextRequest) {
            FROM products p
            JOIN departments d ON d.id = p.department_id
            JOIN businesses b ON b.id = p.business_id AND b.status = 'active'
-           JOIN branches br ON br.id = p.branch_id
+           JOIN branches br ON br.id = p.branch_id AND br.is_active = 1 AND br.status = 'active'
            LEFT JOIN product_categories pc ON pc.id = p.category_id
            WHERE p.is_active = 1 AND p.is_available = 1 AND p.product_type != 'ingredient' AND p.selling_price > 0
            ORDER BY p.is_popular DESC, (CASE WHEN p.special_offer_label != '' THEN 0 ELSE 1 END), p.created_at DESC

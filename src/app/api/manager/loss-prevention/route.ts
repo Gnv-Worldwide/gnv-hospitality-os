@@ -1,6 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTenantTransaction } from '@/lib/db/client';
-import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
+import {
+  assertBranchAccessOrAlert,
+  buildSqlBranchFilter,
+  getAuthorizedBranchIds,
+  requireManagementSession,
+  requirePermission,
+  requireSession,
+  resolveScopedBranchFilter,
+} from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { SAAS_FEATURES } from '@/lib/saas/plans';
@@ -13,8 +21,10 @@ export async function GET(req: NextRequest) {
     const session = requireManagementSession(rawSession);
     const { searchParams } = new URL(req.url);
     const branchId = searchParams.get('branchId') || null;
-    const args = branchId ? [session.businessId, branchId] : [session.businessId];
-    await getDb();
+    const db = await getDb();
+    const scope = await resolveScopedBranchFilter(session, branchId, 'view loss prevention alerts', { tx: db });
+    const fLpa = buildSqlBranchFilter('lpa.branch_id', scope);
+    const fAl = buildSqlBranchFilter('al.branch_id', scope);
     const { alerts, auditLogs } = await withTenantTransaction(session.businessId, async (tx) => {
       const alertRows = await tx
         .prepare(
@@ -23,13 +33,13 @@ export async function GET(req: NextRequest) {
            LEFT JOIN users u ON u.id = lpa.employee_user_id
            LEFT JOIN departments d ON d.id = lpa.department_id
            LEFT JOIN branches b ON b.id = lpa.branch_id
-           WHERE lpa.business_id = ? ${branchId ? 'AND lpa.branch_id = ?' : ''}
+           WHERE lpa.business_id = ? ${fLpa.clause}
            ORDER BY
              CASE lpa.risk_level WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END,
              lpa.created_at DESC
            LIMIT 150`
         )
-        .all(...args);
+        .all(session.businessId, ...fLpa.args);
 
       const logRows = await tx
         .prepare(
@@ -37,10 +47,10 @@ export async function GET(req: NextRequest) {
            FROM audit_logs al
            LEFT JOIN departments d ON d.id = al.department_id
            LEFT JOIN branches b ON b.id = al.branch_id
-           WHERE al.business_id = ? ${branchId ? 'AND al.branch_id = ?' : ''}
+           WHERE al.business_id = ? ${fAl.clause}
            ORDER BY al.created_at DESC LIMIT 200`
         )
-        .all(...args);
+        .all(session.businessId, ...fAl.args);
 
       return { alerts: alertRows, auditLogs: logRows };
     });
@@ -72,6 +82,11 @@ export async function PATCH(req: NextRequest) {
       if (!existing) {
         return { notFound: true as const };
       }
+      if (existing.branch_id) {
+        await assertBranchAccessOrAlert(session, String(existing.branch_id), 'update loss prevention alert', { tx });
+      } else if (getAuthorizedBranchIds(session) !== 'ALL') {
+        return { forbiddenCompanyWide: true as const };
+      }
 
       await tx
         .prepare(
@@ -92,9 +107,15 @@ export async function PATCH(req: NextRequest) {
         newValue: { investigationStatus: status, resolutionNotes: notes },
       });
 
-      return { notFound: false as const };
+      return { notFound: false as const, forbiddenCompanyWide: false as const };
     });
 
+    if ('forbiddenCompanyWide' in result && result.forbiddenCompanyWide) {
+      return NextResponse.json(
+        { error: 'Company-wide loss prevention alerts require company-wide management authority' },
+        { status: 403 }
+      );
+    }
     if (result.notFound) {
       return NextResponse.json({ error: 'Alert not found' }, { status: 404 });
     }

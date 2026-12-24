@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
-import { requirePermission, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
+import {
+  assertBranchAccessOrAlert,
+  requirePermission,
+  requireSession,
+  requireTenantStaffSession,
+} from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { reconcileRiderCashRemittance } from '@/lib/domain/delivery';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
@@ -17,6 +22,12 @@ export async function POST(req: NextRequest) {
 
     if (!body.deliveryId) {
       return NextResponse.json({ error: 'deliveryId is required' }, { status: 400 });
+    }
+    const deliv = (await db
+      .prepare(`SELECT id, branch_id FROM deliveries WHERE id = ? AND business_id = ?`)
+      .get(String(body.deliveryId), session.businessId)) as { id: string; branch_id: string } | undefined;
+    if (deliv?.branch_id) {
+      await assertBranchAccessOrAlert(session, deliv.branch_id, 'reconcile rider cash remittance', { tx: db });
     }
 
     const result = await reconcileRiderCashRemittance(db, {

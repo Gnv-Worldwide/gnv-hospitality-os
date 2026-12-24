@@ -1,11 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTransaction } from '@/lib/db/client';
 import {
+  assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
+  buildSqlBranchFilter,
   hasPermission,
   requirePermission,
   requireSession,
   requireTenantStaffSession,
+  resolveScopedBranchFilter,
 } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { registerPropertyCustomer } from '@/lib/domain/customers';
@@ -19,9 +22,14 @@ export async function GET(req: NextRequest) {
     const rawSession = await requireSession(req);
     const session = requireTenantStaffSession(rawSession);
     const { searchParams } = new URL(req.url);
-    const branchId = searchParams.get('branchId') || session.branchId;
+    const branchId = searchParams.get('branchId') || null;
 
     const db = await getDb();
+    const scope = await resolveScopedBranchFilter(session, branchId, 'view staff billing tables and folios', { tx: db });
+    const fR = buildSqlBranchFilter('r.branch_id', scope);
+    const fPlain = buildSqlBranchFilter('branch_id', scope);
+    const fF = buildSqlBranchFilter('f.branch_id', scope);
+
     const rooms = await db
       .prepare(
         `SELECT r.id, r.room_number, r.status, rc.name AS category_name,
@@ -31,28 +39,28 @@ export async function GET(req: NextRequest) {
                 (SELECT res.guest_phone FROM reservations res WHERE res.room_id = r.id AND res.status = 'checked_in' ORDER BY res.created_at DESC LIMIT 1) AS active_guest_phone
          FROM rooms r
          JOIN room_categories rc ON rc.id = r.category_id
-         WHERE r.business_id = ? ${branchId ? 'AND r.branch_id = ?' : ''} AND r.is_active = 1
+         WHERE r.business_id = ? ${fR.clause} AND r.is_active = 1
          ORDER BY r.room_number ASC`
       )
-      .all(...(branchId ? [session.businessId, branchId] : [session.businessId]));
+      .all(session.businessId, ...fR.args);
 
     const tables = await db
       .prepare(
         `SELECT id, table_number, zone, capacity, status FROM tables
-         WHERE business_id = ? ${branchId ? 'AND branch_id = ?' : ''}
+         WHERE business_id = ? ${fPlain.clause}
          ORDER BY table_number ASC`
       )
-      .all(...(branchId ? [session.businessId, branchId] : [session.businessId]));
+      .all(session.businessId, ...fPlain.args);
 
     const openFolios = await db
       .prepare(
         `SELECT f.*, br.name AS branch_name
          FROM customer_folios f
          JOIN branches br ON br.id = f.branch_id
-         WHERE f.business_id = ? ${branchId ? 'AND f.branch_id = ?' : ''} AND f.status IN ('open', 'partial')
+         WHERE f.business_id = ? ${fF.clause} AND f.status IN ('open', 'partial')
          ORDER BY f.updated_at DESC LIMIT 50`
       )
-      .all(...(branchId ? [session.businessId, branchId] : [session.businessId]));
+      .all(session.businessId, ...fF.args);
 
     return NextResponse.json({ rooms, tables, openFolios });
   } catch (err) {
@@ -67,13 +75,15 @@ export async function POST(req: NextRequest) {
     requirePermission(session, PERMISSIONS.BILLING_ADD_CHARGE);
 
     const body = await req.json();
-    await assertSubscriptionAccess(await getDb(), session.businessId);
+    const db = await getDb();
+    await assertSubscriptionAccess(db, session.businessId);
     const departmentId = String(body.departmentId || session.departmentId || '');
     if (departmentId) {
       await assertDepartmentAccessOrAlert(session, departmentId, 'add customer bill');
     }
 
     const branchId = String(body.branchId || session.branchId || '');
+    await assertBranchAccessOrAlert(session, branchId, 'add customer bill', { tx: db });
     const locationType = (body.locationType || 'walk_in') as LocationType;
 
     const wantsPaymentNow = Boolean(body.collectPaymentNow) && Array.isArray(body.payments) && body.payments.length > 0;

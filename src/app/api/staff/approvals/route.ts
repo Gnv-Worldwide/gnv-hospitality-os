@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTransaction } from '@/lib/db/client';
 import {
+  assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
   requireSession,
   requireTenantStaffSession,
@@ -47,10 +48,24 @@ export async function POST(req: NextRequest) {
     await assertSubscriptionAccess(db, session.businessId);
     const deptRow = departmentId
       ? ((await db
-          .prepare(`SELECT branch_id FROM departments WHERE id = ?`)
-          .get(departmentId)) as { branch_id: string } | undefined)
+          .prepare(`SELECT id, branch_id FROM departments WHERE id = ? AND business_id = ? LIMIT 1`)
+          .get(departmentId, session.businessId)) as { id: string; branch_id: string } | undefined)
       : undefined;
-    const branchId = String(body.branchId || session.branchId || deptRow?.branch_id || '');
+    if (departmentId && !deptRow) {
+      return NextResponse.json({ error: 'Department not found for this business' }, { status: 404 });
+    }
+    const requestedBranchId = body.branchId ? String(body.branchId).trim() : '';
+    const branchId = requestedBranchId || String(deptRow?.branch_id || session.branchId || '').trim();
+    if (!branchId) {
+      return NextResponse.json({ error: 'Branch ID is required to submit an approval request' }, { status: 400 });
+    }
+    if (deptRow && String(deptRow.branch_id) !== branchId) {
+      return NextResponse.json(
+        { error: 'Selected department does not belong to the requested branch' },
+        { status: 400 }
+      );
+    }
+    await assertBranchAccessOrAlert(session, branchId, 'submit approval request', { tx: db });
 
     const res = await withTransaction((tx) =>
       submitApprovalRequest(tx, {
