@@ -13,6 +13,7 @@ export async function GET(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
     const session = requireManagementSession(rawSession);
+    requirePermission(session, PERMISSIONS.BUSINESS_SETTINGS_MANAGE);
     const db = await getDb();
 
     const business = (await db

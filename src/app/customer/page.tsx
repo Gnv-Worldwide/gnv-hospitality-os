@@ -33,6 +33,7 @@ import { BrandLoadingScreen } from '@/components/ui/BrandLoadingScreen';
 import { PanelSkeleton } from '@/components/ui/PanelSkeleton';
 import { subscribeRealtimeChannels } from '@/lib/events/realtime-client';
 import { checkClientAuthMe } from '@/lib/auth/client-session';
+import { resolveAuthorizedPortalPath } from '@/lib/auth/session-config';
 import {
   CartBusinessMeta,
   resolveMenuImage,
@@ -360,7 +361,7 @@ function CustomerPortalContent() {
     }
     const meUser = authCheck.user;
     if (meUser.portalType !== 'customer') {
-      router.push(meUser.portalType === 'ceo' ? '/manager' : '/staff');
+      router.push(resolveAuthorizedPortalPath(meUser));
       return;
     }
     setUser(meUser as never);

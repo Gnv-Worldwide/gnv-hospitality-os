@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 
 const PRIVATE_API_PREFIXES = [
   '/api/auth/',
+  '/api/ceo/',
   '/api/manager/',
   '/api/staff/',
   '/api/rider/',

@@ -2032,6 +2032,10 @@ export async function getBusinessSubscriptionSummary(db: DbClient, businessId: s
     ? String(bizRow.trial_ends_at)
     : null;
   const timing = formatRemainingTrialTime(expiresAt);
+  const pendingInvRow = (await db
+    .prepare(`SELECT COUNT(*) AS cnt FROM employee_invitations WHERE business_id = ? AND status = 'pending'`)
+    .get(businessId)) as { cnt: number } | undefined;
+  const maxStaffLimit = Number(sub.max_staff || 3);
 
   return {
     subscription: {
@@ -2073,7 +2077,10 @@ export async function getBusinessSubscriptionSummary(db: DbClient, businessId: s
     },
     usage: {
       activeStaff: activeStaffCount,
-      maxStaff: Number(sub.max_staff || 3),
+      maxStaff: maxStaffLimit,
+      availableStaff: Math.max(0, maxStaffLimit - activeStaffCount),
+      overStaffLimit: activeStaffCount > maxStaffLimit,
+      pendingInvitations: Number(pendingInvRow?.cnt || 0),
       activeBranches: Number(occupiedBranchRow.cnt),
       occupiedBranches: Number(occupiedBranchRow.cnt),
       liveActiveBranches: Number(liveBranchRow.cnt),
@@ -2143,6 +2150,172 @@ export async function countBillableActiveStaff(db: DbClient, businessId: string)
     .get(businessId)) as { cnt: number } | undefined;
 
   return Number(empRow?.cnt || 0) + Number(unlinkedRiderRow?.cnt || 0);
+}
+
+export interface BusinessWorkforceSummary {
+  totalEmployees: number;
+  activeEmployees: number;
+  suspendedEmployees: number;
+  terminatedEmployees: number;
+  archivedEmployees: number;
+  managersCount: number;
+  accountantsCount: number;
+  operationalStaffCount: number;
+  usedStaffSeats: number;
+  maxStaffSeats: number;
+  availableStaffSeats: number;
+  pendingInvitations: number;
+  overStaffLimit: boolean;
+  planCode: string;
+  planName: string;
+  seatLimitMessage: string | null;
+  branchAllocation: Array<{
+    branchId: string;
+    branchName: string;
+    branchCode: string;
+    branchStatus: string;
+    activeCount: number;
+    totalCount: number;
+  }>;
+  departmentAllocation: Array<{
+    departmentId: string;
+    departmentName: string;
+    departmentType: string;
+    branchId: string;
+    branchName: string;
+    activeCount: number;
+  }>;
+}
+
+/**
+ * Returns authoritative workforce headcounts, role breakdowns, branch/department
+ * allocations, and subscription seat usage (with verified business owner excluded).
+ */
+export async function getBusinessWorkforceSummary(
+  db: DbClient,
+  businessId: string
+): Promise<BusinessWorkforceSummary> {
+  const counts = (await db
+    .prepare(
+      `SELECT
+         COUNT(*) AS total_count,
+         SUM(CASE WHEN e.status = 'active' THEN 1 ELSE 0 END) AS active_count,
+         SUM(CASE WHEN e.status = 'suspended' THEN 1 ELSE 0 END) AS suspended_count,
+         SUM(CASE WHEN e.status = 'terminated' THEN 1 ELSE 0 END) AS terminated_count,
+         SUM(CASE WHEN e.status = 'archived' THEN 1 ELSE 0 END) AS archived_count,
+         SUM(CASE WHEN e.status = 'active' AND e.role IN ('manager', 'branch_manager', 'delivery_manager') THEN 1 ELSE 0 END) AS managers_count,
+         SUM(CASE WHEN e.status = 'active' AND e.role = 'accountant' THEN 1 ELSE 0 END) AS accountants_count
+       FROM employees e
+       JOIN businesses b ON b.id = e.business_id
+       LEFT JOIN users u ON u.id = e.user_id
+       WHERE e.business_id = ?
+         AND NOT (
+           b.owner_user_id IS NOT NULL
+           AND e.user_id = b.owner_user_id
+           AND e.role = 'ceo'
+           AND COALESCE(u.portal_type, '') = 'ceo'
+         )`
+    )
+    .get(businessId)) as Record<string, unknown> | undefined;
+
+  const usedStaffSeats = await countBillableActiveStaff(db, businessId);
+  const sub = (await db
+    .prepare(
+      `SELECT s.max_staff, s.plan_code, p.name AS plan_name
+       FROM subscriptions s
+       LEFT JOIN subscription_plans p ON p.code = s.plan_code
+       WHERE s.business_id = ?
+       ORDER BY s.created_at DESC LIMIT 1`
+    )
+    .get(businessId)) as { max_staff?: number; plan_code?: string; plan_name?: string } | undefined;
+
+  const pendingRow = (await db
+    .prepare(`SELECT COUNT(*) AS cnt FROM employee_invitations WHERE business_id = ? AND status = 'pending'`)
+    .get(businessId)) as { cnt: number } | undefined;
+
+  const branchRows = (await db
+    .prepare(
+      `SELECT b.id AS branch_id, b.name AS branch_name, b.code AS branch_code, b.status AS branch_status,
+              SUM(CASE WHEN e.id IS NOT NULL AND e.status = 'active'
+                AND NOT (biz.owner_user_id IS NOT NULL AND e.user_id = biz.owner_user_id AND e.role = 'ceo' AND COALESCE(u.portal_type, '') = 'ceo')
+                THEN 1 ELSE 0 END) AS active_count,
+              SUM(CASE WHEN e.id IS NOT NULL
+                AND NOT (biz.owner_user_id IS NOT NULL AND e.user_id = biz.owner_user_id AND e.role = 'ceo' AND COALESCE(u.portal_type, '') = 'ceo')
+                THEN 1 ELSE 0 END) AS total_count
+       FROM branches b
+       JOIN businesses biz ON biz.id = b.business_id
+       LEFT JOIN employees e ON e.branch_id = b.id AND e.business_id = b.business_id
+       LEFT JOIN users u ON u.id = e.user_id
+       WHERE b.business_id = ?
+       GROUP BY b.id, b.name, b.code, b.status
+       ORDER BY b.is_primary DESC, b.name ASC`
+    )
+    .all(businessId)) as Array<Record<string, unknown>>;
+
+  const deptRows = (await db
+    .prepare(
+      `SELECT d.id AS department_id, d.name AS department_name, d.type AS department_type,
+              d.branch_id, b.name AS branch_name,
+              SUM(CASE WHEN e.id IS NOT NULL AND e.status = 'active'
+                AND NOT (biz.owner_user_id IS NOT NULL AND e.user_id = biz.owner_user_id AND e.role = 'ceo' AND COALESCE(u.portal_type, '') = 'ceo')
+                THEN 1 ELSE 0 END) AS active_count
+       FROM departments d
+       JOIN branches b ON b.id = d.branch_id
+       JOIN businesses biz ON biz.id = d.business_id
+       LEFT JOIN employees e ON e.department_id = d.id AND e.business_id = d.business_id
+       LEFT JOIN users u ON u.id = e.user_id
+       WHERE d.business_id = ?
+       GROUP BY d.id, d.name, d.type, d.branch_id, b.name
+       ORDER BY b.name ASC, d.name ASC`
+    )
+    .all(businessId)) as Array<Record<string, unknown>>;
+
+  const activeEmployees = Number(counts?.active_count || 0);
+  const managersCount = Number(counts?.managers_count || 0);
+  const accountantsCount = Number(counts?.accountants_count || 0);
+  const maxStaffSeats = Number(sub?.max_staff || 3);
+  const availableStaffSeats = Math.max(0, maxStaffSeats - usedStaffSeats);
+  const overStaffLimit = usedStaffSeats > maxStaffSeats;
+  const seatLimitMessage = overStaffLimit
+    ? `Active staff seats (${usedStaffSeats}/${maxStaffSeats}) exceed your ${sub?.plan_name || 'current'} plan limit after downgrade. Existing staff remain active; upgrade your plan or suspend/archive unused accounts before adding new staff.`
+    : usedStaffSeats >= maxStaffSeats
+      ? `All ${maxStaffSeats} staff seats on your ${sub?.plan_name || 'current'} plan are in use. Upgrade your plan or suspend/archive an existing employee to free a seat.`
+      : null;
+
+  return {
+    totalEmployees: Number(counts?.total_count || 0),
+    activeEmployees,
+    suspendedEmployees: Number(counts?.suspended_count || 0),
+    terminatedEmployees: Number(counts?.terminated_count || 0),
+    archivedEmployees: Number(counts?.archived_count || 0),
+    managersCount,
+    accountantsCount,
+    operationalStaffCount: Math.max(0, activeEmployees - managersCount - accountantsCount),
+    usedStaffSeats,
+    maxStaffSeats,
+    availableStaffSeats,
+    pendingInvitations: Number(pendingRow?.cnt || 0),
+    overStaffLimit,
+    planCode: String(sub?.plan_code || 'essential'),
+    planName: String(sub?.plan_name || 'Essential'),
+    seatLimitMessage,
+    branchAllocation: branchRows.map((r) => ({
+      branchId: String(r.branch_id),
+      branchName: String(r.branch_name),
+      branchCode: String(r.branch_code),
+      branchStatus: String(r.branch_status || 'active'),
+      activeCount: Number(r.active_count || 0),
+      totalCount: Number(r.total_count || 0),
+    })),
+    departmentAllocation: deptRows.map((r) => ({
+      departmentId: String(r.department_id),
+      departmentName: String(r.department_name),
+      departmentType: String(r.department_type),
+      branchId: String(r.branch_id),
+      branchName: String(r.branch_name),
+      activeCount: Number(r.active_count || 0),
+    })),
+  };
 }
 
 export async function countOccupiedBranches(db: DbClient, businessId: string): Promise<number> {

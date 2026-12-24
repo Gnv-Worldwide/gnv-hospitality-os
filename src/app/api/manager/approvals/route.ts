@@ -3,10 +3,12 @@ import { getDb, withTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   buildSqlBranchFilter,
+  hasPermission,
   requireManagementSession,
   requireSession,
   resolveScopedBranchFilter,
 } from '@/lib/auth/session';
+import { PERMISSIONS } from '@/lib/auth/permissions';
 import { reviewApprovalRequest } from '@/lib/domain/approvals';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
@@ -15,6 +17,14 @@ export async function GET(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
     const session = requireManagementSession(rawSession);
+    if (
+      !hasPermission(session, PERMISSIONS.STAFF_MANAGE) &&
+      !hasPermission(session, PERMISSIONS.INVENTORY_APPROVE) &&
+      !hasPermission(session, PERMISSIONS.POS_REFUND_ISSUE) &&
+      !hasPermission(session, PERMISSIONS.REPORTS_EXECUTIVE)
+    ) {
+      return NextResponse.json({ error: 'Approval management permission is required.' }, { status: 403 });
+    }
     const { searchParams } = new URL(req.url);
     const branchId = searchParams.get('branchId') || null;
     const status = searchParams.get('status') || null;
@@ -55,6 +65,13 @@ export async function POST(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
     const session = requireManagementSession(rawSession);
+    if (
+      !hasPermission(session, PERMISSIONS.INVENTORY_APPROVE) &&
+      !hasPermission(session, PERMISSIONS.POS_REFUND_ISSUE) &&
+      !hasPermission(session, PERMISSIONS.STAFF_MANAGE)
+    ) {
+      return NextResponse.json({ error: 'Approval decision permission is required.' }, { status: 403 });
+    }
     const body = await req.json();
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);

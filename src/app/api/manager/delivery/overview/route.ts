@@ -23,12 +23,6 @@ export async function GET(req: NextRequest) {
     const rawSession = await requireSession(req);
     const session = requireTenantStaffSession(rawSession);
     requirePermission(session, PERMISSIONS.DELIVERY_MANAGE);
-    if (getAuthorizedBranchIds(session) !== 'ALL') {
-      return NextResponse.json(
-        { error: 'Company-wide delivery settings require CEO or company-wide management authority.' },
-        { status: 403 }
-      );
-    }
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId);
     const { searchParams } = new URL(req.url);

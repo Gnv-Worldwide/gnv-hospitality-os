@@ -4,16 +4,19 @@ import React, { useCallback, useEffect, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import {
+  AlertTriangle,
   ChefHat,
   ClipboardList,
   DollarSign,
   FileText,
   LayoutDashboard,
   Lock,
+  LogOut,
   Package,
   Plus,
   Receipt,
   Send,
+  Shield,
   ShoppingBag,
   User,
   Wallet,
@@ -26,7 +29,7 @@ import { formatMoney } from '@/lib/utils/format';
 import { subscribeRealtimeChannels } from '@/lib/events/realtime-client';
 import { clearSensitiveOfflineCache, enqueueOfflineTx, loadAuthorizedCache, saveAuthorizedCache } from '@/lib/offline/idb';
 import { checkClientAuthMe, confirmSessionStillAuthenticated } from '@/lib/auth/client-session';
-import type { ClientSessionPolicy } from '@/lib/auth/session-config';
+import { resolveAuthorizedPortalPath, type ClientSessionPolicy } from '@/lib/auth/session-config';
 
 const ReceptionPanel = dynamic(() => import('@/components/staff/ReceptionPanel').then((m) => m.ReceptionPanel), { loading: () => <PanelSkeleton /> });
 const ShiftClosingPanel = dynamic(() => import('@/components/staff/ShiftClosingPanel').then((m) => m.ShiftClosingPanel), { loading: () => <PanelSkeleton /> });
@@ -35,6 +38,7 @@ const StaffApprovalsAndCountPanel = dynamic(() => import('@/components/staff/Cas
 const AddCustomerBillPanel = dynamic(() => import('@/components/staff/AddCustomerBillPanel').then((m) => m.AddCustomerBillPanel), { loading: () => <PanelSkeleton /> });
 const ReceiptPreviewModal = dynamic(() => import('@/components/receipts/ReceiptPreviewModal').then((m) => m.ReceiptPreviewModal));
 const DeviceSessionsPanel = dynamic(() => import('@/components/ui/DeviceSessionsPanel').then((m) => m.DeviceSessionsPanel), { loading: () => <PanelSkeleton /> });
+const SecurityOperationsPanel = dynamic(() => import('@/components/staff/SecurityOperationsPanel').then((m) => m.SecurityOperationsPanel), { loading: () => <PanelSkeleton /> });
 import {
   DepartmentOrderRespondModal,
   NotificationPrefsBar,
@@ -53,9 +57,10 @@ interface StaffWorkspace {
   };
   business: { name: string; currency: string; tax_rate: number; service_charge_rate: number; logo_url?: string };
   branch: { id: string; name: string; closing_time: string; timezone: string };
-  department: { id: string; name: string; type: string; description: string };
+  department: { id: string; name: string; type: string; description: string } | null;
+  securityMode?: boolean;
   availableDepartments: Array<{ id: string; name: string; type: string }>;
-  activeShift: { id: string; business_date: string; scheduled_close_at: string };
+  activeShift: { id: string; business_date: string; scheduled_close_at: string } | null;
   products: Array<{
     id: string;
     name: string;
@@ -137,6 +142,8 @@ export default function StaffPortalPage() {
   const [selectedDeptId, setSelectedDeptId] = useState<string>('');
   const [activeTab, setActiveTab] = useState('dashboard');
   const [feedback, setFeedback] = useState<string>('');
+  const [workspaceError, setWorkspaceError] = useState<{ title: string; message: string; code?: string } | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
   const [receiptFolioId, setReceiptFolioId] = useState<string | null>(null);
   const [respondModal, setRespondModal] = useState<{
     deptOrderId: string;
@@ -198,7 +205,17 @@ export default function StaffPortalPage() {
       if (authCheck.sessionPolicy) {
         setSessionPolicy(authCheck.sessionPolicy);
       }
+      if (
+        authCheck.user.portalType === 'customer' ||
+        authCheck.user.portalType === 'platform_admin' ||
+        authCheck.user.role === 'rider' ||
+        authCheck.user.role === 'accountant'
+      ) {
+        router.replace(resolveAuthorizedPortalPath(authCheck.user));
+        return;
+      }
 
+      setWorkspaceError(null);
       const qs = selectedDeptId ? `?departmentId=${encodeURIComponent(selectedDeptId)}` : '';
       const [res, menuRes] = await Promise.all([
         fetch(`/api/staff/workspace${qs}`),
@@ -212,11 +229,41 @@ export default function StaffPortalPage() {
         }
         return;
       }
-      if (res.status === 403) {
-        setFeedback('Your account does not have permission to access this staff workspace.');
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          code?: string;
+          requiresDepartmentAssignment?: boolean;
+        };
+        if (
+          res.status === 409 ||
+          res.status === 404 ||
+          errJson.requiresDepartmentAssignment ||
+          errJson.code === 'NO_ASSIGNED_DEPARTMENT' ||
+          errJson.code === 'DEPARTMENT_INACTIVE'
+        ) {
+          setWorkspaceError({
+            title: 'No Department Assigned',
+            message:
+              errJson.error ||
+              'No active department is assigned to your account. Please contact your manager or CEO to receive a department assignment.',
+            code: errJson.code,
+          });
+        } else if (res.status === 403) {
+          setWorkspaceError({
+            title: 'Workspace Access Restricted',
+            message: errJson.error || 'Your account does not have permission to access this staff workspace.',
+            code: errJson.code,
+          });
+        } else {
+          setWorkspaceError({
+            title: 'Workspace Unavailable',
+            message: errJson.error || 'Unable to load your staff operations workspace. Please sign out and try again.',
+            code: errJson.code,
+          });
+        }
         return;
       }
-      if (!res.ok) return;
       const json = (await res.json()) as StaffWorkspace;
       setWorkspace(json);
       if (json.notificationPreferences) setNotifPrefs(json.notificationPreferences);
@@ -310,6 +357,56 @@ export default function StaffPortalPage() {
     };
   }, [hasWorkspace, loadWorkspace, selectedDeptId]);
 
+  const handleSignOut = async () => {
+    setSigningOut(true);
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+      await clearSensitiveOfflineCache();
+      router.push('/staff/login');
+    } finally {
+      setSigningOut(false);
+    }
+  };
+
+  if (workspaceError) {
+    return (
+      <div className="min-h-screen bg-[var(--bg-app)] flex items-center justify-center p-6">
+        <div className="w-full max-w-md rounded-2xl border border-amber-500/40 bg-[var(--bg-surface)] p-6 space-y-4 shadow-2xl text-center">
+          <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center mx-auto">
+            <AlertTriangle className="w-6 h-6 text-amber-400" />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="text-lg font-bold text-[var(--text-primary)]">{workspaceError.title}</h1>
+            <p className="text-xs leading-relaxed text-[var(--text-secondary)]">{workspaceError.message}</p>
+            {workspaceError.title === 'No Department Assigned' && (
+              <p className="text-[11px] text-amber-300/90 pt-1">
+                Please contact your manager or CEO to receive a department assignment before accessing operations.
+              </p>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+            <button
+              type="button"
+              onClick={loadWorkspace}
+              className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] hover:bg-[var(--bg-surface)] px-4 py-2 text-xs font-semibold"
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              disabled={signingOut}
+              onClick={handleSignOut}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white px-4 py-2 text-xs font-semibold"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              {signingOut ? 'Signing Out...' : 'Sign Out'}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!workspace) {
     return (
       <BrandLoadingScreen
@@ -321,36 +418,64 @@ export default function StaffPortalPage() {
 
   const { session, business, branch, department, products, departmentOrders, transactions, closingReports } = workspace;
   const currency = business.currency || 'NGN';
-  const isReception = department.type === 'reception';
+  const isSecurityRole =
+    Boolean(workspace.securityMode) || session.role === 'security' || department?.type === 'security';
+  const isReception = !isSecurityRole && department?.type === 'reception';
+  const deptIdSafe = department?.id || '';
+  const deptNameSafe = department?.name || (isSecurityRole ? 'Security & Gate Operations' : 'Operations');
   const perms = session.permissions || [];
   const hasPerm = (p: string) => session.role === 'ceo' || perms.includes(p);
 
-  const navItems: NavItem[] = [
-    { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard className="w-4 h-4" /> },
-    { id: 'add-bill', label: 'Add Customer Bill', icon: <Receipt className="w-4 h-4" /> },
-    {
-      id: 'orders',
-      label: isReception ? 'Bookings & Rooms' : 'Orders & POS',
-      icon: isReception ? <ClipboardList className="w-4 h-4" /> : department.type === 'bar' ? <Wine className="w-4 h-4" /> : <ChefHat className="w-4 h-4" />,
-      badge: departmentOrders.filter((o) => !['completed', 'cancelled'].includes(o.status)).length,
-    },
-    ...(hasPerm('inventory.view') || hasPerm('pos.orders.manage')
-      ? [{ id: 'products', label: 'Products & Menu', icon: <ShoppingBag className="w-4 h-4" /> }]
-      : []),
-    ...(hasPerm('inventory.view')
-      ? [{ id: 'inventory', label: 'Inventory & Waste', icon: <Package className="w-4 h-4" /> }]
-      : []),
-    { id: 'transactions', label: 'Transactions', icon: <DollarSign className="w-4 h-4" /> },
-    ...(hasPerm('pos.payments.collect')
-      ? [{ id: 'cashier', label: 'Cashier Drawer', icon: <Wallet className="w-4 h-4" /> }]
-      : []),
-    { id: 'approvals', label: 'Counts & Approvals', icon: <Send className="w-4 h-4" /> },
-    ...(hasPerm('shift.open_close')
-      ? [{ id: 'shift', label: 'Shift Closing', icon: <Lock className="w-4 h-4" /> }]
-      : []),
-    { id: 'reports', label: 'Reports', icon: <FileText className="w-4 h-4" /> },
-    { id: 'profile', label: 'Profile', icon: <User className="w-4 h-4" /> },
-  ];
+  const navItems: NavItem[] = isSecurityRole
+    ? [
+        { id: 'dashboard', label: 'Security Desk', icon: <Shield className="w-4 h-4" /> },
+        ...(department && hasPerm('shift.open_close')
+          ? [{ id: 'shift', label: 'Shift Handover', icon: <Lock className="w-4 h-4" /> }]
+          : []),
+        { id: 'profile', label: 'Profile', icon: <User className="w-4 h-4" /> },
+      ]
+    : [
+        { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard className="w-4 h-4" /> },
+        ...(hasPerm('billing.add_charge')
+          ? [{ id: 'add-bill', label: 'Add Customer Bill', icon: <Receipt className="w-4 h-4" /> }]
+          : []),
+        ...(isReception || hasPerm('pos.orders.manage') || hasPerm('pos.orders.view')
+          ? [
+              {
+                id: 'orders',
+                label: isReception ? 'Bookings & Rooms' : 'Orders & POS',
+                icon: isReception ? (
+                  <ClipboardList className="w-4 h-4" />
+                ) : department?.type === 'bar' ? (
+                  <Wine className="w-4 h-4" />
+                ) : (
+                  <ChefHat className="w-4 h-4" />
+                ),
+                badge: departmentOrders.filter((o) => !['completed', 'cancelled'].includes(o.status)).length,
+              },
+            ]
+          : []),
+        ...(hasPerm('inventory.view') || hasPerm('pos.orders.manage')
+          ? [{ id: 'products', label: 'Products & Menu', icon: <ShoppingBag className="w-4 h-4" /> }]
+          : []),
+        ...(hasPerm('inventory.view')
+          ? [{ id: 'inventory', label: 'Inventory & Waste', icon: <Package className="w-4 h-4" /> }]
+          : []),
+        ...(hasPerm('pos.payments.collect') || hasPerm('pos.orders.view')
+          ? [{ id: 'transactions', label: 'Transactions', icon: <DollarSign className="w-4 h-4" /> }]
+          : []),
+        ...(hasPerm('pos.payments.collect')
+          ? [{ id: 'cashier', label: 'Cashier Drawer', icon: <Wallet className="w-4 h-4" /> }]
+          : []),
+        ...(department
+          ? [{ id: 'approvals', label: 'Counts & Approvals', icon: <Send className="w-4 h-4" /> }]
+          : []),
+        ...(department && hasPerm('shift.open_close')
+          ? [{ id: 'shift', label: 'Shift Closing', icon: <Lock className="w-4 h-4" /> }]
+          : []),
+        { id: 'reports', label: 'Reports', icon: <FileText className="w-4 h-4" /> },
+        { id: 'profile', label: 'Profile', icon: <User className="w-4 h-4" /> },
+      ];
 
   const handleAdvanceStatus = async (deptOrderId: string, nextStatus: string) => {
     const res = await fetch(`/api/staff/orders/${deptOrderId}/status`, {
@@ -379,7 +504,7 @@ export default function StaffPortalPage() {
 
     const payload = {
       branchId: branch.id,
-      departmentId: department.id,
+      departmentId: deptIdSafe,
       customerName: posCustomer || 'Walk-in Guest',
       orderType: 'dine_in',
       tableOrRoomLabel: posLabel,
@@ -468,12 +593,12 @@ export default function StaffPortalPage() {
 
   return (
     <PortalShell
-      portalTitle={`${business.name} — ${department.name}`}
-      subtitle={`${branch.name} • Shift Date: ${workspace.activeShift.business_date}`}
+      portalTitle={`${business.name} — ${deptNameSafe}`}
+      subtitle={`${branch.name} • Shift Date: ${workspace.activeShift?.business_date || 'Live Branch Operations'}`}
       businessLogoUrl={String(business.logo_url || '')}
       userId={sessionUserId}
       userName={session.fullName}
-      userRoleLabel={`${session.role?.toUpperCase()} • ${department.name}`}
+      userRoleLabel={`${session.role?.toUpperCase()} • ${deptNameSafe}`}
       sessionPolicy={sessionPolicy}
       logoutRedirectPath="/staff/login"
       navItems={navItems}
@@ -488,7 +613,7 @@ export default function StaffPortalPage() {
           <div className="flex items-center gap-2">
             {workspace.availableDepartments.length > 1 && (
               <select
-                value={department.id}
+                value={deptIdSafe}
                 onChange={(e) => setSelectedDeptId(e.target.value)}
                 className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium"
               >
@@ -507,19 +632,23 @@ export default function StaffPortalPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <NotificationPrefsBar
-              pendingNewCount={departmentOrders.filter((o) => o.status === 'received').length}
-              prefs={notifPrefs}
-              onSaved={(next) => setNotifPrefs(next)}
-            />
-            <button
-              type="button"
-              onClick={() => setActiveTab('add-bill')}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white px-3.5 py-2 text-xs font-bold shadow"
-            >
-              <Receipt className="w-3.5 h-3.5" /> ADD CUSTOMER BILL / ORDER
-            </button>
-            {hasPerm('shift.open_close') && (
+            {!isSecurityRole && (
+              <NotificationPrefsBar
+                pendingNewCount={departmentOrders.filter((o) => o.status === 'received').length}
+                prefs={notifPrefs}
+                onSaved={(next) => setNotifPrefs(next)}
+              />
+            )}
+            {!isSecurityRole && hasPerm('billing.add_charge') && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('add-bill')}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white px-3.5 py-2 text-xs font-bold shadow"
+              >
+                <Receipt className="w-3.5 h-3.5" /> ADD CUSTOMER BILL / ORDER
+              </button>
+            )}
+            {department && hasPerm('shift.open_close') && (
               <button
                 type="button"
                 onClick={() => setActiveTab('shift')}
@@ -532,11 +661,11 @@ export default function StaffPortalPage() {
         </div>
 
         {/* ADD CUSTOMER BILL / WALK-IN ORDER */}
-        {activeTab === 'add-bill' && (
+        {activeTab === 'add-bill' && department && (
           <AddCustomerBillPanel
             branchId={branch.id}
-            departmentId={department.id}
-            departmentName={department.name}
+            departmentId={deptIdSafe}
+            departmentName={deptNameSafe}
             currency={currency}
             taxRate={business.tax_rate}
             serviceChargeRate={business.service_charge_rate}
@@ -551,7 +680,9 @@ export default function StaffPortalPage() {
         {/* DASHBOARD */}
         {activeTab === 'dashboard' && (
           <div className="space-y-6">
-            {isReception ? (
+            {isSecurityRole ? (
+              <SecurityOperationsPanel branchId={branch.id} />
+            ) : isReception ? (
               <ReceptionPanel currency={currency} employeeName={session.fullName} branchId={branch.id} />
             ) : (
               <>
@@ -582,7 +713,7 @@ export default function StaffPortalPage() {
 
                 {/* Live Incoming Queue */}
                 <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4">
-                  <h2 className="text-sm font-semibold">Incoming {department.name} Order Queue</h2>
+                  <h2 className="text-sm font-semibold">Incoming {deptNameSafe} Order Queue</h2>
                   {departmentOrders.filter((o) => !['completed', 'cancelled'].includes(o.status)).length === 0 ? (
                     <div className="py-8 text-center text-xs text-[var(--text-secondary)]">
                       No active orders in queue right now.
@@ -1154,14 +1285,14 @@ export default function StaffPortalPage() {
         )}
 
         {/* CASHIER DRAWER */}
-        {activeTab === 'cashier' && (
-          <CashierDrawerPanel departmentId={department.id} currency={currency} onChanged={loadWorkspace} />
+        {activeTab === 'cashier' && department && (
+          <CashierDrawerPanel departmentId={deptIdSafe} currency={currency} onChanged={loadWorkspace} />
         )}
 
         {/* PHYSICAL COUNTS & MANAGEMENT APPROVALS */}
-        {activeTab === 'approvals' && (
+        {activeTab === 'approvals' && department && (
           <StaffApprovalsAndCountPanel
-            departmentId={department.id}
+            departmentId={deptIdSafe}
             products={products}
             orders={departmentOrders}
             currency={currency}
@@ -1170,8 +1301,8 @@ export default function StaffPortalPage() {
         )}
 
         {/* SHIFT CLOSING */}
-        {activeTab === 'shift' && (
-          <ShiftClosingPanel departmentId={department.id} currency={currency} onClosed={loadWorkspace} />
+        {activeTab === 'shift' && department && (
+          <ShiftClosingPanel departmentId={deptIdSafe} currency={currency} onClosed={loadWorkspace} />
         )}
 
         {/* DEPARTMENT REPORTS */}
@@ -1225,7 +1356,7 @@ export default function StaffPortalPage() {
               <div>Name: <strong>{session.fullName}</strong></div>
               <div>Email: <strong>{session.email}</strong></div>
               <div>Role: <strong className="uppercase">{session.role}</strong></div>
-              <div>Assigned Department: <strong>{department.name}</strong></div>
+              <div>Assigned Department: <strong>{deptNameSafe}</strong></div>
               <div>Branch: <strong>{branch.name}</strong></div>
               <div className="pt-2">
                 <div className="text-[var(--text-secondary)] mb-1">Granted Permissions:</div>

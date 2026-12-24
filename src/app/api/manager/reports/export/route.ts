@@ -6,9 +6,11 @@ import { getDb } from '@/lib/db/client';
 import {
   buildSqlBranchFilter,
   requireManagementSession,
+  requirePermission,
   requireSession,
   resolveScopedBranchFilter,
 } from '@/lib/auth/session';
+import { PERMISSIONS } from '@/lib/auth/permissions';
 import { computeExecutiveMetrics } from '@/lib/domain/accounting';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
@@ -17,6 +19,7 @@ export async function GET(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
     const session = requireManagementSession(rawSession);
+    requirePermission(session, PERMISSIONS.REPORTS_EXECUTIVE);
     const { searchParams } = new URL(req.url);
 
     const format = (searchParams.get('format') || 'excel').toLowerCase();

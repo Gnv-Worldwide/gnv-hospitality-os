@@ -193,10 +193,17 @@ export async function listBranchesWithSummary(
               mgr.full_name AS manager_name,
               mgr.email AS manager_email,
               (SELECT COUNT(*) FROM employees e
+               JOIN businesses bx ON bx.id = e.business_id
+               LEFT JOIN users ux ON ux.id = e.user_id
                WHERE e.business_id = b.business_id
                  AND e.branch_id = b.id
                  AND e.status = 'active'
-                 AND e.role != 'ceo') AS staff_count,
+                 AND NOT (
+                   bx.owner_user_id IS NOT NULL
+                   AND e.user_id = bx.owner_user_id
+                   AND e.role = 'ceo'
+                   AND COALESCE(ux.portal_type, '') = 'ceo'
+                 )) AS staff_count,
               (SELECT COUNT(*) FROM departments d
                WHERE d.business_id = b.business_id AND d.branch_id = b.id AND d.is_active = 1) AS active_department_count
        FROM branches b

@@ -22,7 +22,7 @@ import { PortalShell, NavItem } from '@/components/ui/PortalShell';
 import { BrandLoadingScreen } from '@/components/ui/BrandLoadingScreen';
 import { subscribeRealtimeChannels } from '@/lib/events/realtime-client';
 import { checkClientAuthMe, confirmSessionStillAuthenticated } from '@/lib/auth/client-session';
-import type { ClientSessionPolicy } from '@/lib/auth/session-config';
+import { resolveAuthorizedPortalPath, type ClientSessionPolicy } from '@/lib/auth/session-config';
 import { formatMoney } from '@/lib/utils/format';
 
 interface RiderWorkspaceData {
@@ -87,6 +87,10 @@ export default function RiderPortalPage() {
         return;
       }
       if (authCheck.status === 'transient_error') {
+        return;
+      }
+      if (authCheck.user.role !== 'rider' && !authCheck.user.riderId) {
+        router.replace(resolveAuthorizedPortalPath(authCheck.user));
         return;
       }
       setSessionUserId(String(authCheck.user.userId || authCheck.user.id || ''));

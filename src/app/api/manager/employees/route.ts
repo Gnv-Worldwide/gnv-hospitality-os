@@ -2,17 +2,25 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, nowIso, withTenantTransaction, type DbClient } from '@/lib/db/client';
 import { hashPasswordAsync, validateNewPasswordPolicy } from '@/lib/auth/crypto';
 import {
+  assertTrustedPermission,
+  assertCallerCanAssignAuthority,
+  resolveScopedBranchAndDepartment,
+  validateDelegatedBranchIds,
+  validateRequestedPermissions,
+  validateRequestedRole,
+} from '@/lib/auth/employee-authority';
+import {
+  applyPermissionOverrides,
   getStaffRoleRank,
   isCompanyWideManagementRole,
   isValidStaffRole,
   normalizeAndValidatePermissions,
+  parsePermissionOverrides,
   Permission,
   PERMISSIONS,
   ROLE_DEFAULT_PERMISSIONS,
-  StaffRole,
 } from '@/lib/auth/permissions';
 import {
-  assertBranchAccessOrAlert,
   assertSameBusinessOrAlert,
   AuthError,
   AuthSession,
@@ -23,181 +31,18 @@ import {
   requireSession,
   resolveScopedBranchFilter,
   revokeAllSessionsForUser,
-  TrustedEmployeeAuthority,
 } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { assertBranchOperational } from '@/lib/domain/branches';
-import { assertSubscriptionAccess, assertTransactionalQuota } from '@/lib/saas/subscriptions';
+import { isValidEmployeeEmail } from '@/lib/domain/workforce';
+import {
+  assertSubscriptionAccess,
+  assertTransactionalQuota,
+  getBusinessWorkforceSummary,
+} from '@/lib/saas/subscriptions';
 import { handleApiError, parseBoundedJson, safeJsonParse } from '@/lib/utils/format';
 
-const RESERVED_PLATFORM_ROLES = new Set(['super_admin', 'platform_admin', 'root']);
 const VALID_EMPLOYEE_STATUSES = new Set(['active', 'suspended', 'terminated', 'archived']);
-
-function assertTrustedPermission(caller: TrustedEmployeeAuthority, permission: Permission): void {
-  if (caller.isCeo) return;
-  if (!caller.permissionsSet.has(permission)) {
-    throw new AuthError(`Missing required permission: ${permission}`, 403, 'FORBIDDEN_PERMISSION');
-  }
-}
-
-function validateRequestedRole(rawRole: unknown): StaffRole {
-  const normalized = typeof rawRole === 'string' ? rawRole.trim() : '';
-  if (RESERVED_PLATFORM_ROLES.has(normalized.toLowerCase())) {
-    throw new AuthError('Platform administrator roles cannot be assigned by tenant users', 403, 'FORBIDDEN_ROLE_ESCALATION');
-  }
-  if (!isValidStaffRole(normalized)) {
-    throw new AuthError('Invalid employee role specified', 400, 'INVALID_ROLE');
-  }
-  return normalized;
-}
-
-function validateRequestedPermissions(rawPermissions: unknown, roleForDefault: StaffRole): Permission[] {
-  if (rawPermissions === undefined || rawPermissions === null) {
-    return [...ROLE_DEFAULT_PERMISSIONS[roleForDefault]];
-  }
-  if (!Array.isArray(rawPermissions)) {
-    throw new AuthError('Permissions must be provided as an array', 400, 'INVALID_PERMISSIONS');
-  }
-  const { valid, invalid } = normalizeAndValidatePermissions(rawPermissions);
-  if (invalid.length > 0) {
-    throw new AuthError(`Unrecognized permission(s): ${invalid.join(', ')}`, 400, 'INVALID_PERMISSIONS');
-  }
-  return valid;
-}
-
-function assertCallerCanAssignAuthority(
-  caller: TrustedEmployeeAuthority,
-  targetRole: StaffRole,
-  targetPermissions: Permission[],
-  options?: { allowExistingCeoRetained?: boolean }
-): void {
-  if (targetRole === 'ceo' && !options?.allowExistingCeoRetained) {
-    throw new AuthError(
-      'A business can have only one CEO / owner account. Secondary CEO accounts cannot be created or promoted.',
-      403,
-      'FORBIDDEN_ROLE_ESCALATION'
-    );
-  }
-
-  if (caller.isCeo) return;
-
-  if (getStaffRoleRank(targetRole) >= getStaffRoleRank(caller.role)) {
-    throw new AuthError(
-      'You cannot assign a role equal to or higher than your own authority',
-      403,
-      'FORBIDDEN_ROLE_ESCALATION'
-    );
-  }
-
-  if (targetPermissions.includes(PERMISSIONS.BUSINESS_SETTINGS_MANAGE)) {
-    throw new AuthError(
-      'Only the business CEO can grant business settings permissions',
-      403,
-      'FORBIDDEN_PERMISSION_ESCALATION'
-    );
-  }
-
-  for (const perm of targetPermissions) {
-    if (!caller.permissionsSet.has(perm)) {
-      throw new AuthError(
-        `You cannot grant a permission you do not hold: ${perm}`,
-        403,
-        'FORBIDDEN_PERMISSION_ESCALATION'
-      );
-    }
-  }
-}
-
-async function validateDelegatedBranchIds(
-  db: DbClient,
-  businessId: string,
-  caller: TrustedEmployeeAuthority,
-  rawDelegated: unknown,
-  primaryBranchId: string
-): Promise<string[]> {
-  if (rawDelegated === undefined || rawDelegated === null) {
-    return [];
-  }
-  if (!isCompanyWideManagementRole(caller)) {
-    throw new AuthError(
-      'Only the business CEO or company-wide general manager can assign multi-branch delegations.',
-      403,
-      'FORBIDDEN_ROLE_ESCALATION'
-    );
-  }
-  if (!Array.isArray(rawDelegated)) {
-    throw new AuthError('delegatedBranchIds must be an array of branch IDs.', 400, 'INVALID_BRANCH_DELEGATION');
-  }
-  const uniqueIds = Array.from(
-    new Set(
-      rawDelegated
-        .map((x) => (typeof x === 'string' ? x.trim() : ''))
-        .filter((x) => x.length > 0 && x !== primaryBranchId)
-    )
-  );
-  for (const brId of uniqueIds) {
-    const br = (await db
-      .prepare(`SELECT id, business_id, status FROM branches WHERE id = ? LIMIT 1`)
-      .get(brId)) as { id: string; business_id: string; status?: string } | undefined;
-    if (!br) {
-      throw new AuthError(`Delegated branch ${brId} was not found.`, 404, 'BRANCH_NOT_FOUND');
-    }
-    if (String(br.business_id) !== businessId) {
-      throw new AuthError('Cannot delegate access to a branch belonging to another business.', 403, 'FORBIDDEN_TENANT');
-    }
-    if (String(br.status || 'active') === 'archived') {
-      throw new AuthError(`Cannot delegate an archived branch (${brId}).`, 409, 'BRANCH_ARCHIVED');
-    }
-  }
-  return uniqueIds;
-}
-
-async function resolveScopedBranchAndDepartment(
-  db: DbClient,
-  session: AuthSession & { businessId: string },
-  caller: TrustedEmployeeAuthority,
-  branchId: string,
-  departmentId: string | null,
-  options?: { allowClosedBranch?: boolean }
-): Promise<void> {
-  if (!isCompanyWideManagementRole(caller)) {
-    if (!isBranchAuthorized(caller, branchId)) {
-      throw new AuthError(
-        'Branch managers can only manage employees within their assigned branch(es)',
-        403,
-        'FORBIDDEN_BRANCH'
-      );
-    }
-  }
-
-  const branch = (await db
-    .prepare(`SELECT id, business_id, status FROM branches WHERE id = ?`)
-    .get(branchId)) as { id: string; business_id: string; status?: string } | undefined;
-  if (!branch) {
-    throw new AuthError('Branch not found', 404, 'BRANCH_NOT_FOUND');
-  }
-  if (String(branch.business_id) !== session.businessId) {
-    await assertSameBusinessOrAlert(session, String(branch.business_id), 'manage employee in foreign branch');
-  }
-  if (String(branch.status || 'active') === 'archived' && !options?.allowClosedBranch) {
-    throw new AuthError('Cannot assign or transfer employees into an archived branch.', 409, 'BRANCH_ARCHIVED');
-  }
-
-  if (departmentId) {
-    const dept = (await db
-      .prepare(`SELECT id, business_id, branch_id FROM departments WHERE id = ?`)
-      .get(departmentId)) as Record<string, unknown> | undefined;
-    if (!dept) {
-      throw new AuthError('Department not found in your business', 404, 'DEPARTMENT_NOT_FOUND');
-    }
-    if (String(dept.business_id) !== session.businessId) {
-      await assertSameBusinessOrAlert(session, String(dept.business_id), 'assign employee to foreign department');
-    }
-    if (String(dept.branch_id) !== branchId) {
-      throw new AuthError('Selected department does not belong to the specified branch', 400, 'INVALID_DEPARTMENT_BRANCH');
-    }
-  }
-}
 
 export async function GET(req: NextRequest) {
   try {
@@ -205,6 +50,7 @@ export async function GET(req: NextRequest) {
     const session = requireManagementSession(rawSession);
     const db = await getDb();
     const caller = await getTrustedEmployeeAuthority(db, session.userId, session.businessId);
+    assertTrustedPermission(caller, PERMISSIONS.STAFF_MANAGE);
     const { searchParams } = new URL(req.url);
     const requestedBranchId = searchParams.get('branchId')?.trim() || null;
     const callerSession: AuthSession = {
@@ -222,6 +68,35 @@ export async function GET(req: NextRequest) {
     );
     const branchWhere = buildSqlBranchFilter('e.branch_id', branchFilter);
 
+    const searchQ = (searchParams.get('search') || '').trim().toLowerCase();
+    const roleFilter = (searchParams.get('role') || '').trim();
+    const statusFilter = (searchParams.get('status') || '').trim();
+    const deptFilter = (searchParams.get('departmentId') || '').trim();
+    const pageRaw = Number(searchParams.get('page') || '0');
+    const limitRaw = Number(searchParams.get('limit') || '0');
+
+    const extraClauses: string[] = [];
+    const extraArgs: unknown[] = [];
+    if (roleFilter) {
+      extraClauses.push('AND e.role = ?');
+      extraArgs.push(roleFilter);
+    }
+    if (statusFilter) {
+      extraClauses.push('AND e.status = ?');
+      extraArgs.push(statusFilter);
+    }
+    if (deptFilter) {
+      extraClauses.push('AND e.department_id = ?');
+      extraArgs.push(deptFilter);
+    }
+    if (searchQ) {
+      const pat = `%${searchQ}%`;
+      extraClauses.push(
+        'AND (LOWER(u.full_name) LIKE ? OR LOWER(u.email) LIKE ? OR LOWER(COALESCE(u.phone, \'\')) LIKE ? OR LOWER(e.employee_code) LIKE ?)'
+      );
+      extraArgs.push(pat, pat, pat, pat);
+    }
+
     const employees = (await db
       .prepare(
         `SELECT e.*, u.email, u.phone, u.full_name, u.portal_type, u.is_active AS user_active,
@@ -231,17 +106,43 @@ export async function GET(req: NextRequest) {
          JOIN users u ON u.id = e.user_id
          JOIN branches b ON b.id = e.branch_id
          LEFT JOIN departments d ON d.id = e.department_id
-         WHERE e.business_id = ? ${branchWhere.clause}
+         WHERE e.business_id = ? ${branchWhere.clause} ${extraClauses.join(' ')}
          ORDER BY e.hired_at DESC`
       )
-      .all(session.businessId, ...branchWhere.args)) as Array<Record<string, unknown>>;
+      .all(session.businessId, ...branchWhere.args, ...extraArgs)) as Array<Record<string, unknown>>;
+
+    const mapped = employees.map((e) => {
+      const overrides = parsePermissionOverrides(e.permission_overrides_json);
+      const basePerms = safeJsonParse<string[]>(e.permissions_json, []);
+      return {
+        ...e,
+        permissions: basePerms,
+        permissionOverrides: overrides,
+        effectivePermissions:
+          String(e.portal_type) === 'ceo' && String(e.role) === 'ceo'
+            ? basePerms
+            : applyPermissionOverrides(basePerms, overrides),
+        delegatedBranchIds: safeJsonParse<string[]>(e.delegated_branches_json, []),
+      };
+    });
+
+    const total = mapped.length;
+    const usePagination = limitRaw > 0 && pageRaw > 0;
+    const safeLimit = usePagination ? Math.min(100, Math.max(1, limitRaw)) : total || 1;
+    const safePage = usePagination ? Math.max(1, pageRaw) : 1;
+    const paginated = usePagination
+      ? mapped.slice((safePage - 1) * safeLimit, safePage * safeLimit)
+      : mapped;
+
+    const workforceSummary = await getBusinessWorkforceSummary(db, session.businessId);
 
     return NextResponse.json({
-      employees: employees.map((e) => ({
-        ...e,
-        permissions: safeJsonParse<string[]>(e.permissions_json, []),
-        delegatedBranchIds: safeJsonParse<string[]>(e.delegated_branches_json, []),
-      })),
+      employees: paginated,
+      total,
+      page: safePage,
+      limit: safeLimit,
+      totalPages: Math.max(1, Math.ceil(total / safeLimit)),
+      workforceSummary,
     });
   } catch (err) {
     return handleApiError(err);
@@ -266,9 +167,9 @@ export async function POST(req: NextRequest) {
     const branchId = String(body.branchId || caller.branchId || '').trim();
     const departmentId = body.departmentId ? String(body.departmentId).trim() : null;
 
-    if (!fullName || !email || email.length > 254 || !branchId) {
+    if (!fullName || !isValidEmployeeEmail(email) || !branchId) {
       return NextResponse.json(
-        { error: 'Full name, unique email, password (6–128 chars), and branch are required.' },
+        { error: 'Full name, valid unique email, password (6–128 chars), and branch are required.' },
         { status: 400 }
       );
     }
@@ -277,7 +178,9 @@ export async function POST(req: NextRequest) {
     }
 
     const permissions = validateRequestedPermissions(body.permissions, role);
-    assertCallerCanAssignAuthority(caller, role, permissions);
+    const permissionOverrides = parsePermissionOverrides(body.permissionOverrides);
+    const effectiveRequestedPerms = applyPermissionOverrides(permissions, permissionOverrides);
+    assertCallerCanAssignAuthority(caller, role, effectiveRequestedPerms);
 
     await resolveScopedBranchAndDepartment(db, session, caller, branchId, departmentId);
     const delegatedBranchIds = await validateDelegatedBranchIds(
@@ -289,22 +192,24 @@ export async function POST(req: NextRequest) {
     );
     const delegatedBranchesJson = JSON.stringify(delegatedBranchIds);
 
-    const existing = await db.prepare(`SELECT id FROM users WHERE LOWER(email) = ?`).get(email);
-    if (existing) {
-      return NextResponse.json(
-        { error: 'An account with this email already exists. Every employee must have a unique individual login.' },
-        { status: 409 }
-      );
-    }
-
     const portalType = 'staff';
     const userId = newId('usr');
     const employeeId = newId('emp');
-    const employeeCode = String(body.employeeCode || `EMP-${Math.floor(1000 + Math.random() * 9000)}`);
+    const employeeCode = String(body.employeeCode || `EMP-${Math.floor(1000 + Math.random() * 9000)}-${newId('c').slice(-3).toUpperCase()}`);
     const passwordHash = await hashPasswordAsync(passwordCheck.password);
 
     await withTenantTransaction(session.businessId, async (tx) => {
       await assertTransactionalQuota(tx, session.businessId, { checkStaffLimit: true });
+
+      const existing = await tx.prepare(`SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1`).get(email);
+      if (existing) {
+        throw new AuthError(
+          'An account with this email already exists. Every employee must have a unique individual login.',
+          409,
+          'DUPLICATE_EMAIL'
+        );
+      }
+
       await tx
         .prepare(
           `INSERT INTO users (id, email, phone, password_hash, full_name, portal_type)
@@ -314,8 +219,8 @@ export async function POST(req: NextRequest) {
 
       await tx
         .prepare(
-          `INSERT INTO employees (id, user_id, business_id, branch_id, department_id, role, employee_code, permissions_json, delegated_branches_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO employees (id, user_id, business_id, branch_id, department_id, role, employee_code, permissions_json, permission_overrides_json, delegated_branches_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           employeeId,
@@ -326,6 +231,7 @@ export async function POST(req: NextRequest) {
           role,
           employeeCode,
           JSON.stringify(permissions),
+          JSON.stringify(permissionOverrides),
           delegatedBranchesJson
         );
 
@@ -392,18 +298,20 @@ export async function PATCH(req: NextRequest) {
       );
     }
 
-    // Prevent self-modification of role, permissions, branch, delegations, or active status.
+    // Prevent self-modification of role, permissions, permission overrides, branch, department, delegations, or active status.
     const isSelf = String(existing.id) === caller.employeeId || String(existing.user_id) === caller.userId;
     if (
       isSelf &&
       (body.role !== undefined ||
         body.permissions !== undefined ||
+        body.permissionOverrides !== undefined ||
         body.status !== undefined ||
         body.branchId !== undefined ||
+        body.departmentId !== undefined ||
         body.delegatedBranchIds !== undefined)
     ) {
       throw new AuthError(
-        'You cannot modify your own role, permissions, branch, delegations, or status',
+        'You cannot modify your own role, permissions, overrides, department, branch, delegations, or status',
         403,
         'FORBIDDEN_SELF_MODIFICATION'
       );
@@ -420,10 +328,16 @@ export async function PATCH(req: NextRequest) {
       }
     }
 
-    // Verify caller holds authority over the existing target employee record.
+    // Verify caller holds authority over the existing target employee record (including effective permission overrides).
     const targetCurrentRoleRaw = String(existing.role || '');
     const targetCurrentPortalType = String(existing.target_portal_type || '');
-    const targetCurrentPermissions = safeJsonParse<string[]>(existing.permissions_json, []);
+    const targetCurrentBasePerms = safeJsonParse<string[]>(existing.permissions_json, []);
+    const targetCurrentOverrides = parsePermissionOverrides(existing.permission_overrides_json);
+    const targetCurrentEffectivePermissions =
+      targetCurrentRoleRaw === 'ceo' && targetCurrentPortalType === 'ceo'
+        ? targetCurrentBasePerms
+        : applyPermissionOverrides(targetCurrentBasePerms, targetCurrentOverrides);
+    const targetCurrentPermissions = targetCurrentBasePerms;
 
     if ((targetCurrentRoleRaw === 'ceo' || targetCurrentPortalType === 'ceo') && !caller.isCeo) {
       throw new AuthError('Only the business CEO can modify a CEO account', 403, 'FORBIDDEN_ROLE_ESCALATION');
@@ -437,9 +351,12 @@ export async function PATCH(req: NextRequest) {
           'FORBIDDEN_ROLE_ESCALATION'
         );
       }
-      if (targetCurrentPermissions.some((p) => !caller.permissionsSet.has(p as Permission))) {
+      if (
+        targetCurrentEffectivePermissions.includes(PERMISSIONS.BUSINESS_SETTINGS_MANAGE) ||
+        targetCurrentEffectivePermissions.some((p) => !caller.permissionsSet.has(p as Permission))
+      ) {
         throw new AuthError(
-          'You cannot modify an employee holding permissions outside your own authority',
+          'You cannot modify an employee holding effective permissions outside your own authority',
           403,
           'FORBIDDEN_PERMISSION_ESCALATION'
         );
@@ -498,29 +415,88 @@ export async function PATCH(req: NextRequest) {
     const delegatedChanged = nextDelegatedJson !== JSON.stringify(existingDelegated);
 
     const nextPermissionsJson = JSON.stringify(nextPermissions);
-    const permissionsChanged = nextPermissionsJson !== String(existing.permissions_json || '[]');
-    const shouldRevokeSessions =
-      roleChanged ||
-      permissionsChanged ||
-      branchChanged ||
-      delegatedChanged ||
-      nextStatus === 'suspended' ||
-      nextStatus === 'terminated' ||
-      nextStatus === 'archived';
-    const nextPortalType = nextRole === 'ceo' && targetCurrentPortalType === 'ceo' ? 'ceo' : 'staff';
+    const nextOverrides =
+      body.permissionOverrides !== undefined
+        ? parsePermissionOverrides(body.permissionOverrides)
+        : parsePermissionOverrides(existing.permission_overrides_json);
+    const effectiveAfterOverrides = applyPermissionOverrides(nextPermissions, nextOverrides);
+    assertCallerCanAssignAuthority(caller, nextRole, effectiveAfterOverrides, {
+      allowExistingCeoRetained: targetCurrentRoleRaw === 'ceo' && nextRole === 'ceo',
+    });
+    const nextOverridesJson = JSON.stringify(nextOverrides);
+    const nextFullName =
+      typeof body.fullName === 'string' && body.fullName.trim() ? body.fullName.trim() : null;
+    const nextPhone =
+      typeof body.phone === 'string' ? body.phone.trim() : null;
+
     const now = nowIso();
-    const isReactivation = nextStatus === 'active' && String(existing.status) !== 'active';
 
     await withTenantTransaction(session.businessId, async (tx) => {
+      // Lock target employee row inside the tenant transaction to serialize concurrent edits/reactivations
+      const lockedEmp = (await tx
+        .prepare(
+          `SELECT e.*, u.portal_type AS target_portal_type
+           FROM employees e
+           JOIN users u ON u.id = e.user_id
+           WHERE e.id = ? AND e.business_id = ?
+           LIMIT 1${tx.dialect === 'postgres' ? ' FOR UPDATE' : ''}`
+        )
+        .get(employeeId, session.businessId)) as Record<string, unknown> | undefined;
+      if (!lockedEmp) {
+        throw new AuthError('Employee not found', 404, 'EMPLOYEE_NOT_FOUND');
+      }
+
+      const lockedStatus = String(lockedEmp.status || 'active');
+      const isReactivation = nextStatus === 'active' && lockedStatus !== 'active';
+      const permissionsChanged =
+        nextPermissionsJson !== String(lockedEmp.permissions_json || '[]') ||
+        nextOverridesJson !== String(lockedEmp.permission_overrides_json || '{"grants":[],"revokes":[]}');
+      const shouldRevokeSessions =
+        roleChanged ||
+        permissionsChanged ||
+        branchChanged ||
+        delegatedChanged ||
+        nextStatus === 'suspended' ||
+        nextStatus === 'terminated' ||
+        nextStatus === 'archived';
+      const nextPortalType = nextRole === 'ceo' && String(lockedEmp.target_portal_type || '') === 'ceo' ? 'ceo' : 'staff';
+
       const bizOwner = (await tx
-        .prepare(`SELECT owner_user_id FROM businesses WHERE id = ?`)
+        .prepare(
+          `SELECT owner_user_id FROM businesses WHERE id = ? LIMIT 1${
+            tx.dialect === 'postgres' ? ' FOR UPDATE' : ''
+          }`
+        )
         .get(session.businessId)) as { owner_user_id: string | null } | undefined;
-      if (bizOwner?.owner_user_id && String(bizOwner.owner_user_id) === String(existing.user_id)) {
+      if (bizOwner?.owner_user_id && String(bizOwner.owner_user_id) === String(lockedEmp.user_id)) {
         if (nextRole !== 'ceo' || nextStatus !== 'active') {
           throw new AuthError(
             'The verified business owner account cannot be demoted, suspended, terminated, or archived.',
             403,
             'FORBIDDEN_ROLE_ESCALATION'
+          );
+        }
+      }
+
+      // Enforce last-verified-CEO invariant even when owner_user_id has not been backfilled
+      if (
+        String(lockedEmp.role) === 'ceo' &&
+        String(lockedEmp.target_portal_type) === 'ceo' &&
+        (nextRole !== 'ceo' || nextStatus !== 'active')
+      ) {
+        const remainingCeo = (await tx
+          .prepare(
+            `SELECT COUNT(*) AS cnt
+             FROM employees e
+             JOIN users u ON u.id = e.user_id
+             WHERE e.business_id = ? AND e.role = 'ceo' AND u.portal_type = 'ceo' AND e.status = 'active' AND e.id != ?`
+          )
+          .get(session.businessId, employeeId)) as { cnt: number } | undefined;
+        if (!remainingCeo || Number(remainingCeo.cnt || 0) === 0) {
+          throw new AuthError(
+            'The last active CEO account cannot be demoted, suspended, terminated, or archived. Use Ownership Transfer instead.',
+            403,
+            'LAST_CEO_PROTECTED'
           );
         }
       }
@@ -541,6 +517,7 @@ export async function PATCH(req: NextRequest) {
              department_id = ?,
              role = ?,
              permissions_json = ?,
+             permission_overrides_json = ?,
              status = ?,
              archived_at = ?,
              archived_by_user_id = ?,
@@ -553,19 +530,20 @@ export async function PATCH(req: NextRequest) {
           nextDepartmentId,
           nextRole,
           nextPermissionsJson,
+          nextOverridesJson,
           nextStatus,
           nextStatus === 'archived'
-            ? existing.archived_at
-              ? String(existing.archived_at)
+            ? lockedEmp.archived_at
+              ? String(lockedEmp.archived_at)
               : now
             : nextStatus === 'active'
               ? null
-              : existing.archived_at ?? null,
+              : lockedEmp.archived_at ?? null,
           nextStatus === 'archived'
             ? caller.userId
             : nextStatus === 'active'
               ? null
-              : existing.archived_by_user_id ?? null,
+              : lockedEmp.archived_by_user_id ?? null,
           now,
           employeeId,
           session.businessId
@@ -582,30 +560,67 @@ export async function PATCH(req: NextRequest) {
                  updated_at = ?
              WHERE business_id = ? AND user_id = ?`
           )
-          .run(nextBranchId, riderAccountStatus, riderAccountStatus, now, session.businessId, String(existing.user_id));
+          .run(nextBranchId, riderAccountStatus, riderAccountStatus, now, session.businessId, String(lockedEmp.user_id));
       }
 
-      const statusChanged = nextStatus !== String(existing.status || 'active');
+      if (nextStatus !== 'active') {
+        await tx
+          .prepare(
+            `UPDATE branches
+             SET manager_user_id = NULL, updated_at = ?
+             WHERE business_id = ? AND manager_user_id = ?`
+          )
+          .run(now, session.businessId, String(lockedEmp.user_id));
+      }
+
+      const statusChanged = nextStatus !== lockedStatus;
       if (
-        targetCurrentPortalType === 'staff' &&
-        String(existing.user_id) !== String(bizOwner?.owner_user_id || '') &&
+        String(lockedEmp.target_portal_type || '') === 'staff' &&
+        String(lockedEmp.user_id) !== String(bizOwner?.owner_user_id || '') &&
         (statusChanged || body.status !== undefined)
       ) {
         const nextUserIsActive = nextStatus === 'active' ? 1 : 0;
         await tx
           .prepare(`UPDATE users SET is_active = ?, updated_at = ? WHERE id = ? AND portal_type = 'staff'`)
-          .run(nextUserIsActive, now, String(existing.user_id));
+          .run(nextUserIsActive, now, String(lockedEmp.user_id));
+      }
+
+      if (nextFullName || nextPhone !== null) {
+        await tx
+          .prepare(
+            `UPDATE users
+             SET full_name = COALESCE(?, full_name),
+                 phone = COALESCE(?, phone),
+                 updated_at = ?
+             WHERE id = ?`
+          )
+          .run(nextFullName, nextPhone, now, String(lockedEmp.user_id));
       }
 
       if (roleChanged && (targetCurrentPortalType === 'staff' || targetCurrentPortalType === 'ceo')) {
         await tx
           .prepare(`UPDATE users SET portal_type = ? WHERE id = ? AND portal_type IN ('staff', 'ceo')`)
-          .run(nextPortalType, String(existing.user_id));
+          .run(nextPortalType, String(lockedEmp.user_id));
       }
 
       if (shouldRevokeSessions) {
-        await revokeAllSessionsForUser(tx, String(existing.user_id));
+        await revokeAllSessionsForUser(tx, String(lockedEmp.user_id));
       }
+
+      const auditAction =
+        statusChanged && nextStatus === 'suspended'
+          ? 'employee_suspended'
+          : statusChanged && nextStatus === 'archived'
+            ? 'employee_archived'
+            : statusChanged && nextStatus === 'terminated'
+              ? 'employee_terminated'
+              : statusChanged && nextStatus === 'active'
+                ? 'employee_reactivated'
+                : branchChanged || delegatedChanged
+                  ? 'employee_branch_transferred'
+                  : permissionsChanged
+                    ? 'employee_permissions_updated'
+                    : 'employee_updated';
 
       await recordAuditLog(tx, {
         businessId: session.businessId,
@@ -613,15 +628,15 @@ export async function PATCH(req: NextRequest) {
         departmentId: nextDepartmentId,
         actorUserId: caller.userId,
         actorName: session.fullName,
-        action: branchChanged || delegatedChanged ? 'employee_branch_transferred' : 'employee_updated',
+        action: auditAction,
         entityType: 'employee',
         entityId: employeeId,
         previousValue: {
-          branchId: existing.branch_id,
+          branchId: lockedEmp.branch_id,
           delegatedBranchIds: existingDelegated,
-          departmentId: existing.department_id,
-          role: existing.role,
-          status: existing.status,
+          departmentId: lockedEmp.department_id,
+          role: lockedEmp.role,
+          status: lockedStatus,
         },
         newValue: {
           branchId: nextBranchId,
@@ -629,7 +644,7 @@ export async function PATCH(req: NextRequest) {
           departmentId: nextDepartmentId,
           role: nextRole,
           status: nextStatus,
-          permissionsCount: nextPermissions.length,
+          permissionsCount: effectiveAfterOverrides.length,
           sessionsRevoked: shouldRevokeSessions,
           ...(typeof body.reason === 'string' && body.reason.trim() ? { reason: body.reason.trim() } : {}),
         },

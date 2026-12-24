@@ -16,11 +16,13 @@ import {
 } from './session-config';
 import {
   ALL_PERMISSIONS,
+  applyPermissionOverrides,
   isCeoAuthority,
   isCentralAccountingAuthority,
   isCompanyWideManagementRole,
   isManagementRole,
   isValidStaffRole,
+  parsePermissionOverrides,
   Permission,
   PERMISSIONS,
   StaffRole,
@@ -147,7 +149,7 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
               s.expires_at, s.revoked_at,
               u.email, u.full_name, u.portal_type, u.platform_role, u.email_verified, u.is_active AS user_active,
               e.id AS employee_id, e.business_id AS emp_business_id, e.branch_id AS emp_branch_id,
-              e.delegated_branches_json, e.department_id, e.role, e.permissions_json, e.status AS emp_status,
+              e.delegated_branches_json, e.department_id, e.role, e.permissions_json, e.permission_overrides_json, e.status AS emp_status,
               d.type AS department_type, d.name AS department_name,
               c.id AS customer_id,
               rd.id AS rider_id, rd.rider_type, rd.business_id AS rider_business_id, rd.branch_id AS rider_branch_id, rd.account_status AS rider_status
@@ -175,12 +177,20 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
   }
 
   let permissions: string[] = [];
-  if (typeof row.permissions_json === 'string') {
-    try {
-      const parsed = JSON.parse(row.permissions_json);
-      if (Array.isArray(parsed)) permissions = parsed;
-    } catch {
-      permissions = [];
+  if (row.portal_type === 'ceo' && row.role === 'ceo') {
+    permissions = [...ALL_PERMISSIONS];
+  } else {
+    if (typeof row.permissions_json === 'string') {
+      try {
+        const parsed = JSON.parse(row.permissions_json);
+        if (Array.isArray(parsed)) permissions = parsed;
+      } catch {
+        permissions = [];
+      }
+    }
+    const overrides = parsePermissionOverrides(row.permission_overrides_json);
+    if (overrides.grants.length > 0 || overrides.revokes.length > 0) {
+      permissions = applyPermissionOverrides(permissions, overrides);
     }
   }
   if (row.rider_id && !permissions.includes(PERMISSIONS.RIDER_OPERATIONS)) {
@@ -324,6 +334,64 @@ export function requirePlatformAdminSession(
   return session;
 }
 
+export async function persistSecurityAlert(
+  businessId: string,
+  writeAlert: (exec: DbClient) => Promise<void>
+): Promise<void> {
+  try {
+    const db = await getDb();
+    if (db.dialect === 'postgres') {
+      await withTenantTransaction(businessId, writeAlert);
+      return;
+    }
+    if (deferSqlitePostRollbackTask(writeAlert)) {
+      return;
+    }
+    await writeAlert(db);
+  } catch {
+    // Never mask primary security response when telemetry persistence fails
+  }
+}
+
+export async function requireCeoSession(
+  session: AuthSession,
+  db?: DbClient
+): Promise<AuthSession & { businessId: string; employeeId: string }> {
+  const tenantSession = requireTenantStaffSession(session);
+  const client = db ?? (await getDb());
+
+  const authority = await getTrustedEmployeeAuthority(client, tenantSession.userId, tenantSession.businessId);
+  const biz = (await client
+    .prepare(`SELECT owner_user_id FROM businesses WHERE id = ? LIMIT 1`)
+    .get(tenantSession.businessId)) as { owner_user_id: string | null } | undefined;
+
+  const ownerVerified = Boolean(
+    biz?.owner_user_id && String(biz.owner_user_id) === String(tenantSession.userId)
+  );
+
+  if (!isCeoAuthority(session) || !authority.isCeo || !ownerVerified) {
+    await persistSecurityAlert(tenantSession.businessId, async (exec) => {
+      await exec
+        .prepare(
+          `INSERT INTO loss_prevention_alerts
+           (id, business_id, branch_id, department_id, employee_user_id, alert_type, risk_level, explanation)
+           VALUES (?, ?, ?, ?, ?, 'role_escalation_attempt', 'high', ?)`
+        )
+        .run(
+          newId('lpa'),
+          tenantSession.businessId,
+          tenantSession.branchId,
+          tenantSession.departmentId,
+          tenantSession.userId,
+          `Non-owner user ${tenantSession.fullName} (role=${authority.role}, portal=${authority.portalType}) attempted to access a CEO-exclusive endpoint.`
+        );
+    });
+    throw new AuthError('Verified Business Owner / CEO authority required', 403, 'FORBIDDEN_CEO_ONLY');
+  }
+
+  return tenantSession as AuthSession & { businessId: string; employeeId: string };
+}
+
 export function requireManagementSession(session: AuthSession): AuthSession & { businessId: string } {
   const tenantSession = requireTenantStaffSession(session);
   const hasValidCeoAuthority = isCeoAuthority(session);
@@ -387,7 +455,7 @@ export async function getTrustedEmployeeAuthority(
     .prepare(
       `SELECT u.id AS user_id, u.portal_type, u.is_active AS user_active,
               e.id AS employee_id, e.business_id, e.branch_id, e.delegated_branches_json, e.department_id,
-              e.role, e.permissions_json, e.status AS emp_status
+              e.role, e.permissions_json, e.permission_overrides_json, e.status AS emp_status
        FROM employees e
        JOIN users u ON u.id = e.user_id
        WHERE e.user_id = ? AND e.business_id = ?
@@ -413,14 +481,20 @@ export async function getTrustedEmployeeAuthority(
   let permissions: Permission[] = [];
   if (isCeo) {
     permissions = [...ALL_PERMISSIONS];
-  } else if (typeof row.permissions_json === 'string') {
-    try {
-      const parsed = JSON.parse(row.permissions_json);
-      if (Array.isArray(parsed)) {
-        permissions = parsed.filter((p): p is Permission => typeof p === 'string') as Permission[];
+  } else {
+    if (typeof row.permissions_json === 'string') {
+      try {
+        const parsed = JSON.parse(row.permissions_json);
+        if (Array.isArray(parsed)) {
+          permissions = parsed.filter((p): p is Permission => typeof p === 'string') as Permission[];
+        }
+      } catch {
+        permissions = [];
       }
-    } catch {
-      permissions = [];
+    }
+    const overrides = parsePermissionOverrides(row.permission_overrides_json);
+    if (overrides.grants.length > 0 || overrides.revokes.length > 0) {
+      permissions = applyPermissionOverrides(permissions, overrides);
     }
   }
 
@@ -609,25 +683,7 @@ export async function assertBranchAccessOrAlert(
       );
   };
 
-  const persistAlert = async () => {
-    const db = await getDb();
-    if (db.dialect === 'postgres') {
-      // Execute in an isolated RLS-enforced transaction so denied access
-      // telemetry still commits even if the caller's transaction rolls back.
-      await withTenantTransaction(tenantBusinessId, writeAlert);
-      return;
-    }
-    if (deferSqlitePostRollbackTask(writeAlert)) {
-      return;
-    }
-    await writeAlert(db);
-  };
-
-  try {
-    await persistAlert();
-  } catch {
-    // Do not mask the 403 FORBIDDEN_BRANCH response if alerting fails
-  }
+  await persistSecurityAlert(tenantBusinessId, writeAlert);
 
   throw new AuthError('Access restricted to your assigned branch(es)', 403, 'FORBIDDEN_BRANCH');
 }

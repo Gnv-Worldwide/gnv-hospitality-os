@@ -31,6 +31,7 @@ import { PortalShell, NavItem } from '@/components/ui/PortalShell';
 import { BrandLoadingScreen } from '@/components/ui/BrandLoadingScreen';
 import { PanelSkeleton } from '@/components/ui/PanelSkeleton';
 import { checkClientAuthMe } from '@/lib/auth/client-session';
+import { resolveAuthorizedPortalPath } from '@/lib/auth/session-config';
 import { formatMoney } from '@/lib/utils/format';
 
 const HorizontalBarChart = dynamic(() => import('@/components/ui/Charts').then((m) => m.HorizontalBarChart), { loading: () => <PanelSkeleton /> });
@@ -137,7 +138,7 @@ export default function GnvSuperAdminPage() {
       return;
     }
     if (authCheck.user.portalType !== 'platform_admin') {
-      router.push(authCheck.user.portalType === 'customer' ? '/customer' : '/manager');
+      router.push(resolveAuthorizedPortalPath(authCheck.user));
       return;
     }
     setAdminUser({

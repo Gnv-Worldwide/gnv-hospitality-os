@@ -1990,4 +1990,69 @@ CREATE INDEX IF NOT EXISTS idx_trial_claims_email ON trial_claims(owner_email_ca
 CREATE INDEX IF NOT EXISTS idx_trial_claims_phone ON trial_claims(owner_phone_normalized);
 CREATE INDEX IF NOT EXISTS idx_trial_claims_fp ON trial_claims(business_fingerprint);
 CREATE INDEX IF NOT EXISTS idx_businesses_trial_review ON businesses(trial_review_status, trial_ends_at);
+
+CREATE TABLE IF NOT EXISTS employee_invitations (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
+  department_id TEXT REFERENCES departments(id) ON DELETE SET NULL,
+  delegated_branches_json TEXT NOT NULL DEFAULT '[]',
+  email TEXT NOT NULL,
+  full_name TEXT NOT NULL,
+  phone TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL,
+  permissions_json TEXT NOT NULL DEFAULT '[]',
+  permission_overrides_json TEXT NOT NULL DEFAULT '{"grants":[],"revokes":[]}',
+  token_hash TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'accepted', 'revoked', 'expired')),
+  invited_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  invited_by_name TEXT NOT NULL DEFAULT '',
+  expires_at TEXT NOT NULL,
+  accepted_at TEXT,
+  accepted_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  revoked_at TEXT,
+  revoked_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_employee_invitations_biz ON employee_invitations(business_id, status, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_employee_invitations_active_email ON employee_invitations(business_id, LOWER(email)) WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS ownership_transfers (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  from_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  to_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  to_employee_id TEXT NOT NULL REFERENCES employees(id) ON DELETE RESTRICT,
+  status TEXT NOT NULL DEFAULT 'pending_acceptance' CHECK(status IN ('pending_acceptance', 'completed', 'cancelled', 'expired', 'locked')),
+  reason TEXT NOT NULL DEFAULT '',
+  verification_method TEXT NOT NULL DEFAULT 'password_and_otp',
+  initiated_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  accepted_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  token_hash TEXT NOT NULL DEFAULT '',
+  failed_attempts INTEGER NOT NULL DEFAULT 0,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  completed_at TEXT,
+  cancelled_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ownership_transfers_biz ON ownership_transfers(business_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ownership_transfers_pending ON ownership_transfers(business_id) WHERE status = 'pending_acceptance';
+
+CREATE TABLE IF NOT EXISTS security_logs (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
+  employee_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  officer_name TEXT NOT NULL DEFAULT '',
+  log_type TEXT NOT NULL DEFAULT 'gate_entry' CHECK(log_type IN ('gate_entry', 'visitor_check', 'patrol', 'incident', 'handover')),
+  severity TEXT NOT NULL DEFAULT 'low' CHECK(severity IN ('low', 'medium', 'high', 'critical')),
+  subject_name TEXT NOT NULL DEFAULT '',
+  reference_code TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'resolved')),
+  resolved_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  resolved_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_security_logs_biz_branch ON security_logs(business_id, branch_id, created_at);
 `;

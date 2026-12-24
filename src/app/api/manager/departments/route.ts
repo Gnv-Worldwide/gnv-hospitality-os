@@ -26,7 +26,17 @@ export async function GET(req: NextRequest) {
     const departments = await db
       .prepare(
         `SELECT d.*, b.name AS branch_name,
-                (SELECT COUNT(*) FROM employees e WHERE e.department_id = d.id AND e.status = 'active' AND e.role != 'ceo') AS staff_count
+                (SELECT COUNT(*) FROM employees e
+                 JOIN businesses bx ON bx.id = e.business_id
+                 LEFT JOIN users ux ON ux.id = e.user_id
+                 WHERE e.department_id = d.id
+                   AND e.status = 'active'
+                   AND NOT (
+                     bx.owner_user_id IS NOT NULL
+                     AND e.user_id = bx.owner_user_id
+                     AND e.role = 'ceo'
+                     AND COALESCE(ux.portal_type, '') = 'ceo'
+                   )) AS staff_count
          FROM departments d
          JOIN branches b ON b.id = d.branch_id
          WHERE d.business_id = ? ${fD.clause}

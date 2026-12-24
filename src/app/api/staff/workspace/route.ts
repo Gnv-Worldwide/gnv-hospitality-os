@@ -33,6 +33,23 @@ export async function GET(req: NextRequest) {
           allowCentralAccounting: true,
           tx: db,
         });
+        const isDeptInactive =
+          Number(department.is_active ?? 1) === 0 ||
+          (department.status !== undefined && department.status !== null && String(department.status) !== 'active');
+        if (isDeptInactive) {
+          return NextResponse.json(
+            {
+              error:
+                'Your assigned department is currently inactive or archived. Please contact your manager or CEO to receive an active department assignment.',
+              code: 'DEPARTMENT_INACTIVE',
+              requiresDepartmentAssignment: true,
+              role: session.role,
+              branchId: session.branchId,
+              departmentId: String(department.id),
+            },
+            { status: 409 }
+          );
+        }
       }
     } else if (isManagementRole(session.role)) {
       const targetBranchId = searchParams.get('branchId') || session.branchId || null;
@@ -49,7 +66,51 @@ export async function GET(req: NextRequest) {
     }
 
     if (!department) {
-      return NextResponse.json({ error: 'No assigned active department found for this account' }, { status: 404 });
+      if (session.role === 'security') {
+        const branchId = searchParams.get('branchId') || session.branchId;
+        if (!branchId) {
+          return NextResponse.json({ error: 'No assigned branch found for this security account' }, { status: 404 });
+        }
+        await assertBranchAccessOrAlert(session, branchId, 'security workspace access', { tx: db });
+        const [secBusiness, secBranch] = await Promise.all([
+          db
+            .prepare(
+              `SELECT b.id, b.name, b.category, b.currency, b.tax_rate, b.service_charge_rate, bp.logo_url
+               FROM businesses b
+               LEFT JOIN business_profiles bp ON bp.business_id = b.id
+               WHERE b.id = ?`
+            )
+            .get(session.businessId),
+          db.prepare(`SELECT * FROM branches WHERE id = ? AND business_id = ?`).get(branchId, session.businessId),
+        ]);
+        return NextResponse.json({
+          session,
+          securityMode: true,
+          business: secBusiness,
+          branch: secBranch,
+          department: null,
+          availableDepartments: [],
+          activeShift: null,
+          products: [],
+          recipes: [],
+          tables: [],
+          departmentOrders: [],
+          transactions: [],
+          closingReports: [],
+          notificationPreferences: await getStaffNotificationPreferences(db, session.userId),
+        });
+      }
+      return NextResponse.json(
+        {
+          error:
+            'No active department is assigned to your account. Please contact your manager or CEO to receive a department assignment.',
+          code: 'NO_ASSIGNED_DEPARTMENT',
+          requiresDepartmentAssignment: true,
+          role: session.role,
+          branchId: session.branchId,
+        },
+        { status: 409 }
+      );
     }
 
     const departmentId = String(department.id);

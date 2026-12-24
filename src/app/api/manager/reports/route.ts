@@ -3,6 +3,7 @@ import { getDb, withTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   buildSqlBranchFilter,
+  hasPermission,
   requireManagementSession,
   requirePermission,
   requireSession,
@@ -18,6 +19,9 @@ export async function GET(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
     const session = requireManagementSession(rawSession);
+    if (!hasPermission(session, PERMISSIONS.REPORTS_EXECUTIVE) && !hasPermission(session, PERMISSIONS.REPORTS_DEPARTMENT)) {
+      return NextResponse.json({ error: 'Report viewing permission is required.' }, { status: 403 });
+    }
     const { searchParams } = new URL(req.url);
 
     const branchId = searchParams.get('branchId') || null;

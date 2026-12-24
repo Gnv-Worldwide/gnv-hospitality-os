@@ -323,6 +323,7 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
   ensureColumnSqlite(database, 'subscriptions', 'trial_started_at', 'TEXT');
   ensureColumnSqlite(database, 'subscriptions', 'trial_ends_at', 'TEXT');
   ensureColumnSqlite(database, 'subscriptions', 'trial_converted_at', 'TEXT');
+  ensureColumnSqlite(database, 'ownership_transfers', 'failed_attempts', 'INTEGER NOT NULL DEFAULT 0');
 
   // Safely upgrade legacy SQLite employees table so 'archived' status and ON DELETE RESTRICT apply without losing rows or child records.
   const empTableMeta = database
@@ -594,7 +595,15 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_branches_manager_user ON branches(manager_user_id) WHERE manager_user_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_departments_biz_active ON departments(business_id, branch_id) WHERE status = 'active';
     CREATE INDEX IF NOT EXISTS idx_employees_biz_status_role ON employees(business_id, status, role) WHERE status = 'active';
+    CREATE INDEX IF NOT EXISTS idx_employee_invitations_biz ON employee_invitations(business_id, status, created_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_employee_invitations_active_email ON employee_invitations(business_id, LOWER(email)) WHERE status = 'pending';
+    CREATE INDEX IF NOT EXISTS idx_ownership_transfers_biz ON ownership_transfers(business_id, created_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_ownership_transfers_pending ON ownership_transfers(business_id) WHERE status = 'pending_acceptance';
+    CREATE INDEX IF NOT EXISTS idx_security_logs_biz_branch ON security_logs(business_id, branch_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_biz_action_created ON audit_logs(business_id, action, created_at DESC);
+  `);
+
+  database.exec(`
     CREATE TRIGGER IF NOT EXISTS trg_audit_logs_prevent_update
     BEFORE UPDATE ON audit_logs
     BEGIN

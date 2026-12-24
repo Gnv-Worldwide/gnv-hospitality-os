@@ -33,8 +33,10 @@ import { PanelSkeleton } from '@/components/ui/PanelSkeleton';
 import { clearSensitiveOfflineCache, loadAuthorizedCache, saveAuthorizedCache } from '@/lib/offline/idb';
 import { subscribeRealtimeChannels } from '@/lib/events/realtime-client';
 import { checkClientAuthMe, confirmSessionStillAuthenticated } from '@/lib/auth/client-session';
-import type { ClientSessionPolicy } from '@/lib/auth/session-config';
+import { isCeoAuthority, isManagementRole, PERMISSIONS } from '@/lib/auth/permissions';
+import { resolveAuthorizedPortalPath, type ClientSessionPolicy } from '@/lib/auth/session-config';
 import { formatMoney } from '@/lib/utils/format';
+import type { WorkforceEmployeeRow } from '@/components/workforce/WorkforceManagementPanel';
 
 const ComparisonPairChart = dynamic(() => import('@/components/ui/Charts').then((m) => m.ComparisonPairChart), { loading: () => <PanelSkeleton /> });
 const HorizontalBarChart = dynamic(() => import('@/components/ui/Charts').then((m) => m.HorizontalBarChart), { loading: () => <PanelSkeleton /> });
@@ -52,6 +54,7 @@ const DeviceSessionsPanel = dynamic(() => import('@/components/ui/DeviceSessions
 const DeliveryControlCentrePanel = dynamic(() => import('@/components/manager/DeliveryControlCentrePanel').then((m) => m.DeliveryControlCentrePanel), { loading: () => <PanelSkeleton /> });
 const EnterpriseOperationsPanel = dynamic(() => import('@/components/manager/EnterpriseOperationsPanel').then((m) => m.EnterpriseOperationsPanel), { loading: () => <PanelSkeleton /> });
 const BranchManagementPanel = dynamic(() => import('@/components/manager/BranchManagementPanel').then((m) => m.BranchManagementPanel), { loading: () => <PanelSkeleton /> });
+const WorkforceManagementPanel = dynamic(() => import('@/components/workforce/WorkforceManagementPanel').then((m) => m.WorkforceManagementPanel), { loading: () => <PanelSkeleton /> });
 
 export default function ManagerPortalPage() {
   const router = useRouter();
@@ -74,6 +77,7 @@ export default function ManagerPortalPage() {
   const [employees, setEmployees] = useState<Array<Record<string, unknown>>>([]);
   const [expenses, setExpenses] = useState<Array<Record<string, unknown>>>([]);
   const [sessionUserId, setSessionUserId] = useState<string | null>(null);
+  const [sessionUserName, setSessionUserName] = useState<string>('Manager');
   const [sessionRole, setSessionRole] = useState<string>('');
   const [sessionPermissions, setSessionPermissions] = useState<string[]>([]);
   const [sessionPolicy, setSessionPolicy] = useState<ClientSessionPolicy | null>(null);
@@ -87,16 +91,7 @@ export default function ManagerPortalPage() {
 
   // Forms
   const [deptForm, setDeptForm] = useState({ branchId: '', name: '', type: 'custom', description: '' });
-  const [empForm, setEmpForm] = useState({ fullName: '', email: '', phone: '', password: '', role: 'receptionist', branchId: '', departmentId: '' });
   const [expForm, setExpForm] = useState({ branchId: '', category: 'Utilities', description: '', amount: '', paymentMethod: 'cash' });
-  const [editingEmployee, setEditingEmployee] = useState<Record<string, unknown> | null>(null);
-  const [empTransferForm, setEmpTransferForm] = useState<{
-    branchId: string;
-    departmentId: string;
-    role: string;
-    status: string;
-    delegatedBranchIds: string[];
-  }>({ branchId: '', departmentId: '', role: 'waiter', status: 'active', delegatedBranchIds: [] });
 
   const loadAll = useCallback(async () => {
     try {
@@ -123,25 +118,34 @@ export default function ManagerPortalPage() {
         return;
       }
 
-      if (authCheck.user.portalType === 'customer') {
-        router.push('/customer');
+      if (isCeoAuthority(authCheck.user)) {
+        const searchSuffix = typeof window !== 'undefined' ? window.location.search : '';
+        router.replace(`/ceo${searchSuffix}`);
+        return;
+      }
+      if (!isManagementRole(String(authCheck.user.role || ''))) {
+        router.replace(resolveAuthorizedPortalPath(authCheck.user));
         return;
       }
       setSessionUserId(String(authCheck.user.userId || authCheck.user.id || ''));
+      setSessionUserName(String(authCheck.user.fullName || 'Management User'));
       setSessionRole(String(authCheck.user.role || ''));
-      setSessionPermissions(
-        Array.isArray(authCheck.user.permissions)
-          ? authCheck.user.permissions.map((p) => String(p))
-          : []
-      );
+      const grantedPerms = Array.isArray(authCheck.user.permissions)
+        ? authCheck.user.permissions.map((p) => String(p))
+        : [];
+      setSessionPermissions(grantedPerms);
+      if (authCheck.user.role === 'delivery_manager' && activeTab === 'overview' && !grantedPerms.includes(PERMISSIONS.REPORTS_EXECUTIVE)) {
+        setActiveTab('deliveries');
+      }
       if (authCheck.sessionPolicy) {
         setSessionPolicy(authCheck.sessionPolicy);
       }
 
       const qs = branchFilter ? `?branchId=${encodeURIComponent(branchFilter)}` : '';
+      const canManageStaff = grantedPerms.includes(PERMISSIONS.STAFF_MANAGE);
       const [ovRes, empRes, expRes, subRes] = await Promise.all([
         fetch(`/api/manager/overview${qs}`),
-        fetch(`/api/manager/employees${qs}`),
+        canManageStaff ? fetch(`/api/manager/employees${qs}`) : Promise.resolve(null),
         fetch(`/api/manager/expenses${qs}`),
         fetch('/api/manager/subscription'),
       ]);
@@ -188,15 +192,10 @@ export default function ManagerPortalPage() {
             (ov.branches as Array<{ id: string; status?: string }>).find((b) => (b.status || 'active') !== 'archived')
               ?.id || ov.branches[0].id;
           setDeptForm((d) => ({ ...d, branchId: d.branchId || bId }));
-          setEmpForm((e) => ({
-            ...e,
-            branchId: e.branchId || bId,
-            departmentId: e.departmentId || ov.departments?.[0]?.id || '',
-          }));
           setExpForm((ex) => ({ ...ex, branchId: ex.branchId || bId }));
         }
       }
-      if (empRes.ok) {
+      if (empRes?.ok) {
         nextEmp = (await empRes.json()).employees || [];
         setEmployees(nextEmp || []);
       }
@@ -295,7 +294,7 @@ export default function ManagerPortalPage() {
     (sessionRole === 'manager' && sessionPermissions.includes('branches.manage'));
   const canDelegateBranches = sessionRole === 'ceo' || sessionRole === 'manager';
   const departments = (overview.departments || []) as Array<{ id: string; name: string; type: string; branch_id: string; branch_name: string; is_active: number }>;
-  const metrics = overview.metrics as {
+  const rawMetrics = overview.metrics as Partial<{
     totalRevenue: number;
     dailySales: number;
     weeklySales: number;
@@ -342,7 +341,40 @@ export default function ManagerPortalPage() {
     }>;
     monthlyComparison: { currentMonth: number; previousMonth: number };
     paymentReconciliation: Array<{ method: string; total: number }>;
+  }> | null;
+  const metrics = {
+    totalRevenue: rawMetrics?.totalRevenue ?? 0,
+    dailySales: rawMetrics?.dailySales ?? 0,
+    weeklySales: rawMetrics?.weeklySales ?? 0,
+    monthlySales: rawMetrics?.monthlySales ?? 0,
+    annualSales: rawMetrics?.annualSales ?? 0,
+    accommodationRevenue: rawMetrics?.accommodationRevenue ?? 0,
+    foodAndBeverageRevenue: rawMetrics?.foodAndBeverageRevenue ?? 0,
+    cogs: rawMetrics?.cogs ?? 0,
+    operatingExpenses: rawMetrics?.operatingExpenses ?? 0,
+    grossProfit: rawMetrics?.grossProfit ?? 0,
+    netProfit: rawMetrics?.netProfit ?? 0,
+    hasRecordedExpenses: rawMetrics?.hasRecordedExpenses ?? true,
+    totalInventoryValue: rawMetrics?.totalInventoryValue ?? 0,
+    outstandingPayments: rawMetrics?.outstandingPayments ?? 0,
+    damagedGoodsValue: rawMetrics?.damagedGoodsValue ?? 0,
+    expiredGoodsValue: rawMetrics?.expiredGoodsValue ?? 0,
+    returnedGoodsValue: rawMetrics?.returnedGoodsValue ?? 0,
+    roomOccupancy: rawMetrics?.roomOccupancy ?? {
+      totalRooms: 0,
+      occupiedRooms: 0,
+      reservedRooms: 0,
+      availableRooms: 0,
+      occupancyRatePct: 0,
+    },
+    salesByDepartment: rawMetrics?.salesByDepartment ?? [],
+    salesByBranch: rawMetrics?.salesByBranch ?? [],
+    branchBreakdown: rawMetrics?.branchBreakdown ?? [],
+    salesByEmployee: rawMetrics?.salesByEmployee ?? [],
+    monthlyComparison: rawMetrics?.monthlyComparison ?? { currentMonth: 0, previousMonth: 0 },
+    paymentReconciliation: rawMetrics?.paymentReconciliation ?? [],
   };
+  const hasExecutiveOverview = Boolean(rawMetrics);
 
   const openAlerts = (overview.openAlerts || []) as Array<Record<string, unknown>>;
   const pendingApprovalsCount = Number(overview.pendingApprovalsCount || 0);
@@ -354,36 +386,80 @@ export default function ManagerPortalPage() {
   const kitchenSales = metrics.salesByDepartment.filter((d) => d.departmentType === 'kitchen').reduce((a, b) => a + b.total, 0);
   const barSales = metrics.salesByDepartment.filter((d) => d.departmentType === 'bar').reduce((a, b) => a + b.total, 0);
 
+  const hasPerm = (p: string) => sessionPermissions.includes(p);
+  const roleBadgeLabel =
+    sessionRole === 'manager'
+      ? 'General Manager'
+      : sessionRole === 'branch_manager'
+        ? 'Branch Manager'
+        : sessionRole === 'delivery_manager'
+          ? 'Delivery Manager'
+          : 'Management';
+
   const navItems: NavItem[] = [
-    { id: 'overview', label: 'Overview', icon: <BarChart3 className="w-4 h-4" /> },
-    { id: 'branches', label: 'Branches', icon: <Building2 className="w-4 h-4" /> },
-    { id: 'departments', label: 'Departments', icon: <Layers className="w-4 h-4" /> },
-    { id: 'employees', label: 'Employees & Perf.', icon: <Users className="w-4 h-4" /> },
-    { id: 'enterprise-ops', label: 'HR, Procurement & Hotel', icon: <Briefcase className="w-4 h-4" /> },
-    { id: 'smart-menu', label: 'Smart Menu & Planner', icon: <UtensilsCrossed className="w-4 h-4" /> },
-    { id: 'inventory', label: 'Inventory & QR', icon: <Package className="w-4 h-4" />, badge: lowStock.length },
-    { id: 'sales', label: 'Sales & Orders', icon: <ShoppingBag className="w-4 h-4" /> },
-    { id: 'deliveries', label: 'Deliveries & Riders', icon: <Truck className="w-4 h-4" /> },
-    { id: 'bookings', label: 'Bookings', icon: <BedDouble className="w-4 h-4" /> },
-    { id: 'cashiers', label: 'Cashiers & Audits', icon: <ClipboardCheck className="w-4 h-4" /> },
-    { id: 'approvals', label: 'Approvals', icon: <ShieldCheck className="w-4 h-4" />, badge: pendingApprovalsCount },
-    { id: 'accounting', label: 'Expenses & P&L', icon: <Calculator className="w-4 h-4" /> },
-    { id: 'reports', label: 'Reports', icon: <FileBarChart className="w-4 h-4" /> },
-    { id: 'loss-prevention', label: 'Loss Prevention', icon: <ShieldAlert className="w-4 h-4" />, badge: openAlerts.length },
-    { id: 'payment-settings', label: 'Payment Settings', icon: <CreditCard className="w-4 h-4" /> },
-    { id: 'subscription', label: 'Subscription & Billing', icon: <Award className="w-4 h-4" /> },
-    { id: 'onboarding', label: 'Onboarding Setup', icon: <Sparkles className="w-4 h-4" /> },
-    { id: 'settings', label: 'Settings', icon: <Settings className="w-4 h-4" /> },
+    ...(hasPerm(PERMISSIONS.REPORTS_EXECUTIVE)
+      ? [{ id: 'overview', label: 'Overview', icon: <BarChart3 className="w-4 h-4" /> }]
+      : []),
+    ...(canManageBranches
+      ? [{ id: 'branches', label: 'Branches', icon: <Building2 className="w-4 h-4" /> }]
+      : []),
+    ...(hasPerm(PERMISSIONS.DEPARTMENTS_MANAGE)
+      ? [{ id: 'departments', label: 'Departments', icon: <Layers className="w-4 h-4" /> }]
+      : []),
+    ...(hasPerm(PERMISSIONS.STAFF_MANAGE)
+      ? [{ id: 'employees', label: 'Workforce & Team', icon: <Users className="w-4 h-4" /> }]
+      : []),
+    ...(hasPerm(PERMISSIONS.HR_MANAGE) || hasPerm(PERMISSIONS.PROCUREMENT_MANAGE) || hasPerm(PERMISSIONS.HOUSEKEEPING_MANAGE)
+      ? [{ id: 'enterprise-ops', label: 'HR, Procurement & Hotel', icon: <Briefcase className="w-4 h-4" /> }]
+      : []),
+    ...(hasPerm(PERMISSIONS.PRODUCTS_CREATE) || hasPerm(PERMISSIONS.POS_ORDERS_MANAGE)
+      ? [{ id: 'smart-menu', label: 'Smart Menu & Planner', icon: <UtensilsCrossed className="w-4 h-4" /> }]
+      : []),
+    ...(hasPerm(PERMISSIONS.INVENTORY_VIEW)
+      ? [{ id: 'inventory', label: 'Inventory & QR', icon: <Package className="w-4 h-4" />, badge: lowStock.length }]
+      : []),
+    ...(hasPerm(PERMISSIONS.POS_ORDERS_VIEW)
+      ? [{ id: 'sales', label: 'Sales & Orders', icon: <ShoppingBag className="w-4 h-4" /> }]
+      : []),
+    ...(hasPerm(PERMISSIONS.DELIVERY_MANAGE)
+      ? [{ id: 'deliveries', label: 'Deliveries & Riders', icon: <Truck className="w-4 h-4" /> }]
+      : []),
+    ...(hasPerm(PERMISSIONS.ROOMS_VIEW) || hasPerm(PERMISSIONS.RESERVATIONS_MANAGE)
+      ? [{ id: 'bookings', label: 'Bookings', icon: <BedDouble className="w-4 h-4" /> }]
+      : []),
+    ...(hasPerm(PERMISSIONS.POS_PAYMENTS_COLLECT) || hasPerm(PERMISSIONS.INVENTORY_APPROVE)
+      ? [{ id: 'cashiers', label: 'Cashiers & Audits', icon: <ClipboardCheck className="w-4 h-4" /> }]
+      : []),
+    ...(hasPerm(PERMISSIONS.INVENTORY_APPROVE) || hasPerm(PERMISSIONS.STAFF_MANAGE) || hasPerm(PERMISSIONS.POS_REFUND_ISSUE)
+      ? [{ id: 'approvals', label: 'Approvals', icon: <ShieldCheck className="w-4 h-4" />, badge: pendingApprovalsCount }]
+      : []),
+    ...(hasPerm(PERMISSIONS.EXPENSES_RECORD) || hasPerm(PERMISSIONS.REPORTS_EXECUTIVE)
+      ? [{ id: 'accounting', label: 'Expenses & P&L', icon: <Calculator className="w-4 h-4" /> }]
+      : []),
+    ...(hasPerm(PERMISSIONS.REPORTS_EXECUTIVE) || hasPerm(PERMISSIONS.REPORTS_DEPARTMENT)
+      ? [{ id: 'reports', label: 'Reports', icon: <FileBarChart className="w-4 h-4" /> }]
+      : []),
+    ...(hasPerm(PERMISSIONS.LOSS_PREVENTION_MANAGE)
+      ? [{ id: 'loss-prevention', label: 'Loss Prevention', icon: <ShieldAlert className="w-4 h-4" />, badge: openAlerts.length }]
+      : []),
+    ...(hasPerm(PERMISSIONS.BUSINESS_SETTINGS_MANAGE)
+      ? [
+          { id: 'payment-settings', label: 'Payment Settings', icon: <CreditCard className="w-4 h-4" /> },
+          { id: 'subscription', label: 'Subscription & Billing', icon: <Award className="w-4 h-4" /> },
+          { id: 'onboarding', label: 'Onboarding Setup', icon: <Sparkles className="w-4 h-4" /> },
+        ]
+      : []),
+    { id: 'settings', label: 'Sessions & Account', icon: <Settings className="w-4 h-4" /> },
   ];
 
   return (
     <PortalShell
-      portalTitle={String(business?.name || 'CEO Portal')}
-      subtitle="Executive Management • Multi-Branch Operations & Loss Prevention"
+      portalTitle={`${String(business?.name || 'HOSPITALITY OS')} — Manager Portal`}
+      subtitle={`Delegated Management • ${branches.length} Authorized Branch(es)`}
       businessLogoUrl={String(business?.logo_url || '')}
       userId={sessionUserId}
-      userName="Executive Management"
-      userRoleLabel={String(business?.category || 'Hospitality')}
+      userName={sessionUserName}
+      userRoleLabel={roleBadgeLabel}
       sessionPolicy={sessionPolicy}
       logoutRedirectPath="/login"
       navItems={navItems}
@@ -490,7 +566,16 @@ export default function ManagerPortalPage() {
         </div>
 
         {/* OVERVIEW */}
-        {activeTab === 'overview' && (
+        {activeTab === 'overview' && !hasExecutiveOverview && (
+          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 text-xs space-y-2">
+            <h3 className="text-sm font-semibold">Delegated Manager Workspace</h3>
+            <p className="text-[var(--text-secondary)]">
+              Your account operates within delegated permissions ({sessionRole.replace(/_/g, ' ')}). Select an
+              authorized module from the navigation menu to begin.
+            </p>
+          </div>
+        )}
+        {activeTab === 'overview' && hasExecutiveOverview && (
           <div className="space-y-6">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4">
               {[
@@ -726,380 +811,20 @@ export default function ManagerPortalPage() {
         )}
 
         {/* EMPLOYEES & PERFORMANCE TRACKING */}
-        {activeTab === 'employees' && (
-          <div className="space-y-6 text-xs">
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto space-y-3">
-              <h3 className="text-sm font-semibold">Employee Performance & Accountability Scorecard</h3>
-              <table className="w-full text-left">
-                <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
-                  <tr>
-                    <th className="py-2 pr-3">Employee</th>
-                    <th className="py-2 pr-3">Branch / Dept</th>
-                    <th className="py-2 pr-3">Orders Processed</th>
-                    <th className="py-2 pr-3">Transactions</th>
-                    <th className="py-2 pr-3">Sales Recorded</th>
-                    <th className="py-2 pr-3">Refunds</th>
-                    <th className="py-2">Discrepancies</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--border-subtle)]">
-                  {metrics.salesByEmployee.map((ep) => (
-                    <tr key={ep.userId}>
-                      <td className="py-2 pr-3">
-                        <div className="font-semibold">{ep.fullName}</div>
-                        <div className="text-[11px] uppercase text-[var(--text-secondary)]">{ep.role}</div>
-                      </td>
-                      <td className="py-2 pr-3">{ep.branchName} / {ep.departmentName}</td>
-                      <td className="py-2 pr-3 tabular-nums font-semibold">{ep.ordersProcessed}</td>
-                      <td className="py-2 pr-3 tabular-nums">{ep.txCount}</td>
-                      <td className="py-2 pr-3 tabular-nums font-bold text-emerald-400">{formatMoney(ep.total, currency)}</td>
-                      <td className="py-2 pr-3 tabular-nums text-amber-400">
-                        {ep.refundsCount} ({formatMoney(ep.refundsTotal, currency)})
-                      </td>
-                      <td className={`py-2 tabular-nums font-bold ${ep.discrepanciesCount > 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
-                        {ep.discrepanciesCount} ({formatMoney(ep.discrepanciesValue, currency)})
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-              <div className="lg:col-span-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto">
-                <h3 className="text-sm font-semibold mb-3">Individual Staff Accounts ({employees.length})</h3>
-              <table className="w-full text-left">
-                <thead className="text-[var(--text-secondary)] border-b border-[var(--border-subtle)]">
-                  <tr>
-                    <th className="py-2 pr-3">Employee</th>
-                    <th className="py-2 pr-3">Role / Branch & Dept</th>
-                    <th className="py-2 pr-3">Status</th>
-                    <th className="py-2">Control</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--border-subtle)]">
-                  {employees.map((e) => {
-                    const delegatedIds = Array.isArray(e.delegatedBranchIds)
-                      ? (e.delegatedBranchIds as string[])
-                      : [];
-                    return (
-                    <tr key={String(e.id)}>
-                      <td className="py-2 pr-3">
-                        <div className="font-semibold">{String(e.full_name)}</div>
-                        <div className="text-[11px] text-[var(--text-secondary)]">{String(e.email)} • {String(e.employee_code)}</div>
-                      </td>
-                      <td className="py-2 pr-3">
-                        <div className="uppercase font-medium">{String(e.role)}</div>
-                        <div className="text-[11px] text-[var(--text-secondary)]">
-                          {String(e.branch_name || 'Primary Branch')} • {String(e.department_name || 'All Departments')}
-                        </div>
-                        {delegatedIds.length > 0 && (
-                          <div className="text-[10px] text-purple-300 mt-0.5">
-                            +{delegatedIds.length} delegated branch(es)
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-2 pr-3">
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${e.status === 'active' ? 'bg-emerald-500/15 text-emerald-400' : 'bg-rose-500/15 text-rose-400'}`}>
-                          {String(e.status)}
-                        </span>
-                      </td>
-                      <td className="py-2">
-                        {e.role !== 'ceo' && (
-                          <div className="flex flex-wrap gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingEmployee(e);
-                                setEmpTransferForm({
-                                  branchId: String(e.branch_id || ''),
-                                  departmentId: String(e.department_id || ''),
-                                  role: String(e.role || 'waiter'),
-                                  status: String(e.status || 'active'),
-                                  delegatedBranchIds: delegatedIds,
-                                });
-                              }}
-                              className="px-2.5 py-1 rounded-lg border border-sky-500/40 text-sky-400 hover:bg-sky-500/15"
-                            >
-                              Transfer / Edit
-                            </button>
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                try {
-                                  const res = await fetch('/api/manager/employees', {
-                                    method: 'PATCH',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({ id: e.id, status: e.status === 'active' ? 'suspended' : 'active' }),
-                                  });
-                                  const json = await res.json().catch(() => ({}));
-                                  if (!res.ok) {
-                                    showMsg(json.error || 'Could not update employee status.', true);
-                                    return;
-                                  }
-                                  showMsg(e.status === 'active' ? 'Employee suspended.' : 'Employee reactivated.');
-                                  loadAll();
-                                } catch {
-                                  showMsg('Network error while updating employee status.', true);
-                                }
-                              }}
-                              className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)]"
-                            >
-                              {e.status === 'active' ? 'Suspend' : 'Reactivate'}
-                            </button>
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                try {
-                  const res = await fetch('/api/manager/employees', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ ...empForm, departmentId: empForm.departmentId || null }),
-                  });
-                  const json = await res.json().catch(() => ({}));
-                  showMsg(res.ok ? `Staff account created for ${json.fullName}` : json.error || 'Could not create employee.', !res.ok);
-                  if (res.ok) {
-                    setEmpForm((f) => ({ ...f, fullName: '', email: '', phone: '', password: '' }));
-                    loadAll();
-                  }
-                } catch {
-                  showMsg('Network error while creating employee account.', true);
-                }
-              }}
-              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 h-fit"
-            >
-              <h3 className="text-sm font-semibold">Create Individual Staff Account</h3>
-              <input required placeholder="Full Name" value={empForm.fullName} onChange={(e) => setEmpForm((f) => ({ ...f, fullName: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
-              <input type="email" required placeholder="Unique Staff Email" value={empForm.email} onChange={(e) => setEmpForm((f) => ({ ...f, email: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
-              <input type="password" required minLength={6} placeholder="Initial Password (min 6)" value={empForm.password} onChange={(e) => setEmpForm((f) => ({ ...f, password: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
-              <select value={empForm.role} onChange={(e) => setEmpForm((f) => ({ ...f, role: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2">
-                <option value="receptionist">Receptionist</option>
-                <option value="kitchen">Kitchen Staff</option>
-                <option value="bar">Bar Attendant</option>
-                <option value="waiter">Waiter / Waitress</option>
-                <option value="cashier">Cashier</option>
-                <option value="housekeeping">Housekeeping / Laundry</option>
-                <option value="storekeeper">Storekeeper</option>
-                <option value="inventory_officer">Inventory Officer</option>
-                <option value="accountant">Accountant</option>
-                <option value="security">Security Personnel</option>
-                <option value="supervisor">Supervisor</option>
-                <option value="branch_manager">Branch Manager</option>
-                <option value="manager">General Manager</option>
-              </select>
-              <select
-                value={empForm.branchId}
-                onChange={(e) => {
-                  const nextBranchId = e.target.value;
-                  setEmpForm((f) => ({
-                    ...f,
-                    branchId: nextBranchId,
-                    departmentId:
-                      departments.some((d) => d.id === f.departmentId && d.branch_id === nextBranchId)
-                        ? f.departmentId
-                        : '',
-                  }));
-                }}
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-              >
-                {nonArchivedBranches.map((b) => (
-                  <option key={b.id} value={b.id}>{b.name}</option>
-                ))}
-              </select>
-              <select value={empForm.departmentId} onChange={(e) => setEmpForm((f) => ({ ...f, departmentId: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2">
-                <option value="">All Departments (Management)</option>
-                {departments
-                  .filter((d) => !empForm.branchId || d.branch_id === empForm.branchId)
-                  .map((d) => (
-                    <option key={d.id} value={d.id}>{d.name} ({d.branch_name})</option>
-                  ))}
-              </select>
-              <button type="submit" className="w-full rounded-xl bg-emerald-600 text-white py-2 font-semibold">
-                Create Employee Account
-              </button>
-            </form>
-            </div>
-
-            {/* EMPLOYEE BRANCH TRANSFER & DELEGATION MODAL */}
-            {editingEmployee && (
-              <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 overflow-y-auto">
-                <form
-                  onSubmit={async (e) => {
-                    e.preventDefault();
-                    try {
-                      const res = await fetch('/api/manager/employees', {
-                        method: 'PATCH',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                          id: editingEmployee.id,
-                          branchId: empTransferForm.branchId,
-                          departmentId: empTransferForm.departmentId || null,
-                          role: empTransferForm.role,
-                          status: empTransferForm.status,
-                          ...(canDelegateBranches ? { delegatedBranchIds: empTransferForm.delegatedBranchIds } : {}),
-                        }),
-                      });
-                      const json = await res.json().catch(() => ({}));
-                      showMsg(
-                        res.ok
-                          ? `Updated branch assignment for ${String(editingEmployee.full_name)}. Active sessions rotated cleanly.`
-                          : json.error || 'Could not update employee assignment.',
-                        !res.ok
-                      );
-                      if (res.ok) {
-                        setEditingEmployee(null);
-                        loadAll();
-                      }
-                    } catch {
-                      showMsg('Network error while updating employee assignment.', true);
-                    }
-                  }}
-                  className="w-full max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 space-y-4 max-h-[90vh] overflow-y-auto"
-                >
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-sm font-bold">
-                      Edit / Transfer Staff — {String(editingEmployee.full_name)}
-                    </h3>
-                    <button type="button" onClick={() => setEditingEmployee(null)} className="text-[var(--text-secondary)]">
-                      Close
-                    </button>
-                  </div>
-                  <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-[11px] text-sky-200">
-                    Transferring an employee&apos;s primary branch or multi-branch delegations updates their access scope immediately and rotates active sessions for security.
-                  </div>
-                  <div className="space-y-3">
-                    <div>
-                      <label className="block text-[11px] text-[var(--text-secondary)] mb-1">Primary Branch</label>
-                      <select
-                        value={empTransferForm.branchId}
-                        onChange={(e) => {
-                          const nextBr = e.target.value;
-                          setEmpTransferForm((f) => ({
-                            ...f,
-                            branchId: nextBr,
-                            departmentId: departments.some((d) => d.id === f.departmentId && d.branch_id === nextBr)
-                              ? f.departmentId
-                              : '',
-                            delegatedBranchIds: f.delegatedBranchIds.filter((id) => id !== nextBr),
-                          }));
-                        }}
-                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-                      >
-                        {nonArchivedBranches.map((b) => (
-                          <option key={b.id} value={b.id}>{b.name} ({b.city})</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-[var(--text-secondary)] mb-1">Department</label>
-                      <select
-                        value={empTransferForm.departmentId}
-                        onChange={(e) => setEmpTransferForm((f) => ({ ...f, departmentId: e.target.value }))}
-                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-                      >
-                        <option value="">All Departments in Branch (Management / Floating)</option>
-                        {departments
-                          .filter((d) => !empTransferForm.branchId || d.branch_id === empTransferForm.branchId)
-                          .map((d) => (
-                            <option key={d.id} value={d.id}>{d.name}</option>
-                          ))}
-                      </select>
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-[11px] text-[var(--text-secondary)] mb-1">Role</label>
-                        <select
-                          value={empTransferForm.role}
-                          onChange={(e) => setEmpTransferForm((f) => ({ ...f, role: e.target.value }))}
-                          className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-                        >
-                          <option value="receptionist">Receptionist</option>
-                          <option value="kitchen">Kitchen Staff</option>
-                          <option value="bar">Bar Attendant</option>
-                          <option value="waiter">Waiter / Waitress</option>
-                          <option value="cashier">Cashier</option>
-                          <option value="housekeeping">Housekeeping</option>
-                          <option value="storekeeper">Storekeeper</option>
-                          <option value="inventory_officer">Inventory Officer</option>
-                          <option value="accountant">Accountant</option>
-                          <option value="security">Security</option>
-                          <option value="supervisor">Supervisor</option>
-                          <option value="branch_manager">Branch Manager</option>
-                          <option value="manager">General Manager</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-[11px] text-[var(--text-secondary)] mb-1">Account Status</label>
-                        <select
-                          value={empTransferForm.status}
-                          onChange={(e) => setEmpTransferForm((f) => ({ ...f, status: e.target.value }))}
-                          className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-                        >
-                          <option value="active">Active</option>
-                          <option value="suspended">Suspended</option>
-                          <option value="archived">Archived</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    {canDelegateBranches && (
-                      <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3 space-y-2">
-                        <div className="font-semibold text-[11px]">
-                          Additional Delegated Branches (Multi-Branch Access)
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-36 overflow-y-auto">
-                          {nonArchivedBranches
-                            .filter((b) => b.id !== empTransferForm.branchId)
-                            .map((b) => {
-                              const checked = empTransferForm.delegatedBranchIds.includes(b.id);
-                              return (
-                                <label key={b.id} className="inline-flex items-center gap-2 cursor-pointer text-[11px]">
-                                  <input
-                                    type="checkbox"
-                                    checked={checked}
-                                    onChange={(e) => {
-                                      setEmpTransferForm((f) => ({
-                                        ...f,
-                                        delegatedBranchIds: e.target.checked
-                                          ? [...f.delegatedBranchIds, b.id]
-                                          : f.delegatedBranchIds.filter((id) => id !== b.id),
-                                      }));
-                                    }}
-                                  />
-                                  <span className="truncate">{b.name}</span>
-                                </label>
-                              );
-                            })}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                  <div className="flex justify-end gap-2 pt-2">
-                    <button
-                      type="button"
-                      onClick={() => setEditingEmployee(null)}
-                      className="px-4 py-2 rounded-xl border border-[var(--border-subtle)]"
-                    >
-                      Cancel
-                    </button>
-                    <button type="submit" className="px-4 py-2 rounded-xl bg-sky-600 text-white font-semibold">
-                      Save Changes
-                    </button>
-                  </div>
-                </form>
-              </div>
-            )}
-          </div>
+        {activeTab === 'employees' && hasPerm(PERMISSIONS.STAFF_MANAGE) && (
+          <WorkforceManagementPanel
+            isCeo={false}
+            callerUserId={sessionUserId || ''}
+            callerRole={sessionRole}
+            callerPermissions={sessionPermissions}
+            branches={branches}
+            departments={departments}
+            initialEmployees={employees as unknown as WorkforceEmployeeRow[]}
+            salesByEmployee={metrics.salesByEmployee}
+            currency={currency}
+            onChanged={loadAll}
+            onStatusError={(msg) => showMsg(msg || 'Could not update employee status.', true)}
+          />
         )}
 
         {/* SMART MENU & 7-DAY PLANNER */}
@@ -1315,11 +1040,13 @@ export default function ManagerPortalPage() {
           <EnterpriseOperationsPanel currency={currency} branches={branches} />
         )}
 
-        {/* PAYMENT SETTINGS */}
-        {activeTab === 'payment-settings' && <PaymentSettingsPanel branches={branches} onChanged={loadAll} />}
+        {/* PAYMENT SETTINGS (CEO-only unless explicitly granted) */}
+        {activeTab === 'payment-settings' && hasPerm(PERMISSIONS.BUSINESS_SETTINGS_MANAGE) && (
+          <PaymentSettingsPanel branches={branches} onChanged={loadAll} />
+        )}
 
-        {/* SUBSCRIPTION & LICENSING */}
-        {activeTab === 'subscription' && (
+        {/* SUBSCRIPTION & LICENSING (CEO-only unless explicitly granted) */}
+        {activeTab === 'subscription' && hasPerm(PERMISSIONS.BUSINESS_SETTINGS_MANAGE) && (
           <SubscriptionManagementPanel
             initialSection="subscription"
             onNavigateTab={setActiveTab}
@@ -1327,8 +1054,8 @@ export default function ManagerPortalPage() {
           />
         )}
 
-        {/* ONBOARDING CHECKLIST */}
-        {activeTab === 'onboarding' && (
+        {/* ONBOARDING CHECKLIST (CEO-only unless explicitly granted) */}
+        {activeTab === 'onboarding' && hasPerm(PERMISSIONS.BUSINESS_SETTINGS_MANAGE) && (
           <SubscriptionManagementPanel
             initialSection="onboarding"
             onNavigateTab={setActiveTab}
@@ -1336,11 +1063,15 @@ export default function ManagerPortalPage() {
           />
         )}
 
-        {/* SETTINGS & DEVICE SECURITY & COMMUNICATION PREFERENCES */}
+        {/* SESSIONS & PERMITTED SETTINGS */}
         {activeTab === 'settings' && (
           <div className="space-y-6">
-            <SettingsPanel onSaved={loadAll} />
-            <BusinessEmailPreferencesPanel />
+            {hasPerm(PERMISSIONS.BUSINESS_SETTINGS_MANAGE) && (
+              <>
+                <SettingsPanel onSaved={loadAll} />
+                <BusinessEmailPreferencesPanel />
+              </>
+            )}
             <div className="max-w-3xl">
               <DeviceSessionsPanel showTeamSessions />
             </div>

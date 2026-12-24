@@ -47,9 +47,9 @@ export async function POST(req: NextRequest) {
     const password = typeof body.password === 'string' ? body.password : '';
     const rawPortal = body.portal;
 
-    let expectedPortal: 'customer' | 'staff' | undefined;
+    let expectedPortal: 'customer' | 'staff' | 'ceo' | undefined;
     if (rawPortal !== undefined && rawPortal !== null && rawPortal !== '') {
-      if (rawPortal !== 'customer' && rawPortal !== 'staff') {
+      if (rawPortal !== 'customer' && rawPortal !== 'staff' && rawPortal !== 'ceo') {
         return NextResponse.json({ error: 'Invalid portal selection', code: 'INVALID_PORTAL' }, { status: 400 });
       }
       expectedPortal = rawPortal;
@@ -151,6 +151,12 @@ export async function POST(req: NextRequest) {
     if (expectedPortal === 'staff' && user.portal_type === 'platform_admin') {
       return NextResponse.json(
         { error: 'Platform Administrator accounts must sign in via the main login portal.' },
+        { status: 403 }
+      );
+    }
+    if (expectedPortal === 'ceo' && (user.portal_type !== 'ceo' || user.role !== 'ceo')) {
+      return NextResponse.json(
+        { error: 'CEO portal sign-in is restricted to the verified Business Owner account.' },
         { status: 403 }
       );
     }

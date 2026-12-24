@@ -96,8 +96,24 @@ export function handleApiError(error: unknown): NextResponse {
   if (error instanceof DomainError) {
     return Response.json({ error: error.message, code: error.code }, { status: error.status }) as unknown as NextResponse;
   }
+  const errCode = (error as { code?: string })?.code;
   const rawMsg = error instanceof Error ? error.message : String(error || '');
   const lowMsg = rawMsg.toLowerCase();
+  if (
+    errCode === '23505' ||
+    errCode === 'SQLITE_CONSTRAINT_UNIQUE' ||
+    errCode === 'SQLITE_CONSTRAINT_PRIMARYKEY' ||
+    lowMsg.includes('unique constraint failed') ||
+    lowMsg.includes('duplicate key value violates unique constraint')
+  ) {
+    return Response.json(
+      {
+        error: 'A record with this unique identifier already exists.',
+        code: 'DUPLICATE_CONFLICT',
+      },
+      { status: 409 }
+    ) as unknown as NextResponse;
+  }
   if (
     lowMsg.includes('connection timeout') ||
     lowMsg.includes('connection terminated') ||

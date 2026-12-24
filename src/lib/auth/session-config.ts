@@ -57,3 +57,26 @@ export interface ClientSessionPolicy {
   refreshThrottleMs: number;
   expiresAt: string;
 }
+
+/**
+ * Resolves the canonical landing portal path for an authenticated user across client portals.
+ */
+export function resolveAuthorizedPortalPath(user: {
+  portalType?: string | null;
+  role?: string | null;
+  riderId?: string | null;
+}): string {
+  if (user.portalType === 'platform_admin') return '/super-admin';
+  if (user.role === 'rider' || user.riderId) return '/rider';
+  if (user.portalType === 'ceo' && user.role === 'ceo') return '/ceo';
+  if (
+    user.role === 'manager' ||
+    user.role === 'branch_manager' ||
+    user.role === 'delivery_manager'
+  ) {
+    return '/manager';
+  }
+  if (user.role === 'accountant') return '/accountant';
+  if (user.portalType === 'staff') return '/staff';
+  return '/customer';
+}

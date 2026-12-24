@@ -19,6 +19,7 @@ export async function GET(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
     const session = requireManagementSession(rawSession);
+    requirePermission(session, PERMISSIONS.LOSS_PREVENTION_MANAGE);
     const { searchParams } = new URL(req.url);
     const branchId = searchParams.get('branchId') || null;
     const db = await getDb();

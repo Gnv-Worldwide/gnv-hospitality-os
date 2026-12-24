@@ -2,10 +2,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
 import {
   buildSqlBranchFilter,
+  hasPermission,
   requireManagementSession,
   requireSession,
   resolveScopedBranchFilter,
 } from '@/lib/auth/session';
+import { PERMISSIONS } from '@/lib/auth/permissions';
 import { computeCashierDrawerMetrics } from '@/lib/domain/cashier';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError } from '@/lib/utils/format';
@@ -14,6 +16,13 @@ export async function GET(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
     const session = requireManagementSession(rawSession);
+    if (
+      !hasPermission(session, PERMISSIONS.POS_PAYMENTS_COLLECT) &&
+      !hasPermission(session, PERMISSIONS.REPORTS_EXECUTIVE) &&
+      !hasPermission(session, PERMISSIONS.INVENTORY_APPROVE)
+    ) {
+      return NextResponse.json({ error: 'Cashier & audit visibility permission is required.' }, { status: 403 });
+    }
     const { searchParams } = new URL(req.url);
     const branchId = searchParams.get('branchId') || null;
 

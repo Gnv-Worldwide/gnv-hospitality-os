@@ -2,12 +2,14 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, nowIso } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
+  AuthError,
   getAuthorizedBranchIds,
+  getTrustedEmployeeAuthority,
   requireManagementSession,
   requirePermission,
   requireSession,
 } from '@/lib/auth/session';
-import { PERMISSIONS } from '@/lib/auth/permissions';
+import { getStaffRoleRank, isValidStaffRole, PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { assertBranchOperational } from '@/lib/domain/branches';
 import { listHrWorkspace, runConfigurablePayroll } from '@/lib/domain/enterprise';
@@ -178,10 +180,31 @@ export async function PATCH(req: NextRequest) {
       requirePermission(session, PERMISSIONS.STAFF_MANAGE);
       const empId = String(body.employeeId || '');
       const emp = (await db
-        .prepare(`SELECT id, branch_id FROM employees WHERE id = ? AND business_id = ?`)
-        .get(empId, session.businessId)) as { id: string; branch_id: string } | undefined;
+        .prepare(
+          `SELECT e.id, e.branch_id, e.role, u.portal_type
+           FROM employees e
+           JOIN users u ON u.id = e.user_id
+           WHERE e.id = ? AND e.business_id = ?`
+        )
+        .get(empId, session.businessId)) as
+        | { id: string; branch_id: string; role: string; portal_type: string }
+        | undefined;
       if (!emp) return NextResponse.json({ error: 'Employee not found' }, { status: 404 });
       await assertBranchAccessOrAlert(session, emp.branch_id, 'update employee HR profile', { tx: db });
+
+      const caller = await getTrustedEmployeeAuthority(db, session.userId, session.businessId);
+      if (!caller.isCeo) {
+        if (emp.role === 'ceo' || emp.portal_type === 'ceo') {
+          throw new AuthError('Only the business CEO can edit CEO HR profile records.', 403, 'FORBIDDEN_ROLE_ESCALATION');
+        }
+        if (isValidStaffRole(emp.role) && getStaffRoleRank(emp.role) >= getStaffRoleRank(caller.role)) {
+          throw new AuthError(
+            'You cannot edit the HR profile of an employee with equal or higher authority.',
+            403,
+            'FORBIDDEN_ROLE_ESCALATION'
+          );
+        }
+      }
 
       await db
         .prepare(
@@ -208,6 +231,20 @@ export async function PATCH(req: NextRequest) {
           empId,
           session.businessId
         );
+      await recordAuditLog(db, {
+        businessId: session.businessId,
+        branchId: emp.branch_id,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+        action: 'employee_hr_profile_updated',
+        entityType: 'employee',
+        entityId: empId,
+        newValue: {
+          jobTitle: body.jobTitle,
+          employmentType: body.employmentType,
+          baseSalary: body.baseSalary,
+        },
+      });
       return NextResponse.json({ ok: true });
     }
 

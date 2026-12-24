@@ -365,3 +365,44 @@ export function normalizeAndValidatePermissions(input: unknown[]): {
 
   return { valid, invalid };
 }
+
+export interface PermissionOverrides {
+  grants: Permission[];
+  revokes: Permission[];
+}
+
+export function parsePermissionOverrides(raw: unknown): PermissionOverrides {
+  const empty: PermissionOverrides = { grants: [], revokes: [] };
+  if (!raw) return empty;
+  let obj: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return empty;
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return empty;
+  const rec = obj as { grants?: unknown; revokes?: unknown };
+  const grants = Array.isArray(rec.grants)
+    ? normalizeAndValidatePermissions(rec.grants).valid
+    : [];
+  const revokes = Array.isArray(rec.revokes)
+    ? normalizeAndValidatePermissions(rec.revokes).valid
+    : [];
+  return { grants, revokes };
+}
+
+export function applyPermissionOverrides(
+  basePermissions: string[],
+  overrides: PermissionOverrides
+): Permission[] {
+  const set = new Set<string>(basePermissions.filter((p) => isValidPermission(p)));
+  for (const g of overrides.grants) {
+    set.add(g);
+  }
+  for (const r of overrides.revokes) {
+    set.delete(r);
+  }
+  return Array.from(set) as Permission[];
+}

@@ -21,7 +21,7 @@ import { PanelSkeleton } from '@/components/ui/PanelSkeleton';
 import { clearSensitiveOfflineCache, loadAuthorizedCache, saveAuthorizedCache } from '@/lib/offline/idb';
 import { subscribeRealtimeChannels } from '@/lib/events/realtime-client';
 import { checkClientAuthMe, confirmSessionStillAuthenticated } from '@/lib/auth/client-session';
-import type { ClientSessionPolicy } from '@/lib/auth/session-config';
+import { resolveAuthorizedPortalPath, type ClientSessionPolicy } from '@/lib/auth/session-config';
 import { formatMoney } from '@/lib/utils/format';
 
 const ReceiptPreviewModal = dynamic(() => import('@/components/receipts/ReceiptPreviewModal').then((m) => m.ReceiptPreviewModal));
@@ -108,6 +108,17 @@ export default function AccountantPortalPage() {
       if (authCheck.status === 'transient_error') {
         const cached = await loadAuthorizedCache<AccountantDashboardData>('accountant_dashboard_latest');
         if (cached) setData(cached);
+        return;
+      }
+      const userPerms = Array.isArray(authCheck.user.permissions) ? authCheck.user.permissions.map(String) : [];
+      if (
+        authCheck.user.portalType === 'customer' ||
+        authCheck.user.portalType === 'platform_admin' ||
+        (authCheck.user.portalType !== 'ceo' &&
+          !userPerms.includes('accountant.portal') &&
+          !userPerms.includes('accounting.manage'))
+      ) {
+        router.replace(resolveAuthorizedPortalPath(authCheck.user));
         return;
       }
       setSessionUserId(String(authCheck.user.userId || authCheck.user.id || ''));
@@ -349,8 +360,11 @@ export default function AccountantPortalPage() {
 
           <div className="flex items-center gap-2">
             {(data.session.role === 'ceo' || data.session.role === 'manager') && (
-              <a href="/manager" className="text-xs px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)]">
-                ← CEO Portal
+              <a
+                href={data.session.role === 'ceo' ? '/ceo' : '/manager'}
+                className="text-xs px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)]"
+              >
+                ← {data.session.role === 'ceo' ? 'CEO Portal' : 'Manager Portal'}
               </a>
             )}
             <button
@@ -452,6 +466,31 @@ export default function AccountantPortalPage() {
             <option value="pos_card">POS / Card</option>
             <option value="cash">Cash</option>
           </select>
+          <select
+            value={filters.gateway}
+            onChange={(e) => setFilters((f) => ({ ...f, gateway: e.target.value }))}
+            className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-2"
+          >
+            <option value="">All Channels</option>
+            <option value="cash_drawer">Cash Drawer</option>
+            <option value="pos_terminal">POS Terminal</option>
+            <option value="bank_transfer">Bank Transfer</option>
+            <option value="paystack">Paystack Online</option>
+          </select>
+          <input
+            type="date"
+            value={filters.dateFrom}
+            onChange={(e) => setFilters((f) => ({ ...f, dateFrom: e.target.value }))}
+            aria-label="Date from"
+            className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-2"
+          />
+          <input
+            type="date"
+            value={filters.dateTo}
+            onChange={(e) => setFilters((f) => ({ ...f, dateTo: e.target.value }))}
+            aria-label="Date to"
+            className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-2"
+          />
         </div>
 
         {/* LIVE TRANSACTION FEED */}

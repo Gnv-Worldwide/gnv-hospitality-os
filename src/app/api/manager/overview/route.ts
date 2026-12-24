@@ -2,10 +2,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
 import {
   buildSqlBranchFilter,
+  hasPermission,
   requireManagementSession,
   requireSession,
   resolveScopedBranchFilter,
 } from '@/lib/auth/session';
+import { PERMISSIONS } from '@/lib/auth/permissions';
 import { computeExecutiveMetrics } from '@/lib/domain/accounting';
 import { handleApiError } from '@/lib/utils/format';
 
@@ -15,6 +17,11 @@ export async function GET(req: NextRequest) {
     const session = requireManagementSession(rawSession);
     const { searchParams } = new URL(req.url);
     const branchId = searchParams.get('branchId') || null;
+
+    const canViewExecutive = hasPermission(session, PERMISSIONS.REPORTS_EXECUTIVE);
+    const canViewLossPrevention = hasPermission(session, PERMISSIONS.LOSS_PREVENTION_MANAGE);
+    const canViewOrders = canViewExecutive || hasPermission(session, PERMISSIONS.POS_ORDERS_VIEW);
+    const canViewRooms = canViewExecutive || hasPermission(session, PERMISSIONS.ROOMS_VIEW);
 
     const db = await getDb();
     const scope = await resolveScopedBranchFilter(session, branchId, 'view executive overview', { tx: db });
@@ -134,14 +141,22 @@ export async function GET(req: NextRequest) {
       business,
       branches,
       departments,
-      metrics,
-      lowStockProducts,
-      openAlerts,
-      recentReports,
-      recentOrders,
-      recentBookings,
-      unusualAdjustments,
+      metrics: canViewExecutive ? metrics : null,
+      lowStockProducts:
+        canViewExecutive || hasPermission(session, PERMISSIONS.INVENTORY_VIEW) ? lowStockProducts : [],
+      openAlerts: canViewLossPrevention ? openAlerts : [],
+      recentReports: canViewExecutive || hasPermission(session, PERMISSIONS.REPORTS_DEPARTMENT) ? recentReports : [],
+      recentOrders: canViewOrders ? recentOrders : [],
+      recentBookings: canViewRooms ? recentBookings : [],
+      unusualAdjustments:
+        canViewExecutive || hasPermission(session, PERMISSIONS.INVENTORY_VIEW) ? unusualAdjustments : [],
       pendingApprovalsCount,
+      permissions: {
+        canViewExecutive,
+        canViewLossPrevention,
+        canViewOrders,
+        canViewRooms,
+      },
     });
   } catch (err) {
     return handleApiError(err);
