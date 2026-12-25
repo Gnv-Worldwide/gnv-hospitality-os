@@ -25,7 +25,9 @@ export async function GET(req: NextRequest) {
       db
         .prepare(
           `SELECT id, name, slug, category, status, verification_status, is_marketplace_published
-           FROM businesses ORDER BY created_at DESC LIMIT 100`
+           FROM businesses
+           WHERE COALESCE(status, 'active') != 'archived'
+           ORDER BY created_at DESC LIMIT 100`
         )
         .all(),
     ]);

@@ -30,6 +30,7 @@ export async function getSuperAdminOverview(
     dateFrom?: string;
     dateTo?: string;
     paymentMethod?: string;
+    includeArchived?: boolean;
   }
 ) {
   await ensureDefaultSubscriptionPlans(db);
@@ -110,9 +111,10 @@ export async function getSuperAdminOverview(
   );
 
   for (const b of businessesRows) {
-    totalBusinesses += 1;
     const subStatus = String(b.subscription_status || '');
     const bizStatus = String(b.business_status || '');
+    if (bizStatus === 'archived') continue;
+    totalBusinesses += 1;
     const isTrial = Number(b.is_trial || 0) === 1;
     const reviewStatus = String(b.trial_claim_review_status || b.trial_review_status || 'none');
     const converted = Boolean(b.trial_converted_at);
@@ -215,11 +217,23 @@ export async function getSuperAdminOverview(
     .all()) as Array<Record<string, unknown>>;
 
   const search = (filters?.search || '').trim().toLowerCase();
+  const archivedBusinessesCount = businessesRows.filter(
+    (b) => String(b.business_status || '') === 'archived'
+  ).length;
+
   const filteredBusinesses = businessesRows.filter((b) => {
+    const isArchived = String(b.business_status || '') === 'archived';
+    if (filters?.status === 'archived') {
+      if (!isArchived) return false;
+    } else if (!filters?.includeArchived && isArchived) {
+      return false;
+    }
     if (filters?.plan && String(b.plan_code) !== filters.plan) return false;
     if (filters?.status) {
       const st = filters.status;
-      if (st === 'trial_active') {
+      if (st === 'archived') {
+        // Archived businesses already isolated above
+      } else if (st === 'trial_active') {
         if (Number(b.is_trial || 0) !== 1 || !['active', 'expiring_soon'].includes(String(b.subscription_status))) return false;
       } else if (st === 'trial_expired') {
         if (Number(b.is_trial || 0) !== 1 || String(b.subscription_status) !== 'expired') return false;
@@ -295,6 +309,7 @@ export async function getSuperAdminOverview(
   return {
     kpis: {
       totalBusinesses,
+      archivedBusinesses: archivedBusinessesCount,
       activeSubscriptions,
       expiredSubscriptions,
       suspendedBusinesses,

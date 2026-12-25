@@ -23,7 +23,12 @@ export async function POST(req: NextRequest) {
     let targetRow: { id: string; business_id: string; branch_id: string; label: string } | undefined;
 
     const tbl = (await db
-      .prepare(`SELECT id, business_id, branch_id, table_number AS label FROM tables WHERE qr_token = ?`)
+      .prepare(
+        `SELECT t.id, t.business_id, t.branch_id, t.table_number AS label
+         FROM tables t
+         JOIN businesses b ON b.id = t.business_id
+         WHERE t.qr_token = ? AND b.status = 'active'`
+      )
       .get(qrToken)) as { id: string; business_id: string; branch_id: string; label: string } | undefined;
 
     if (tbl) {
@@ -31,7 +36,12 @@ export async function POST(req: NextRequest) {
       targetRow = tbl;
     } else {
       const rm = (await db
-        .prepare(`SELECT id, business_id, branch_id, room_number AS label FROM rooms WHERE qr_token = ? AND is_active = 1`)
+        .prepare(
+          `SELECT r.id, r.business_id, r.branch_id, r.room_number AS label
+           FROM rooms r
+           JOIN businesses b ON b.id = r.business_id
+           WHERE r.qr_token = ? AND r.is_active = 1 AND b.status = 'active'`
+        )
         .get(qrToken)) as { id: string; business_id: string; branch_id: string; label: string } | undefined;
       if (rm) {
         targetType = 'room';

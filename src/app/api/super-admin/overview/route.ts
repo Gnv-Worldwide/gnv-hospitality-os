@@ -17,6 +17,7 @@ export async function GET(req: NextRequest) {
       dateFrom: searchParams.get('dateFrom') || undefined,
       dateTo: searchParams.get('dateTo') || undefined,
       paymentMethod: searchParams.get('paymentMethod') || undefined,
+      includeArchived: searchParams.get('includeArchived') === '1' || searchParams.get('includeArchived') === 'true',
     };
 
     const db = await getDb();

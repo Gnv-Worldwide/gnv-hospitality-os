@@ -32,6 +32,7 @@ export async function GET(req: NextRequest) {
                   (SELECT COUNT(*) FROM orders o WHERE o.business_id = b.id AND o.table_or_room_label LIKE '%(QR)%') AS qr_orders
            FROM businesses b
            LEFT JOIN business_profiles bp ON bp.business_id = b.id
+           WHERE COALESCE(b.status, 'active') != 'archived'
            ORDER BY b.name ASC`
         )
         .all(),

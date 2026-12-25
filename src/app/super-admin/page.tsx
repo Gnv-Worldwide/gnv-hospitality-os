@@ -473,7 +473,7 @@ export default function GnvSuperAdminPage() {
 
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4">
               {[
-                ['Registered Businesses', kpis.totalBusinesses, 'Multi-tenant workspaces', 'text-[var(--text-primary)]'],
+                ['Registered Businesses', kpis.totalBusinesses, Number(kpis.archivedBusinesses || 0) > 0 ? `${Number(kpis.archivedBusinesses || 0)} archived hidden` : 'Multi-tenant workspaces', 'text-[var(--text-primary)]'],
                 ['Active Subscriptions', kpis.activeSubscriptions, `${kpis.approachingExpiryCount} expiring <=30d`, 'text-emerald-400'],
                 ['Active 7-Day Trials', Number(kpis.activeTrials || 0), `${Number(kpis.expiringTrials || 0)} ending <=3d • ${Number(kpis.expiredTrials || 0)} expired`, 'text-sky-400'],
                 ['Trial Conversion Rate', `${Number(kpis.trialConversionRatePct || 0)}%`, `${Number(kpis.convertedTrialsCount || 0)} converted • ${Number(kpis.flaggedTrialClaims || 0)} flagged`, 'text-amber-300'],
@@ -633,7 +633,26 @@ export default function GnvSuperAdminPage() {
                 <option value="grace_period">Grace Period</option>
                 <option value="expired">Expired</option>
                 <option value="suspended">Suspended</option>
+                <option value="archived">Archived Businesses</option>
               </select>
+              <button
+                type="button"
+                onClick={() =>
+                  setFilters((f) => ({
+                    ...f,
+                    status: f.status === 'archived' ? '' : 'archived',
+                  }))
+                }
+                className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                  filters.status === 'archived'
+                    ? 'border-amber-500/60 bg-amber-500/15 text-amber-300'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-app)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {filters.status === 'archived'
+                  ? 'Viewing Archived (Show Active)'
+                  : `Archived Businesses (${Number(kpis.archivedBusinesses || 0)})`}
+              </button>
             </div>
 
             <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 overflow-x-auto text-xs">

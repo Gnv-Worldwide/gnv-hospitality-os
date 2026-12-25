@@ -241,7 +241,7 @@ export async function POST(req: NextRequest) {
         `SELECT b.name, b.currency, b.tax_rate, b.service_charge_rate, b.allow_cash_on_delivery, bp.email AS business_email
          FROM businesses b
          LEFT JOIN business_profiles bp ON bp.business_id = b.id
-         WHERE b.id = ?`
+         WHERE b.id = ? AND b.status = 'active'`
       )
       .get(businessId)) as
       | {

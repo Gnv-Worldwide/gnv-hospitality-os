@@ -132,8 +132,12 @@ export async function createReservation(
   }
 
   const business = (await db
-    .prepare(`SELECT tax_rate, service_charge_rate FROM businesses WHERE id = ?`)
-    .get(params.businessId)) as { tax_rate: number; service_charge_rate: number };
+    .prepare(`SELECT tax_rate, service_charge_rate FROM businesses WHERE id = ? AND status = 'active'`)
+    .get(params.businessId)) as { tax_rate: number; service_charge_rate: number } | undefined;
+
+  if (!business) {
+    throw new DomainError('Business not found or inactive', 404);
+  }
 
   const subtotal = roundMoney(nights * room.price_per_night);
   const taxAmount = roundMoney(subtotal * ((business?.tax_rate ?? 0) / 100));

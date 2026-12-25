@@ -64,7 +64,12 @@ export async function POST(req: NextRequest) {
     if (!roomId) return NextResponse.json({ error: 'A room is required to book.' }, { status: 400 });
     const db = await getDb();
     const room = (await db
-      .prepare(`SELECT business_id, branch_id, price_per_night FROM rooms WHERE id = ? AND is_active = 1`)
+      .prepare(
+        `SELECT r.business_id, r.branch_id, r.price_per_night
+         FROM rooms r
+         JOIN businesses b ON b.id = r.business_id
+         WHERE r.id = ? AND r.is_active = 1 AND b.status = 'active'`
+      )
       .get(roomId)) as { business_id: string; branch_id: string; price_per_night: number } | undefined;
     if (!room) return NextResponse.json({ error: 'Room not found or inactive' }, { status: 404 });
     const businessId = String(room.business_id);
