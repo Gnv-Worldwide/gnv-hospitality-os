@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, newId } from '@/lib/db/client';
+import { getDb, newId, withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   buildSqlBranchFilter,
@@ -11,6 +11,7 @@ import {
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { assertBranchOperational } from '@/lib/domain/branches';
+import { managerUpdateMaintenanceRequest } from '@/lib/domain/maintenance';
 import { SAAS_FEATURES } from '@/lib/saas/plans';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError, roundMoney } from '@/lib/utils/format';
@@ -66,6 +67,66 @@ export async function POST(req: NextRequest) {
     await assertBranchOperational(db, session.businessId, branchId, 'expense recording', {
       allowTemporarilyClosed: true,
     });
+
+    const maintenanceRequestId = body.maintenanceRequestId ? String(body.maintenanceRequestId).trim() : '';
+    const isMaintenanceExpense =
+      Boolean(maintenanceRequestId) || category.toLowerCase().includes('maintenance') || category.toLowerCase().includes('repair');
+
+    if (isMaintenanceExpense) {
+      if (!maintenanceRequestId) {
+        return NextResponse.json(
+          {
+            error:
+              'Maintenance expenditure requires a CEO-approved Maintenance Request. Submit a Maintenance Request for CEO approval first.',
+            code: 'MAINTENANCE_CEO_APPROVAL_REQUIRED',
+          },
+          { status: 403 }
+        );
+      }
+      const mntOutcome = await withTenantTransaction(session.businessId, async (tx) => {
+        const mntRow = (await tx
+          .prepare(`SELECT id, branch_id FROM maintenance_requests WHERE id = ? AND business_id = ? LIMIT 1`)
+          .get(maintenanceRequestId, session.businessId)) as { id: string; branch_id: string } | undefined;
+        if (!mntRow) {
+          return { missing: true as const };
+        }
+        if (String(mntRow.branch_id) !== branchId) {
+          await assertBranchAccessOrAlert(session, mntRow.branch_id, 'record maintenance expense across branch', { tx });
+          return { wrongBranch: true as const };
+        }
+        const mntExpResult = await managerUpdateMaintenanceRequest(tx, {
+          businessId: session.businessId,
+          requestId: maintenanceRequestId,
+          action: 'record_expense',
+          actorUserId: session.userId,
+          actorName: session.fullName || session.role || 'Manager',
+          actorRole: session.role || 'manager',
+          expenseAmount: amount,
+          expenseDescription: description,
+          expensePaymentMethod: String(body.paymentMethod || 'cash'),
+          expenseInvoiceRef: String(body.receiptUrl || body.invoiceRef || ''),
+          expenseDate: String(body.expenseDate || new Date().toISOString().slice(0, 10)),
+          rawBody: body,
+        });
+        return { mntExpResult };
+      });
+      if ('missing' in mntOutcome && mntOutcome.missing) {
+        return NextResponse.json({ error: 'Linked maintenance request not found.' }, { status: 404 });
+      }
+      if ('wrongBranch' in mntOutcome && mntOutcome.wrongBranch) {
+        return NextResponse.json({ error: 'Maintenance request belongs to another branch.' }, { status: 403 });
+      }
+      return NextResponse.json(
+        {
+          id: mntOutcome.mntExpResult!.expenseId,
+          amount,
+          status: 'approved',
+          maintenanceExpenseId: mntOutcome.mntExpResult!.maintenanceExpenseId,
+        },
+        { status: 201 }
+      );
+    }
+
     const id = newId('exp');
     const requireApproval = Boolean(body.requireApproval);
     const status = requireApproval ? 'pending_approval' : 'approved';

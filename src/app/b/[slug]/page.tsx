@@ -125,6 +125,8 @@ function PublicBusinessContent() {
     };
   } | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [notFound, setNotFound] = useState(false);
   const [activeTab, setActiveTab] = useState<'menu' | 'rooms' | 'reviews'>('menu');
   const [deptFilter, setDeptFilter] = useState<'all' | 'food' | 'drinks' | 'service'>('all');
   const [mealPeriodFilter, setMealPeriodFilter] = useState('all');
@@ -157,6 +159,8 @@ function PublicBusinessContent() {
 
   const loadBusiness = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
+    setNotFound(false);
     try {
       const qs = new URLSearchParams();
       if (checkIn && checkOut) {
@@ -166,7 +170,13 @@ function PublicBusinessContent() {
       if (selectedBranchId) qs.set('branchId', selectedBranchId);
       const res = await fetch(`/api/public/businesses/${slug}?${qs.toString()}`);
       if (!res.ok) {
-        setData(null);
+        const errJson = await res.json().catch(() => ({}));
+        if (res.status === 404) {
+          setNotFound(true);
+          setData(null);
+        } else {
+          setLoadError(errJson.error || `Unable to load menu right now (HTTP ${res.status}).`);
+        }
         return;
       }
       const json = await res.json();
@@ -175,15 +185,15 @@ function PublicBusinessContent() {
       if (!selectedBranchId && json.activeBranchId) {
         setSelectedBranchId(json.activeBranchId);
       }
-      if (!qrToken && json.rooms?.length > 0 && json.menuItems?.length === 0) {
+      if (!qrToken && json.rooms?.length > 0 && json.menuItems?.length === 0 && searchParams.get('tab') === 'rooms') {
         setActiveTab('rooms');
       }
     } catch {
-      setData(null);
+      setLoadError('Network error while loading the menu. Please check your connection and retry.');
     } finally {
       setLoading(false);
     }
-  }, [slug, checkIn, checkOut, selectedBranchId, qrToken, recordViewedBusiness]);
+  }, [slug, checkIn, checkOut, selectedBranchId, qrToken, searchParams, recordViewedBusiness]);
 
   useEffect(() => {
     loadBusiness();
@@ -277,16 +287,21 @@ function PublicBusinessContent() {
     return Math.max(1, Math.round((e - s) / 86_400_000));
   }, [checkIn, checkOut]);
 
+  const matchesDeptFilter = (item: MenuItem, filter: 'all' | 'food' | 'drinks' | 'service') => {
+    if (filter === 'food') return item.department_type === 'kitchen' || item.product_type === 'prepared_food';
+    if (filter === 'drinks') return item.department_type === 'bar' || item.product_type === 'beverage';
+    if (filter === 'service') return item.department_type === 'reception' || item.product_type === 'service';
+    return true;
+  };
+
   const filteredMenu = useMemo(() => {
     const items = data?.menuItems || [];
     return items.filter((item) => {
-      if (deptFilter === 'food' && item.product_type !== 'prepared_food') return false;
-      if (deptFilter === 'drinks' && item.product_type !== 'beverage') return false;
-      if (deptFilter === 'service' && item.product_type !== 'service') return false;
-      if (categoryFilter !== 'All' && item.category_name !== categoryFilter) return false;
+      if (!matchesDeptFilter(item, deptFilter)) return false;
+      if (categoryFilter !== 'All' && (item.category_name || 'Dishes') !== categoryFilter) return false;
       if (mealPeriodFilter !== 'all' && !(item.mealPeriods || []).includes(mealPeriodFilter) && !(item.mealPeriods || []).includes('all_day')) return false;
       if (menuSearch.trim()) {
-        const hay = `${item.name} ${item.description} ${item.category_name} ${item.country_of_origin || ''} ${item.meat_fish_type || ''}`.toLowerCase();
+        const hay = `${item.name} ${item.description} ${item.category_name} ${item.department_name} ${item.country_of_origin || ''} ${item.meat_fish_type || ''}`.toLowerCase();
         if (!hay.includes(menuSearch.trim().toLowerCase())) return false;
       }
       return true;
@@ -295,13 +310,8 @@ function PublicBusinessContent() {
 
   const menuCategories = useMemo(() => {
     const items = data?.menuItems || [];
-    const scoped = items.filter((item) => {
-      if (deptFilter === 'food') return item.product_type === 'prepared_food';
-      if (deptFilter === 'drinks') return item.product_type === 'beverage';
-      if (deptFilter === 'service') return item.product_type === 'service';
-      return true;
-    });
-    return ['All', ...Array.from(new Set(scoped.map((i) => i.category_name)))];
+    const scoped = items.filter((item) => matchesDeptFilter(item, deptFilter));
+    return ['All', ...Array.from(new Set(scoped.map((i) => i.category_name || 'Dishes')))];
   }, [data?.menuItems, deptFilter]);
 
   const handleBookRoom = async (e: React.FormEvent) => {
@@ -435,7 +445,23 @@ function PublicBusinessContent() {
     );
   }
 
-  if (!data) {
+  if (loadError && !data) {
+    return (
+      <div className="min-h-screen bg-[var(--bg-app)] p-8 flex flex-col items-center justify-center text-center space-y-4">
+        <div className="text-lg font-bold text-amber-400">Unable to Load Menu</div>
+        <p className="text-sm text-[var(--text-secondary)] max-w-md">{loadError}</p>
+        <button
+          type="button"
+          onClick={loadBusiness}
+          className="rounded-xl bg-sky-600 hover:bg-sky-500 text-white px-4 py-2 text-sm font-semibold"
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+
+  if (notFound || !data) {
     return (
       <div className="min-h-screen bg-[var(--bg-app)] p-8 text-center space-y-4">
         <div className="text-lg font-bold">Venue Not Found</div>
@@ -766,10 +792,41 @@ function PublicBusinessContent() {
                 </div>
               </div>
 
+              {loadError && data && (
+                <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-4 flex items-center justify-between gap-3 text-xs">
+                  <span className="text-amber-300">{loadError}</span>
+                  <button
+                    type="button"
+                    onClick={loadBusiness}
+                    className="rounded-lg bg-amber-500 text-slate-950 px-3 py-1 font-semibold shrink-0"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+
               {/* Product Cards */}
               {filteredMenu.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] p-10 text-center text-sm text-[var(--text-secondary)]">
-                  No menu items match this filter.
+                <div className="rounded-2xl border border-dashed border-[var(--border-subtle)] p-10 text-center space-y-3 text-sm text-[var(--text-secondary)]">
+                  <div>
+                    {(data.menuItems || []).length === 0
+                      ? 'This business has not published its menu yet. Please check back later.'
+                      : 'No menu items match this filter.'}
+                  </div>
+                  {(data.menuItems || []).length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeptFilter('all');
+                        setCategoryFilter('All');
+                        setMealPeriodFilter('all');
+                        setMenuSearch('');
+                      }}
+                      className="rounded-xl border border-[var(--border-subtle)] px-3 py-1.5 text-xs font-semibold text-sky-400 hover:bg-[var(--bg-surface)]"
+                    >
+                      Reset Filters
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

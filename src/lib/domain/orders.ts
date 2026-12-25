@@ -92,9 +92,9 @@ export async function createAndRouteOrder(
   }
 
   const business = (await db
-    .prepare(`SELECT tax_rate, service_charge_rate, supports_delivery, delivery_fee, inventory_deduction_stage FROM businesses WHERE id = ? AND status = 'active'`)
+    .prepare(`SELECT tax_rate, service_charge_rate, supports_delivery, delivery_fee, inventory_deduction_stage, menu_mode FROM businesses WHERE id = ? AND status = 'active'`)
     .get(params.businessId)) as
-    | { tax_rate: number; service_charge_rate: number; supports_delivery: number; delivery_fee: number; inventory_deduction_stage?: string }
+    | { tax_rate: number; service_charge_rate: number; supports_delivery: number; delivery_fee: number; inventory_deduction_stage?: string; menu_mode?: string }
     | undefined;
 
   if (!business) {
@@ -105,14 +105,6 @@ export async function createAndRouteOrder(
     | 'accepted'
     | 'preparing'
     | 'completed';
-
-  // Server-side Smart Menu schedule + sold-out enforcement
-  const evaluatedMenu = await evaluateMenuForBusiness(db, {
-    businessId: params.businessId,
-    branchId: params.branchId,
-    includeUnavailable: true,
-  });
-  const evalMap = new Map(evaluatedMenu.allEvaluatedItems.map((e) => [String((e as Record<string, unknown>).id), e]));
 
   if (params.orderType === 'delivery') {
     if (business.supports_delivery === 0) {
@@ -134,6 +126,30 @@ export async function createAndRouteOrder(
   if (isCustomerOrder && !branchOp.settings.allowCustomerOrders) {
     throw new DomainError('Customer self-ordering is currently disabled for this branch.', 403, 'CUSTOMER_ORDERS_DISABLED');
   }
+
+  const allowSharedCustomerCatalogue = isCustomerOrder && String(business.menu_mode || 'shared') === 'shared';
+  const activeBranchesRows = allowSharedCustomerCatalogue
+    ? ((await db
+        .prepare(`SELECT id FROM branches WHERE business_id = ? AND is_active = 1 AND COALESCE(status, 'active') = 'active'`)
+        .all(params.businessId)) as Array<{ id: string }>)
+    : [];
+  const activeBranchIdSet = new Set(activeBranchesRows.map((b) => String(b.id)));
+
+  // Server-side Smart Menu schedule + sold-out enforcement
+  const evaluatedMenu = allowSharedCustomerCatalogue && activeBranchesRows.length > 1
+    ? await evaluateMenuForBusiness(db, {
+        businessId: params.businessId,
+        branchIds: Array.from(activeBranchIdSet),
+        preferredBranchId: params.branchId,
+        includeAllActiveBranches: true,
+        includeUnavailable: true,
+      })
+    : await evaluateMenuForBusiness(db, {
+        businessId: params.businessId,
+        branchId: params.branchId,
+        includeUnavailable: true,
+      });
+  const evalMap = new Map(evaluatedMenu.allEvaluatedItems.map((e) => [String((e as Record<string, unknown>).id), e]));
 
   const grouped = new Map<
     string,
@@ -159,6 +175,23 @@ export async function createAndRouteOrder(
 
   let subtotal = 0;
 
+  const targetBranchDepts = allowSharedCustomerCatalogue
+    ? ((await db
+        .prepare(`SELECT id, type, name FROM departments WHERE business_id = ? AND branch_id = ? AND is_active = 1`)
+        .all(params.businessId, params.branchId)) as Array<{ id: string; type: string; name: string }>)
+    : [];
+  const targetDeptByType = new Map<string, string>();
+  const targetDeptByName = new Map<string, string>();
+  for (const d of targetBranchDepts) {
+    if (!targetDeptByType.has(String(d.type))) {
+      targetDeptByType.set(String(d.type), String(d.id));
+    }
+    const cleanName = String(d.name || '').trim().toLowerCase();
+    if (cleanName && !targetDeptByName.has(cleanName)) {
+      targetDeptByName.set(cleanName, String(d.id));
+    }
+  }
+
   for (const item of params.items) {
     if (item.quantity <= 0) {
       throw new DomainError('Item quantity must be positive', 400);
@@ -169,12 +202,16 @@ export async function createAndRouteOrder(
     if (!product) {
       throw new DomainError(`Product ${item.productId} not found`, 404);
     }
-    if (product.branch_id && String(product.branch_id) !== String(params.branchId)) {
-      throw new DomainError(
-        `Product "${product.name}" does not belong to the selected branch`,
-        403,
-        'FORBIDDEN_BRANCH'
-      );
+    const isCrossBranchProduct = product.branch_id && String(product.branch_id) !== String(params.branchId);
+    if (isCrossBranchProduct) {
+      const canShareProduct = allowSharedCustomerCatalogue && activeBranchIdSet.has(String(product.branch_id));
+      if (!canShareProduct) {
+        throw new DomainError(
+          `Product "${product.name}" does not belong to the selected branch`,
+          403,
+          'FORBIDDEN_BRANCH'
+        );
+      }
     }
     if (!product.is_available) {
       throw new DomainError(`Product "${product.name}" is currently SOLD OUT`, 409, 'PRODUCT_UNAVAILABLE');
@@ -218,7 +255,27 @@ export async function createAndRouteOrder(
     const lineTotal = isComplimentary ? 0 : roundMoney(unitPrice * item.quantity);
     subtotal = roundMoney(subtotal + lineTotal);
 
-    const bucket = grouped.get(product.department_id) ?? [];
+    let routedDeptId = product.department_id;
+    if (product.branch_id && String(product.branch_id) !== String(params.branchId) && allowSharedCustomerCatalogue) {
+      const srcDept = (await db
+        .prepare(`SELECT type, name FROM departments WHERE id = ? AND business_id = ? LIMIT 1`)
+        .get(product.department_id, params.businessId)) as { type?: string; name?: string } | undefined;
+      const srcNameKey = srcDept?.name ? String(srcDept.name).trim().toLowerCase() : '';
+      const mappedByName = srcNameKey ? targetDeptByName.get(srcNameKey) : undefined;
+      const mappedByType =
+        srcDept?.type && srcDept.type !== 'custom' ? targetDeptByType.get(String(srcDept.type)) : undefined;
+      const mappedId = mappedByName || mappedByType;
+      if (!mappedId) {
+        throw new DomainError(
+          `The selected branch does not have an active "${srcDept?.name || srcDept?.type || 'matching'}" department configured to prepare "${product.name}". Please add that department to the branch or switch to a branch that serves this item.`,
+          409,
+          'BRANCH_DEPARTMENT_MISSING'
+        );
+      }
+      routedDeptId = mappedId;
+    }
+
+    const bucket = grouped.get(routedDeptId) ?? [];
     bucket.push({
       product,
       quantity: item.quantity,
@@ -228,7 +285,7 @@ export async function createAndRouteOrder(
       lineTotal,
       isComplimentary,
     });
-    grouped.set(product.department_id, bucket);
+    grouped.set(routedDeptId, bucket);
   }
 
   const discountAmount = roundMoney(Math.max(0, params.discountAmount ?? 0));
@@ -480,8 +537,8 @@ export async function createAndRouteOrder(
       if (deductionStage === 'received') {
         const deducted = await deductInventoryForSaleItem(db, {
           businessId: params.businessId,
-          branchId: params.branchId,
-          departmentId,
+          branchId: String(line.product.branch_id || params.branchId),
+          departmentId: String(line.product.department_id || departmentId),
           product: line.product,
           quantity: line.quantity,
           servingUnit: line.servingUnit,
@@ -759,8 +816,8 @@ export async function updateDepartmentOrderStatus(
 
         const deducted = await deductInventoryForSaleItem(db, {
           businessId: params.businessId,
-          branchId: String(deptOrder.branch_id),
-          departmentId: String(deptOrder.department_id),
+          branchId: String(product.branch_id || deptOrder.branch_id),
+          departmentId: String(product.department_id || deptOrder.department_id),
           product,
           quantity: Number(oi.quantity),
           servingUnit: String(oi.serving_unit || product.unit),

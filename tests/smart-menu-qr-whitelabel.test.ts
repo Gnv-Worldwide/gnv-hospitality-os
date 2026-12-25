@@ -498,6 +498,11 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
       includeUnavailable: true,
     });
     expect(nextFridayEval.allEvaluatedItems.find((i) => i.id === jollofProductId)?.availabilityStatus).toBe('AVAILABLE_TODAY');
+
+    // Clean up test holiday override so live-clock tests (#6, #7) are deterministic on 2026-12-25
+    await db
+      .prepare(`UPDATE special_menu_overrides SET is_active = 0 WHERE business_id = ? AND override_date = '2026-12-25'`)
+      .run(bizAId);
   });
 
   it('6. Kitchen Staff Live Sold-Out Override vs Scheduled Availability + Instant Restore', async () => {

@@ -130,6 +130,8 @@ export async function evaluateMenuForBusiness(
     businessId: string;
     branchId?: string | null;
     branchIds?: string[] | null;
+    preferredBranchId?: string | null;
+    includeAllActiveBranches?: boolean;
     referenceDate?: Date;
     includeUnavailable?: boolean;
   }
@@ -144,17 +146,19 @@ export async function evaluateMenuForBusiness(
   const normalizedBranchIds = Array.isArray(params.branchIds)
     ? Array.from(new Set(params.branchIds.map((b) => String(b || '').trim()).filter(Boolean)))
     : null;
+  const preferredBranchId = params.preferredBranchId ? String(params.preferredBranchId).trim() : null;
   const singleBranchId =
     typeof params.branchId === 'string'
       ? params.branchId.trim()
-      : normalizedBranchIds && normalizedBranchIds.length === 1
+      : normalizedBranchIds && normalizedBranchIds.length === 1 && !params.includeAllActiveBranches
       ? normalizedBranchIds[0]
       : null;
 
-  const branch = singleBranchId
+  const tzBranchId = singleBranchId || preferredBranchId;
+  const branch = tzBranchId
     ? ((await db
         .prepare(`SELECT id, timezone FROM branches WHERE id = ? AND business_id = ?`)
-        .get(singleBranchId, params.businessId)) as { id: string; timezone: string } | undefined)
+        .get(tzBranchId, params.businessId)) as { id: string; timezone: string } | undefined)
     : undefined;
 
   const tz = branch?.timezone || biz.timezone || 'Africa/Lagos';
@@ -266,18 +270,49 @@ export async function evaluateMenuForBusiness(
   const branchClause = scopedBranches ? `AND p.branch_id IN (${scopedPlaceholders})` : '';
   if (scopedBranches) prodArgs.push(...scopedBranches);
 
-  const products = (await db
+  const productsRaw = (await db
     .prepare(
       `SELECT p.*, d.name AS department_name, d.type AS department_type,
               COALESCE(pc.name, CASE WHEN p.product_type = 'beverage' THEN 'Drinks' WHEN p.product_type = 'service' THEN 'Services' ELSE 'Dishes' END) AS category_name
        FROM products p
        JOIN departments d ON d.id = p.department_id
+       JOIN branches br ON br.id = p.branch_id
        LEFT JOIN product_categories pc ON pc.id = p.category_id
        WHERE p.business_id = ? ${branchClause} AND p.is_active = 1
+         AND COALESCE(d.is_active, 1) = 1
+         AND br.is_active = 1 AND COALESCE(br.status, 'active') = 'active'
          AND p.product_type != 'ingredient' AND p.selling_price > 0
        ORDER BY p.is_popular DESC, d.type ASC, p.name ASC`
     )
     .all(...prodArgs)) as Array<Record<string, unknown>>;
+
+  // When evaluating a shared catalogue across multiple active branches for a storefront,
+  // deduplicate identical items by (normalizedName, product_type) while preferring:
+  // 1) the selected branch's own row (unless only another branch copy carries a richer category_id,
+  //    in which case preserve the selected branch SKU while inheriting its display category label).
+  let products = productsRaw;
+  if (params.includeAllActiveBranches && productsRaw.length > 1) {
+    const byKey = new Map<string, Record<string, unknown>>();
+    const sorted = [...productsRaw].sort((a, b) => {
+      const aPref = preferredBranchId && String(a.branch_id) === preferredBranchId ? 0 : 1;
+      const bPref = preferredBranchId && String(b.branch_id) === preferredBranchId ? 0 : 1;
+      if (aPref !== bPref) return aPref - bPref;
+      const aCat = a.category_id ? 0 : 1;
+      const bCat = b.category_id ? 0 : 1;
+      return aCat - bCat;
+    });
+    for (const row of sorted) {
+      const key = `${String(row.name || '').trim().toLowerCase()}::${String(row.product_type || '')}`;
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, { ...row });
+      } else if (!existing.category_id && row.category_id) {
+        existing.category_id = row.category_id;
+        existing.category_name = row.category_name;
+      }
+    }
+    products = Array.from(byKey.values());
+  }
 
   // Check recipe ingredient sufficiency for recipe-based items
   const recipeRows = (await db

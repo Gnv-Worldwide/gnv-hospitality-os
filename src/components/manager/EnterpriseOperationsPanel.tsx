@@ -518,23 +518,34 @@ export function EnterpriseOperationsPanel({
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
+                setErr('');
                 const res = await fetch('/api/staff/housekeeping', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ kind: 'maintenance_request', ...mntForm }),
                 });
+                const json = await res.json().catch(() => ({}));
                 if (res.ok) {
                   setMntForm((f) => ({ ...f, title: '', description: '' }));
-                  setMsg('Maintenance ticket logged.');
+                  setMsg(`Maintenance ticket ${json.ticketRef || ''} submitted for mandatory CEO approval.`);
                   loadAll();
+                } else {
+                  setErr(json.error || 'Could not log maintenance ticket.');
                 }
               }}
               className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2.5"
             >
-              <h3 className="font-bold text-sm flex items-center gap-2"><Wrench className="w-4 h-4 text-amber-400" /> Log Maintenance Issue</h3>
+              <h3 className="font-bold text-sm flex items-center gap-2"><Wrench className="w-4 h-4 text-amber-400" /> Log Maintenance Issue (Requires CEO Approval)</h3>
               <input required placeholder="Issue Title (e.g. AC Repair)" value={mntForm.title} onChange={(e) => setMntForm((f) => ({ ...f, title: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
+              <select value={mntForm.priority} onChange={(e) => setMntForm((f) => ({ ...f, priority: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2">
+                <option value="low">Urgency: Low</option>
+                <option value="medium">Urgency: Normal</option>
+                <option value="high">Urgency: High</option>
+                <option value="critical">Urgency: Critical (Emergency Alert to CEO)</option>
+              </select>
               <textarea required rows={2} placeholder="Describe maintenance need..." value={mntForm.description} onChange={(e) => setMntForm((f) => ({ ...f, description: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
-              <button type="submit" className="w-full rounded-xl bg-amber-600 text-white py-2 font-bold">Submit Maintenance</button>
+              <button type="submit" className="w-full rounded-xl bg-amber-600 text-white py-2 font-bold">Submit to CEO for Approval</button>
+              <p className="text-[10px] text-[var(--text-secondary)]">Upload quotations, media, and approved spend in the Maintenance Requests tab.</p>
             </form>
           </div>
 
@@ -569,26 +580,38 @@ export function EnterpriseOperationsPanel({
             <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2">
               <h3 className="font-bold text-sm">Maintenance Requests ({maintenanceReqs.length})</h3>
               {maintenanceReqs.map((m) => (
-                <div key={String(m.id)} className="rounded-xl bg-[var(--bg-elevated)]/40 p-2.5 flex justify-between items-center">
+                <div key={String(m.id)} className="rounded-xl bg-[var(--bg-elevated)]/40 p-2.5 flex justify-between items-center gap-2">
                   <div>
                     <div className="font-semibold">{String(m.title)} {m.room_number ? `(Room ${String(m.room_number)})` : ''}</div>
-                    <div className="text-[10px] text-[var(--text-secondary)]">{String(m.ticket_ref)} • {String(m.status).toUpperCase()}</div>
+                    <div className="text-[10px] text-[var(--text-secondary)]">
+                      {String(m.ticket_ref)} • {String(m.status).toUpperCase()} • CEO: {String(m.approval_status || 'pending_ceo_approval').replace(/_/g, ' ').toUpperCase()}
+                    </div>
                   </div>
-                  {['open', 'in_progress'].includes(String(m.status)) && (
+                  {['open', 'in_progress'].includes(String(m.status)) && m.approval_status === 'approved' ? (
                     <button
                       type="button"
                       onClick={async () => {
-                        await fetch('/api/staff/housekeeping', {
+                        setErr('');
+                        const res = await fetch('/api/staff/housekeeping', {
                           method: 'PATCH',
                           headers: { 'Content-Type': 'application/json' },
                           body: JSON.stringify({ kind: 'maintenance_request', id: m.id, status: 'resolved', resolutionNotes: 'Fixed & inspected' }),
                         });
-                        loadAll();
+                        const json = await res.json().catch(() => ({}));
+                        if (!res.ok) {
+                          setErr(json.error || 'Could not resolve maintenance ticket.');
+                        } else {
+                          loadAll();
+                        }
                       }}
-                      className="rounded-lg bg-emerald-600 text-white px-2.5 py-1 text-[10px]"
+                      className="rounded-lg bg-emerald-600 text-white px-2.5 py-1 text-[10px] shrink-0"
                     >
                       Mark Resolved
                     </button>
+                  ) : (
+                    <span className="rounded-lg bg-amber-500/15 text-amber-300 px-2 py-1 text-[10px] font-semibold shrink-0">
+                      {m.approval_status === 'rejected' ? 'Rejected' : m.approval_status === 'approved' ? String(m.status).toUpperCase() : 'Awaiting CEO'}
+                    </span>
                   )}
                 </div>
               ))}

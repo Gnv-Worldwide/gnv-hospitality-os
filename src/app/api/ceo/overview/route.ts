@@ -39,6 +39,7 @@ export async function GET(req: NextRequest) {
       metrics,
       alerts,
       pendingApprovalsRow,
+      pendingMaintenanceRow,
       recentAuditLogs,
       workforceActivity,
       workforceNotifications,
@@ -73,6 +74,17 @@ export async function GET(req: NextRequest) {
       db
         .prepare(`SELECT COUNT(*) AS cnt FROM approval_requests WHERE business_id = ? AND status = 'pending'`)
         .get(session.businessId) as Promise<{ cnt: number } | undefined>,
+      withTenantTransaction(session.businessId, (tx) =>
+        tx
+          .prepare(
+            `SELECT COUNT(*) AS total_pending,
+                    SUM(CASE WHEN COALESCE(urgency, priority) = 'critical' THEN 1 ELSE 0 END) AS critical_pending
+             FROM maintenance_requests
+             WHERE business_id = ?
+               AND approval_status IN ('pending_ceo_approval', 'info_requested', 'budget_revision_requested')`
+          )
+          .get(session.businessId)
+      ) as Promise<{ total_pending: number; critical_pending: number } | undefined>,
       withTenantTransaction(session.businessId, (tx) =>
         tx
           .prepare(`SELECT * FROM audit_logs WHERE business_id = ? ORDER BY created_at DESC LIMIT 25`)
@@ -128,6 +140,8 @@ export async function GET(req: NextRequest) {
       metrics,
       alerts: alerts.slice(0, 15),
       pendingApprovalsCount: Number(pendingApprovalsRow?.cnt || 0),
+      pendingMaintenanceCount: Number(pendingMaintenanceRow?.total_pending || 0),
+      criticalMaintenanceCount: Number(pendingMaintenanceRow?.critical_pending || 0),
       recentAuditLogs,
       workforceActivity,
       workforceNotifications,

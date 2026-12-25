@@ -26,6 +26,7 @@ import {
   Users,
   UtensilsCrossed,
   Wallet,
+  Wrench,
 } from 'lucide-react';
 import { PortalShell, NavItem } from '@/components/ui/PortalShell';
 import { BrandLoadingScreen } from '@/components/ui/BrandLoadingScreen';
@@ -55,6 +56,7 @@ const DeliveryControlCentrePanel = dynamic(() => import('@/components/manager/De
 const EnterpriseOperationsPanel = dynamic(() => import('@/components/manager/EnterpriseOperationsPanel').then((m) => m.EnterpriseOperationsPanel), { loading: () => <PanelSkeleton /> });
 const BranchManagementPanel = dynamic(() => import('@/components/manager/BranchManagementPanel').then((m) => m.BranchManagementPanel), { loading: () => <PanelSkeleton /> });
 const WorkforceManagementPanel = dynamic(() => import('@/components/workforce/WorkforceManagementPanel').then((m) => m.WorkforceManagementPanel), { loading: () => <PanelSkeleton /> });
+const ManagerMaintenancePanel = dynamic(() => import('@/components/maintenance/ManagerMaintenancePanel').then((m) => m.ManagerMaintenancePanel), { loading: () => <PanelSkeleton /> });
 
 export default function ManagerPortalPage() {
   const router = useRouter();
@@ -415,6 +417,9 @@ export default function ManagerPortalPage() {
       : []),
     ...(hasPerm(PERMISSIONS.HR_MANAGE) || hasPerm(PERMISSIONS.PROCUREMENT_MANAGE) || hasPerm(PERMISSIONS.HOUSEKEEPING_MANAGE)
       ? [{ id: 'enterprise-ops', label: 'HR, Procurement & Hotel', icon: <Briefcase className="w-4 h-4" /> }]
+      : []),
+    ...(hasPerm(PERMISSIONS.HOUSEKEEPING_MANAGE) || hasPerm(PERMISSIONS.ROOMS_MANAGE) || hasPerm(PERMISSIONS.PROCUREMENT_MANAGE) || hasPerm(PERMISSIONS.EXPENSES_RECORD)
+      ? [{ id: 'maintenance', label: 'Maintenance Requests', icon: <Wrench className="w-4 h-4" /> }]
       : []),
     ...(hasPerm(PERMISSIONS.PRODUCTS_CREATE) || hasPerm(PERMISSIONS.POS_ORDERS_MANAGE)
       ? [{ id: 'smart-menu', label: 'Smart Menu & Planner', icon: <UtensilsCrossed className="w-4 h-4" /> }]
@@ -1013,6 +1018,15 @@ export default function ManagerPortalPage() {
                 <option value="Marketing">Marketing & Promotions</option>
                 <option value="Supplies">General Supplies</option>
               </select>
+              {expForm.category === 'Maintenance' && (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-300">
+                  Maintenance expenses require a CEO-approved Maintenance Request. Submit &amp; log approved invoices under the{' '}
+                  <button type="button" onClick={() => setActiveTab('maintenance')} className="underline font-bold">
+                    Maintenance Requests
+                  </button>{' '}
+                  tab.
+                </div>
+              )}
               <input required placeholder="Expense Description" value={expForm.description} onChange={(e) => setExpForm((f) => ({ ...f, description: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
               <input type="number" required min="1" step="0.01" placeholder="Amount" value={expForm.amount} onChange={(e) => setExpForm((f) => ({ ...f, amount: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2" />
               <button type="submit" className="w-full rounded-xl bg-rose-600 text-white py-2 font-semibold">
@@ -1042,6 +1056,11 @@ export default function ManagerPortalPage() {
         {/* HR, PROCUREMENT & HOTEL OPERATIONS */}
         {activeTab === 'enterprise-ops' && (
           <EnterpriseOperationsPanel currency={currency} branches={branches} />
+        )}
+
+        {/* MAINTENANCE REQUESTS (Mandatory CEO Approval) */}
+        {activeTab === 'maintenance' && (
+          <ManagerMaintenancePanel currency={currency} branchId={branchFilter} onChanged={loadAll} />
         )}
 
         {/* PAYMENT SETTINGS (CEO-only unless explicitly granted) */}

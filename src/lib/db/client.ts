@@ -328,6 +328,34 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
   ensureColumnSqlite(database, 'subscriptions', 'trial_ends_at', 'TEXT');
   ensureColumnSqlite(database, 'subscriptions', 'trial_converted_at', 'TEXT');
   ensureColumnSqlite(database, 'ownership_transfers', 'failed_attempts', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'expenses', 'maintenance_request_id', 'TEXT REFERENCES maintenance_requests(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'maintenance_requests', 'department_id', 'TEXT REFERENCES departments(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'maintenance_requests', 'asset_type', "TEXT NOT NULL DEFAULT 'general'");
+  ensureColumnSqlite(database, 'maintenance_requests', 'equipment_name', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'maintenance_requests', 'urgency', "TEXT NOT NULL DEFAULT 'normal'");
+  ensureColumnSqlite(database, 'maintenance_requests', 'approval_status', "TEXT NOT NULL DEFAULT 'pending_ceo_approval'");
+  ensureColumnSqlite(database, 'maintenance_requests', 'estimated_cost', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'maintenance_requests', 'approved_budget', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'maintenance_requests', 'actual_cost_spent', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'maintenance_requests', 'vendor_name', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'maintenance_requests', 'quotation_ref', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'maintenance_requests', 'ceo_decision_by_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'maintenance_requests', 'ceo_decision_by_name', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'maintenance_requests', 'ceo_decision_at', 'TEXT');
+  ensureColumnSqlite(database, 'maintenance_requests', 'ceo_comments', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'maintenance_requests', 'info_request_note', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'maintenance_requests', 'info_response_note', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'maintenance_requests', 'revised_budget_requested', 'REAL');
+  ensureColumnSqlite(database, 'maintenance_requests', 'revised_budget_reason', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'maintenance_requests', 'completion_notes', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'maintenance_requests', 'started_at', 'TEXT');
+  ensureColumnSqlite(database, 'maintenance_requests', 'completed_by_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS idx_maintenance_biz_approval ON maintenance_requests(business_id, approval_status, urgency, created_at);
+    CREATE INDEX IF NOT EXISTS idx_maintenance_biz_branch ON maintenance_requests(business_id, branch_id, status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_expenses_mnt_req ON expenses(business_id, maintenance_request_id);
+  `);
 
   // Safely upgrade legacy SQLite employees table so 'archived' status and ON DELETE RESTRICT apply without losing rows or child records.
   const empTableMeta = database

@@ -11,13 +11,27 @@ import {
 import { DomainError } from '@/lib/utils/format';
 
 export type VerifiedImageMime = 'image/png' | 'image/jpeg' | 'image/webp';
+export type VerifiedAttachmentMime =
+  | VerifiedImageMime
+  | 'application/pdf'
+  | 'video/mp4'
+  | 'video/webm'
+  | 'video/quicktime';
 
 export interface VerifiedImageInspection {
   mimeType: VerifiedImageMime;
   ext: 'png' | 'jpg' | 'webp';
 }
 
+export interface VerifiedAttachmentInspection {
+  mimeType: VerifiedAttachmentMime;
+  ext: 'png' | 'jpg' | 'webp' | 'pdf' | 'mp4' | 'webm' | 'mov';
+  kind: 'image' | 'pdf' | 'video';
+}
+
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB
+const MAX_PDF_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_VIDEO_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
 
 /**
  * Verifies actual binary magic bytes instead of trusting HTTP Content-Type or filename extensions.
@@ -372,6 +386,202 @@ export function isValidSafeFilename(rawName: string): boolean {
   if (!rawName || rawName.length > 180) return false;
   if (rawName.includes('..') || rawName.includes('/') || rawName.includes('\\')) return false;
   return /^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp)$/.test(rawName);
+}
+
+export function isValidSafeMaintenanceFilename(rawName: string): boolean {
+  if (!rawName || rawName.length > 180) return false;
+  if (rawName.includes('..') || rawName.includes('/') || rawName.includes('\\')) return false;
+  return /^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp|pdf|mp4|webm|mov)$/.test(rawName);
+}
+
+/**
+ * Inspects binary magic bytes for maintenance attachments (PNG/JPEG/WebP, PDF, MP4/MOV/WebM).
+ * Strictly blocks SVG, XML, HTML, JS, or executable scripts even with spoofed MIME headers.
+ */
+export function inspectMaintenanceAttachmentMagicBytes(buf: Buffer): VerifiedAttachmentInspection | null {
+  const img = inspectImageMagicBytes(buf);
+  if (img) return { ...img, kind: 'image' };
+  if (!buf || buf.byteLength < 8) return null;
+
+  const headText = buf.subarray(0, Math.min(256, buf.byteLength)).toString('utf8').trimStart().toLowerCase();
+  if (
+    headText.startsWith('<svg') ||
+    headText.startsWith('<?xml') ||
+    headText.startsWith('<!doctype') ||
+    headText.startsWith('<html') ||
+    headText.startsWith('<script')
+  ) {
+    return null;
+  }
+
+  // PDF: %PDF-
+  if (buf.subarray(0, 5).toString('ascii') === '%PDF-') {
+    return { mimeType: 'application/pdf', ext: 'pdf', kind: 'pdf' };
+  }
+
+  // WebM / Matroska: 1A 45 DF A3
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    return { mimeType: 'video/webm', ext: 'webm', kind: 'video' };
+  }
+
+  // ISO BMFF (MP4 / QuickTime MOV): box size + 'ftyp' at bytes 4..7
+  if (buf.byteLength >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = buf.subarray(8, 12).toString('ascii');
+    if (brand === 'qt  ') {
+      return { mimeType: 'video/quicktime', ext: 'mov', kind: 'video' };
+    }
+    return { mimeType: 'video/mp4', ext: 'mp4', kind: 'video' };
+  }
+
+  return null;
+}
+
+export async function storeValidatedMaintenanceAttachment(params: {
+  bytes: Buffer;
+  declaredMime?: string;
+  businessId: string;
+  userId: string;
+}): Promise<{
+  filename: string;
+  storagePath: string;
+  mimeType: VerifiedAttachmentMime;
+  ext: string;
+  kind: 'image' | 'pdf' | 'video';
+  sizeBytes: number;
+  provider: 'supabase_private' | 'local_encrypted';
+}> {
+  if (!params.businessId || !params.userId) {
+    throw new DomainError('Authenticated tenant session required to upload maintenance attachments.', 401);
+  }
+  if (!params.bytes || params.bytes.byteLength === 0) {
+    throw new DomainError('Empty file payload.', 400, 'EMPTY_UPLOAD');
+  }
+
+  if (params.declaredMime && params.declaredMime.startsWith('image/svg')) {
+    throw new DomainError('SVG uploads are disallowed for security protection.', 400, 'SVG_BLOCKED');
+  }
+
+  const inspected = inspectMaintenanceAttachmentMagicBytes(params.bytes);
+  if (!inspected) {
+    throw new DomainError(
+      'Unsupported or unsafe file format. Allowed formats: PNG, JPEG, WebP photos; PDF documents; MP4, WebM, MOV videos.',
+      400,
+      'INVALID_FILE_CONTENT'
+    );
+  }
+
+  const maxLimit =
+    inspected.kind === 'video'
+      ? MAX_VIDEO_UPLOAD_BYTES
+      : inspected.kind === 'pdf'
+        ? MAX_PDF_UPLOAD_BYTES
+        : MAX_UPLOAD_BYTES;
+  if (params.bytes.byteLength > maxLimit) {
+    throw new DomainError(
+      `File exceeds maximum size limit (${Math.round(maxLimit / (1024 * 1024))}MB for ${inspected.kind}).`,
+      400,
+      'FILE_TOO_LARGE'
+    );
+  }
+
+  const safeBiz = params.businessId.replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!safeBiz || safeBiz !== params.businessId) {
+    throw new DomainError('Invalid business identifier.', 400);
+  }
+  const randomHex = crypto.randomBytes(12).toString('hex');
+  const filename = `${safeBiz}-mnt-${randomHex}.${inspected.ext}`;
+
+  const sb = getSupabaseStorageRuntimeConfig('private_doc');
+  if (sb) {
+    await ensureSupabaseBucket(sb, false);
+    const objectPath = `tenant-private/${safeBiz}/maintenance/${filename}`;
+    const up = await fetch(`${sb.url}/storage/v1/object/${encodeURIComponent(sb.bucket)}/${objectPath}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${sb.serviceKey}`,
+        apikey: sb.serviceKey,
+        'Content-Type': inspected.mimeType,
+        'x-upsert': 'false',
+      },
+      body: new Uint8Array(params.bytes),
+    });
+    if (!up.ok) {
+      const msg = await up.text().catch(() => '');
+      throw new DomainError(`Private maintenance storage upload failed (${up.status}): ${msg.slice(0, 120)}`, 502);
+    }
+    return {
+      filename,
+      storagePath: objectPath,
+      mimeType: inspected.mimeType,
+      ext: inspected.ext,
+      kind: inspected.kind,
+      sizeBytes: params.bytes.byteLength,
+      provider: 'supabase_private',
+    };
+  }
+
+  if (isProductionStorageRequired()) {
+    throw new DomainError(
+      'Production storage configuration error: Supabase private bucket storage is mandatory in production.',
+      503,
+      'STORAGE_NOT_CONFIGURED'
+    );
+  }
+
+  const dir = path.join(getPrivateFilesRoot(), safeBiz, 'maintenance');
+  await fsp.mkdir(dir, { recursive: true });
+  const encFilename = `${filename}.enc`;
+  await fsp.writeFile(path.join(dir, encFilename), encryptBytes(params.bytes));
+  return {
+    filename,
+    storagePath: `${safeBiz}/maintenance/${encFilename}`,
+    mimeType: inspected.mimeType,
+    ext: inspected.ext,
+    kind: inspected.kind,
+    sizeBytes: params.bytes.byteLength,
+    provider: 'local_encrypted',
+  };
+}
+
+export async function readMaintenanceAttachmentBytes(
+  businessId: string,
+  filename: string
+): Promise<{ bytes: Buffer; mimeType: VerifiedAttachmentMime } | null> {
+  if (!isValidSafeMaintenanceFilename(filename)) return null;
+  const safeBiz = businessId.replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!safeBiz || safeBiz !== businessId) return null;
+
+  const sbPrimary = getSupabaseStorageRuntimeConfig('private_doc');
+  const sbGuest = getSupabaseStorageRuntimeConfig('guest_id');
+  const bucketsToCheck = [sbPrimary, sbGuest].filter(
+    (item, idx, arr): item is NonNullable<typeof item> =>
+      Boolean(item) && arr.findIndex((other) => other?.bucket === item?.bucket) === idx
+  );
+  for (const sb of bucketsToCheck) {
+    const objectPath = `tenant-private/${safeBiz}/maintenance/${filename}`;
+    const res = await fetch(
+      `${sb.url}/storage/v1/object/authenticated/${encodeURIComponent(sb.bucket)}/${objectPath}`,
+      { headers: { Authorization: `Bearer ${sb.serviceKey}`, apikey: sb.serviceKey } }
+    );
+    if (res.ok) {
+      const data = Buffer.from(await res.arrayBuffer());
+      const checked = inspectMaintenanceAttachmentMagicBytes(data);
+      if (checked) return { bytes: data, mimeType: checked.mimeType };
+    }
+  }
+  if (bucketsToCheck.length > 0 && isProductionStorageRequired()) return null;
+
+  const root = getPrivateFilesRoot();
+  const resolved = path.resolve(root, safeBiz, 'maintenance', `${filename}.enc`);
+  if (!resolved.startsWith(root)) return null;
+  if (!fs.existsSync(resolved)) return null;
+
+  const raw = await fsp.readFile(resolved);
+  const plain = decryptBytes(raw);
+  if (!plain) return null;
+  const checked = inspectMaintenanceAttachmentMagicBytes(plain);
+  if (!checked) return null;
+  return { bytes: plain, mimeType: checked.mimeType };
 }
 
 export function mintPrivateFileSignedUrl(params: {

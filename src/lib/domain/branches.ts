@@ -402,7 +402,9 @@ export async function getBranchDetail(
         )
         .all(businessId, branchId, branchId)
     ),
-    inspectBranchDeletionBlockers(db, businessId, branchId),
+    withTenantTransaction(businessId, async (tx) =>
+      inspectBranchDeletionBlockers(tx, businessId, branchId)
+    ),
     assertSubscriptionAccess(db, businessId, { allowDuringRestricted: true }),
   ]);
 

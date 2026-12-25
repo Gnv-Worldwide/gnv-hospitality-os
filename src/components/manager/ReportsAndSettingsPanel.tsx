@@ -188,7 +188,7 @@ export function SettingsPanel({ onSaved }: { onSaved: () => void }) {
     whatsappNumber: '',
     menuPublishTime: '06:00',
     allowAlcohol: true,
-    menuMode: 'scheduled',
+    menuMode: 'shared',
     inventoryDeductionStage: 'preparing',
   });
   const [guestRegConfig, setGuestRegConfig] = useState<GuestRegistrationConfig>(
@@ -228,7 +228,7 @@ export function SettingsPanel({ onSaved }: { onSaved: () => void }) {
           whatsappNumber: json.socialLinks?.whatsapp || '',
           menuPublishTime: json.business.menu_publish_time || '06:00',
           allowAlcohol: Number(json.business.allow_alcohol ?? 1) === 1,
-          menuMode: json.business.menu_mode || 'scheduled',
+          menuMode: json.business.menu_mode || 'shared',
           inventoryDeductionStage: json.business.inventory_deduction_stage || 'preparing',
         }));
         if (json.business.guestRegistrationConfig) {
@@ -378,8 +378,10 @@ export function SettingsPanel({ onSaved }: { onSaved: () => void }) {
               onChange={(e) => setForm((f) => ({ ...f, menuMode: e.target.value }))}
               className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
             >
-              <option value="scheduled">Smart 7-Day Scheduled Menu</option>
-              <option value="always_open">Always Available (Unscheduled)</option>
+              <option value="shared">Shared Menu Across Active Branches</option>
+              <option value="scheduled">Smart 7-Day Scheduled Menu (Per Branch)</option>
+              <option value="branch_specific">Branch-Specific Catalogue Only</option>
+              <option value="always_open">Always Available (Unscheduled Per Branch)</option>
             </select>
           </div>
           <div>

@@ -9,6 +9,10 @@ export async function GET(
 ) {
   try {
     const { token } = await context.params;
+    const normalizedToken = decodeURIComponent(String(token || '')).trim();
+    if (!normalizedToken) {
+      return NextResponse.json({ error: 'QR token is required' }, { status: 400 });
+    }
     const db = await getDb();
 
     const platformDomain = await getPlatformDomainConfig(db);
@@ -23,9 +27,9 @@ export async function GET(
          JOIN businesses b ON b.id = t.business_id
          JOIN branches br ON br.id = t.branch_id
          LEFT JOIN business_profiles bp ON bp.business_id = b.id
-         WHERE t.qr_token = ? AND b.status = 'active'`
+         WHERE TRIM(t.qr_token) = ? AND b.status = 'active'`
       )
-      .get(token)) as Record<string, unknown> | undefined;
+      .get(normalizedToken)) as Record<string, unknown> | undefined;
 
     if (table) {
       const brStatus = String(table.branch_status || (Number(table.branch_is_active) === 1 ? 'active' : 'temporarily_closed'));
@@ -57,7 +61,7 @@ export async function GET(
           logoUrl: table.logo_url || '',
           brandPrimaryColor: table.brand_primary_color || '#0284c7',
           qrScanUrl: buildBusinessQrScanUrl({
-            qrToken: token,
+            qrToken: normalizedToken,
             centralDomain: platformDomain.centralQrDomain,
             customDomain: String(table.custom_domain || ''),
             fallbackOrigin: _req.nextUrl.origin,
@@ -77,9 +81,9 @@ export async function GET(
          JOIN businesses b ON b.id = r.business_id
          JOIN branches br ON br.id = r.branch_id
          LEFT JOIN business_profiles bp ON bp.business_id = b.id
-         WHERE r.qr_token = ? AND r.is_active = 1 AND b.status = 'active'`
+         WHERE TRIM(r.qr_token) = ? AND r.is_active = 1 AND b.status = 'active'`
       )
-      .get(token)) as Record<string, unknown> | undefined;
+      .get(normalizedToken)) as Record<string, unknown> | undefined;
 
     if (room) {
       const brStatus = String(room.branch_status || (Number(room.branch_is_active) === 1 ? 'active' : 'temporarily_closed'));
@@ -111,7 +115,7 @@ export async function GET(
           logoUrl: room.logo_url || '',
           brandPrimaryColor: room.brand_primary_color || '#0284c7',
           qrScanUrl: buildBusinessQrScanUrl({
-            qrToken: token,
+            qrToken: normalizedToken,
             centralDomain: platformDomain.centralQrDomain,
             customDomain: String(room.custom_domain || ''),
             fallbackOrigin: _req.nextUrl.origin,

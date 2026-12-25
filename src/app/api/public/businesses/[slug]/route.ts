@@ -19,14 +19,14 @@ export async function GET(
     const biz = (await db
       .prepare(
         `SELECT b.id, b.slug, b.name, b.category, b.currency, b.tax_rate, b.service_charge_rate,
-                b.supports_delivery, b.delivery_fee, b.timezone,
+                b.supports_delivery, b.delivery_fee, b.timezone, b.menu_mode,
                 bp.logo_url, bp.cover_url, bp.gallery_json, bp.description, bp.phone, bp.email,
                 bp.website, bp.operating_hours, bp.services_json, bp.rating_avg, bp.review_count,
                 bp.brand_primary_color, bp.brand_accent_color, bp.custom_domain,
                 bp.social_links_json, bp.show_powered_by_footer, bp.ordering_preferences_json,
                 bp.guest_registration_config_json
          FROM businesses b
-         JOIN business_profiles bp ON bp.business_id = b.id
+         LEFT JOIN business_profiles bp ON bp.business_id = b.id
          WHERE b.slug = ? AND b.status = 'active'`
       )
       .get(slug)) as Record<string, unknown> | undefined;
@@ -64,8 +64,11 @@ export async function GET(
       : branchFilter || String(branches.find((b) => b.is_primary === 1)?.id || branches[0]?.id || '');
 
     const isBranchUnavailable = requestedBranchUnavailable || branches.length === 0 || !activeBranchId;
+    const activeBranchIds = branches.map((b) => String(b.id));
+    const isSharedMenuMode = String(biz.menu_mode || 'shared') === 'shared' && activeBranchIds.length > 1;
+    const sharedBranchPlaceholders = activeBranchIds.map(() => '?').join(', ');
 
-    const [departments, roomsRaw, conflictedRoomRows, productCategories, evaluatedMenu, tables, reviews] =
+    const [departments, roomsRaw, conflictedRoomRows, productCategoriesRaw, evaluatedMenu, tables, reviews] =
       await Promise.all([
         isBranchUnavailable
           ? Promise.resolve([])
@@ -96,6 +99,16 @@ export async function GET(
           : Promise.resolve([] as Array<{ room_id: string }>),
         isBranchUnavailable
           ? Promise.resolve([])
+          : isSharedMenuMode
+          ? db
+              .prepare(
+                `SELECT pc.id, pc.name, pc.department_id, d.name AS department_name, d.type AS department_type, d.branch_id
+                 FROM product_categories pc
+                 JOIN departments d ON d.id = pc.department_id
+                 WHERE pc.business_id = ? AND d.branch_id IN (${sharedBranchPlaceholders}) AND d.is_active = 1
+                 ORDER BY CASE WHEN d.branch_id = ? THEN 0 ELSE 1 END, pc.name ASC`
+              )
+              .all(businessId, ...activeBranchIds, activeBranchId)
           : db
               .prepare(
                 `SELECT pc.id, pc.name, pc.department_id, d.name AS department_name, d.type AS department_type
@@ -112,6 +125,14 @@ export async function GET(
               activeOverride: null,
               items: [],
               allEvaluatedItems: [],
+            })
+          : isSharedMenuMode
+          ? evaluateMenuForBusiness(db, {
+              businessId,
+              branchIds: activeBranchIds,
+              preferredBranchId: activeBranchId,
+              includeAllActiveBranches: true,
+              includeUnavailable: true,
             })
           : evaluateMenuForBusiness(db, {
               businessId,
@@ -154,6 +175,13 @@ export async function GET(
         status: rm.status,
         availableForDates,
       };
+    });
+    const seenCatKeys = new Set<string>();
+    const productCategories = (productCategoriesRaw as Array<Record<string, unknown>>).filter((c) => {
+      const k = `${String(c.name || '').trim().toLowerCase()}::${String(c.department_type || '')}`;
+      if (seenCatKeys.has(k)) return false;
+      seenCatKeys.add(k);
+      return true;
     });
     const menuItems = evaluatedMenu.allEvaluatedItems;
 

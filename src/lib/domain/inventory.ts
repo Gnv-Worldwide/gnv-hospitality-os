@@ -199,7 +199,9 @@ export async function deductInventoryForSaleItem(
   if (product.is_recipe_item === 1) {
     const ingredients = (await db
       .prepare(
-        `SELECT r.ingredient_product_id, r.quantity_required, r.unit, p.unit AS stock_unit, p.name AS ingredient_name, p.purchase_price
+        `SELECT r.ingredient_product_id, r.quantity_required, r.unit,
+                p.unit AS stock_unit, p.name AS ingredient_name, p.purchase_price,
+                p.branch_id AS ingredient_branch_id, p.department_id AS ingredient_department_id
          FROM recipes r
          JOIN products p ON p.id = r.ingredient_product_id
          WHERE r.product_id = ? AND r.business_id = ?`
@@ -211,6 +213,8 @@ export async function deductInventoryForSaleItem(
       stock_unit: string;
       ingredient_name: string;
       purchase_price: number;
+      ingredient_branch_id?: string | null;
+      ingredient_department_id?: string | null;
     }>;
 
     if (ingredients.length > 0) {
@@ -219,8 +223,8 @@ export async function deductInventoryForSaleItem(
         const neededInStockUnit = convertUnit(ing.quantity_required * quantity, ing.unit, ing.stock_unit);
         const res = await recordStockMovement(db, {
           businessId: params.businessId,
-          branchId: params.branchId,
-          departmentId: params.departmentId,
+          branchId: String(ing.ingredient_branch_id || product.branch_id || params.branchId),
+          departmentId: String(ing.ingredient_department_id || product.department_id || params.departmentId),
           productId: ing.ingredient_product_id,
           shiftId: params.shiftId,
           movementType: 'consumed',

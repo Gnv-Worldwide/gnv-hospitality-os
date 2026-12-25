@@ -622,6 +622,7 @@ CREATE TABLE IF NOT EXISTS expenses (
   is_recurring INTEGER NOT NULL DEFAULT 0,
   recurrence_interval TEXT NOT NULL DEFAULT '',
   next_due_date TEXT NOT NULL DEFAULT '',
+  maintenance_request_id TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -1884,20 +1885,95 @@ CREATE TABLE IF NOT EXISTS maintenance_requests (
   ticket_ref TEXT NOT NULL UNIQUE,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
   branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
+  department_id TEXT REFERENCES departments(id) ON DELETE SET NULL,
   room_id TEXT REFERENCES rooms(id) ON DELETE SET NULL,
+  asset_type TEXT NOT NULL DEFAULT 'general' CHECK(asset_type IN ('room','equipment','facility','general')),
+  equipment_name TEXT NOT NULL DEFAULT '',
   title TEXT NOT NULL,
   description TEXT NOT NULL,
   priority TEXT NOT NULL DEFAULT 'medium' CHECK(priority IN ('low','medium','high','critical')),
+  urgency TEXT NOT NULL DEFAULT 'normal' CHECK(urgency IN ('low','normal','high','critical')),
   status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','in_progress','resolved','closed')),
+  approval_status TEXT NOT NULL DEFAULT 'pending_ceo_approval' CHECK(approval_status IN ('pending_ceo_approval','info_requested','approved','rejected','budget_revision_requested')),
   reported_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   assigned_to TEXT NOT NULL DEFAULT '',
   resolution_notes TEXT NOT NULL DEFAULT '',
   cost_estimate REAL NOT NULL DEFAULT 0,
+  estimated_cost REAL NOT NULL DEFAULT 0,
+  approved_budget REAL NOT NULL DEFAULT 0,
+  actual_cost_spent REAL NOT NULL DEFAULT 0,
+  vendor_name TEXT NOT NULL DEFAULT '',
+  quotation_ref TEXT NOT NULL DEFAULT '',
+  ceo_decision_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  ceo_decision_by_name TEXT NOT NULL DEFAULT '',
+  ceo_decision_at TEXT,
+  ceo_comments TEXT NOT NULL DEFAULT '',
+  info_request_note TEXT NOT NULL DEFAULT '',
+  info_response_note TEXT NOT NULL DEFAULT '',
+  revised_budget_requested REAL,
+  revised_budget_reason TEXT NOT NULL DEFAULT '',
+  completion_notes TEXT NOT NULL DEFAULT '',
+  started_at TEXT,
+  completed_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   resolved_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_maintenance_biz ON maintenance_requests(business_id, status, created_at);
+
+CREATE TABLE IF NOT EXISTS maintenance_attachments (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
+  maintenance_request_id TEXT NOT NULL REFERENCES maintenance_requests(id) ON DELETE CASCADE,
+  attachment_type TEXT NOT NULL DEFAULT 'photo' CHECK(attachment_type IN ('photo','video','document','quotation','invoice','receipt','completion_report')),
+  file_name TEXT NOT NULL DEFAULT '',
+  mime_type TEXT NOT NULL DEFAULT '',
+  file_size_bytes INTEGER NOT NULL DEFAULT 0,
+  storage_provider TEXT NOT NULL DEFAULT 'local_encrypted',
+  storage_path TEXT NOT NULL DEFAULT '',
+  url_or_key TEXT NOT NULL DEFAULT '',
+  uploaded_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  uploaded_by_name TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_mnt_attachments_req ON maintenance_attachments(business_id, maintenance_request_id, created_at);
+
+CREATE TABLE IF NOT EXISTS maintenance_expenses (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
+  department_id TEXT REFERENCES departments(id) ON DELETE SET NULL,
+  maintenance_request_id TEXT NOT NULL REFERENCES maintenance_requests(id) ON DELETE CASCADE,
+  expense_id TEXT REFERENCES expenses(id) ON DELETE SET NULL,
+  description TEXT NOT NULL,
+  vendor_name TEXT NOT NULL DEFAULT '',
+  invoice_ref TEXT NOT NULL DEFAULT '',
+  amount REAL NOT NULL CHECK(amount > 0),
+  payment_method TEXT NOT NULL DEFAULT 'cash',
+  expense_date TEXT NOT NULL DEFAULT '',
+  receipt_attachment_id TEXT REFERENCES maintenance_attachments(id) ON DELETE SET NULL,
+  recorded_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  recorded_by_name TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_mnt_expenses_req ON maintenance_expenses(business_id, maintenance_request_id, created_at);
+
+CREATE TABLE IF NOT EXISTS maintenance_events (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
+  maintenance_request_id TEXT NOT NULL REFERENCES maintenance_requests(id) ON DELETE CASCADE,
+  event_type TEXT NOT NULL,
+  actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  actor_name TEXT NOT NULL DEFAULT '',
+  actor_role TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  details_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_mnt_events_req ON maintenance_events(business_id, maintenance_request_id, created_at);
 
 CREATE TABLE IF NOT EXISTS room_seasonal_rates (
   id TEXT PRIMARY KEY,

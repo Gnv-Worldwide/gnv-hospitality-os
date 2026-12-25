@@ -26,6 +26,7 @@ import {
   Truck,
   Users,
   UtensilsCrossed,
+  Wrench,
 } from 'lucide-react';
 import { PortalShell, NavItem } from '@/components/ui/PortalShell';
 import { BrandLoadingScreen } from '@/components/ui/BrandLoadingScreen';
@@ -59,6 +60,7 @@ const BusinessEmailPreferencesPanel = dynamic(() => import('@/components/manager
 const DeviceSessionsPanel = dynamic(() => import('@/components/ui/DeviceSessionsPanel').then((m) => m.DeviceSessionsPanel), { loading: () => <PanelSkeleton /> });
 const DeliveryControlCentrePanel = dynamic(() => import('@/components/manager/DeliveryControlCentrePanel').then((m) => m.DeliveryControlCentrePanel), { loading: () => <PanelSkeleton /> });
 const EnterpriseOperationsPanel = dynamic(() => import('@/components/manager/EnterpriseOperationsPanel').then((m) => m.EnterpriseOperationsPanel), { loading: () => <PanelSkeleton /> });
+const CeoMaintenancePanel = dynamic(() => import('@/components/maintenance/CeoMaintenancePanel').then((m) => m.CeoMaintenancePanel), { loading: () => <PanelSkeleton /> });
 
 function CeoPortalContent() {
   const router = useRouter();
@@ -268,6 +270,8 @@ function CeoPortalContent() {
   const recentOrders = (overviewData.recentOrders || []) as Array<Record<string, unknown>>;
   const recentBookings = (overviewData.recentBookings || []) as Array<Record<string, unknown>>;
   const pendingApprovalsCount = Number(ceoData.pendingApprovalsCount || 0);
+  const pendingMaintenanceCount = Number(ceoData.pendingMaintenanceCount || 0);
+  const criticalMaintenanceCount = Number(ceoData.criticalMaintenanceCount || 0);
   const currency = String(business?.currency || 'NGN');
 
   const kitchenSales = metrics.salesByDepartment.filter((d) => d.departmentType === 'kitchen').reduce((a, b) => a + b.total, 0);
@@ -283,6 +287,7 @@ function CeoPortalContent() {
     { id: 'audit-logs', label: 'Audit History', icon: <FileText className="w-4 h-4" /> },
     { id: 'ownership', label: 'Ownership Transfer', icon: <KeyRound className="w-4 h-4" /> },
     { id: 'approvals', label: 'CEO Approvals', icon: <ShieldCheck className="w-4 h-4" />, badge: pendingApprovalsCount },
+    { id: 'maintenance', label: 'Maintenance Approval', icon: <Wrench className="w-4 h-4" />, badge: pendingMaintenanceCount },
     { id: 'enterprise-ops', label: 'HR, Procurement & Hotel', icon: <Briefcase className="w-4 h-4" /> },
     { id: 'smart-menu', label: 'Smart Menu & Planner', icon: <UtensilsCrossed className="w-4 h-4" /> },
     { id: 'inventory', label: 'Inventory & QR', icon: <Package className="w-4 h-4" />, badge: lowStock.length },
@@ -336,6 +341,21 @@ function CeoPortalContent() {
               </button>
             </div>
           )}
+
+        {criticalMaintenanceCount > 0 && (
+          <div className="rounded-2xl border border-rose-500/50 bg-rose-500/15 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-200">
+            <div>
+              <strong>CRITICAL EMERGENCY MAINTENANCE:</strong> {criticalMaintenanceCount} urgent maintenance request(s) require immediate CEO authorization.
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('maintenance')}
+              className="px-3 py-1.5 rounded-lg bg-rose-600 text-white font-semibold"
+            >
+              Review Maintenance Queue
+            </button>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
@@ -669,6 +689,7 @@ function CeoPortalContent() {
           />
         )}
         {activeTab === 'approvals' && <ApprovalsManagerPanel currency={currency} branchId={branchFilter} onChanged={loadAll} />}
+        {activeTab === 'maintenance' && <CeoMaintenancePanel currency={currency} branchId={branchFilter} onChanged={loadAll} />}
         {activeTab === 'enterprise-ops' && <EnterpriseOperationsPanel currency={currency} branches={branches} />}
         {activeTab === 'smart-menu' && (
           <SmartMenuManagerPanel currency={currency} branchId={branchFilter} branches={branches} departments={departments} onChanged={loadAll} />

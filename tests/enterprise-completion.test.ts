@@ -21,6 +21,7 @@ import { GET as managerProcurementGet, POST as managerProcurementPost, PATCH as 
 import { GET as managerHrGet, POST as managerHrPost, PATCH as managerHrPatch } from '@/app/api/manager/hr/route';
 import { GET as staffHrGet, POST as staffHrPost } from '@/app/api/staff/hr/route';
 import { GET as housekeepingGet, POST as housekeepingPost, PATCH as housekeepingPatch } from '@/app/api/staff/housekeeping/route';
+import { PATCH as ceoMaintenancePatch } from '@/app/api/ceo/maintenance/route';
 import { GET as supportGet, POST as supportPost } from '@/app/api/support/route';
 import { GET as superAdminEntGet, POST as superAdminEntPost, PATCH as superAdminEntPatch } from '@/app/api/super-admin/enterprise/route';
 import { GET as publicBusinessesGet } from '@/app/api/public/businesses/route';
@@ -429,7 +430,8 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
     const rmMaint = (await db.prepare(`SELECT status FROM rooms WHERE id = ?`).get(roomId)) as { status: string };
     expect(rmMaint.status).toBe('maintenance');
 
-    await housekeepingPatch(
+    // Direct resolution without CEO approval is strictly rejected (403)
+    const unapprovedResolve = await housekeepingPatch(
       reqWithCookie(
         'http://localhost/api/staff/housekeeping',
         'PATCH',
@@ -437,6 +439,28 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
         ceoCookie
       )
     );
+    expect(unapprovedResolve.status).toBe(403);
+
+    // Verified CEO approves maintenance before work completion can restore room availability
+    const ceoApproveMnt = await ceoMaintenancePatch(
+      reqWithCookie(
+        'http://localhost/api/ceo/maintenance',
+        'PATCH',
+        { id: mntId, action: 'approve', approvedBudget: 15000, comments: 'Approved thermostat replacement' },
+        ceoCookie
+      )
+    );
+    expect(ceoApproveMnt.status).toBe(200);
+
+    const resolvedOk = await housekeepingPatch(
+      reqWithCookie(
+        'http://localhost/api/staff/housekeeping',
+        'PATCH',
+        { kind: 'maintenance_request', id: mntId, status: 'resolved', resolutionNotes: 'Replaced thermostat' },
+        ceoCookie
+      )
+    );
+    expect(resolvedOk.status).toBe(200);
     const rmAvail = (await db.prepare(`SELECT status FROM rooms WHERE id = ?`).get(roomId)) as { status: string };
     expect(rmAvail.status).toBe('available');
 
