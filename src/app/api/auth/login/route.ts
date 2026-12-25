@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
+import { getDb, nowIso, withPlatformAdminTransaction, type DbClient } from '@/lib/db/client';
 import {
   MAX_VERIFY_PASSWORD_LENGTH,
   verifyDummyPasswordAsync,
@@ -7,6 +7,11 @@ import {
 } from '@/lib/auth/crypto';
 import { createUserSession, SESSION_COOKIE_NAME, sessionCookieOptions } from '@/lib/auth/session';
 import { resolveAuthorizedPortalPath } from '@/lib/auth/session-config';
+import {
+  createPlatformMfaChallengeToken,
+  verifyPlatformMfaFactor,
+} from '@/lib/auth/totp';
+import { recordAuditLog } from '@/lib/domain/audit';
 import {
   checkRequestRateLimit,
   clearRateLimitBucket,
@@ -48,9 +53,15 @@ export async function POST(req: NextRequest) {
     const password = typeof body.password === 'string' ? body.password : '';
     const rawPortal = body.portal;
 
-    let expectedPortal: 'customer' | 'staff' | 'ceo' | undefined;
+    let expectedPortal: 'customer' | 'staff' | 'ceo' | 'gnv_staff' | 'root_control' | undefined;
     if (rawPortal !== undefined && rawPortal !== null && rawPortal !== '') {
-      if (rawPortal !== 'customer' && rawPortal !== 'staff' && rawPortal !== 'ceo') {
+      if (
+        rawPortal !== 'customer' &&
+        rawPortal !== 'staff' &&
+        rawPortal !== 'ceo' &&
+        rawPortal !== 'gnv_staff' &&
+        rawPortal !== 'root_control'
+      ) {
         return NextResponse.json({ error: 'Invalid portal selection', code: 'INVALID_PORTAL' }, { status: 400 });
       }
       expectedPortal = rawPortal;
@@ -82,11 +93,15 @@ export async function POST(req: NextRequest) {
         `SELECT u.id, u.email, u.full_name, u.password_hash, u.portal_type, u.platform_role, u.email_verified, u.is_active, u.must_change_password,
                 e.business_id, e.branch_id, e.department_id, e.role, e.status AS emp_status,
                 d.type AS department_type, d.name AS department_name,
-                rd.id AS rider_id, rd.rider_type, rd.business_id AS rider_business_id, rd.branch_id AS rider_branch_id, rd.account_status AS rider_status
+                rd.id AS rider_id, rd.rider_type, rd.business_id AS rider_business_id, rd.branch_id AS rider_branch_id, rd.account_status AS rider_status,
+                psp.account_status AS platform_account_status, psp.employment_status AS platform_employment_status,
+                COALESCE(pmc.totp_enabled, 0) AS platform_totp_enabled
          FROM users u
          LEFT JOIN employees e ON e.user_id = u.id
          LEFT JOIN departments d ON d.id = e.department_id
          LEFT JOIN riders rd ON rd.user_id = u.id
+         LEFT JOIN platform_staff_profiles psp ON psp.user_id = u.id
+         LEFT JOIN platform_mfa_credentials pmc ON pmc.user_id = u.id
          WHERE LOWER(u.email) = ?`
       )
       .get(email)) as Record<string, unknown> | undefined;
@@ -167,25 +182,204 @@ export async function POST(req: NextRequest) {
         { status: 403 }
       );
     }
+    if (expectedPortal === 'gnv_staff' && user.portal_type !== 'platform_admin') {
+      return NextResponse.json(
+        { error: 'Access to GNV Internal Staff Portal is restricted to internal platform employees.' },
+        { status: 403 }
+      );
+    }
+    if (
+      expectedPortal === 'root_control' &&
+      (user.portal_type !== 'platform_admin' || user.platform_role !== 'root_admin')
+    ) {
+      return NextResponse.json(
+        { error: 'Root Control login is strictly restricted to Level 1 Root Admin.' },
+        { status: 403 }
+      );
+    }
+    if (user.portal_type === 'platform_admin' && user.platform_account_status) {
+      if (
+        String(user.platform_account_status) !== 'active' ||
+        ['suspended', 'terminated'].includes(String(user.platform_employment_status || 'active'))
+      ) {
+        return NextResponse.json(
+          { error: 'Your GNV internal account is suspended or deactivated. Contact Root Admin.' },
+          { status: 403 }
+        );
+      }
+    }
 
-    // Clear stale failed-attempt counters once authentication succeeds
+    // Clear stale failed-attempt counters once password authentication succeeds
     await Promise.all([
       clearRateLimitBucket(req, ipAcctKey, 'ip'),
       clearRateLimitBucket(req, globalAcctKey, 'global'),
     ]);
 
+    let mfaVerifiedAt: string | null = null;
+    let requiresMfaEnrollment = false;
+    const portalScope =
+      user.portal_type === 'platform_admin'
+        ? user.platform_role === 'root_admin'
+          ? 'root_control'
+          : user.platform_role === 'super_admin'
+          ? 'super_admin'
+          : 'gnv_staff'
+        : 'standard';
+
+    if (user.portal_type === 'platform_admin') {
+      const checkAndTrackPlatformLogin = async (exec: DbClient) => {
+        const pRow = (await exec
+          .prepare(
+            `SELECT p.account_status, p.employment_status, COALESCE(m.totp_enabled, 0) AS totp_enabled
+             FROM users u
+             LEFT JOIN platform_staff_profiles p ON p.user_id = u.id
+             LEFT JOIN platform_mfa_credentials m ON m.user_id = u.id
+             WHERE u.id = ? LIMIT 1`
+          )
+          .get(String(user.id))) as
+          | { account_status?: string; employment_status?: string; totp_enabled?: number }
+          | undefined;
+
+        if (pRow?.account_status) {
+          if (
+            String(pRow.account_status) !== 'active' ||
+            ['suspended', 'terminated'].includes(String(pRow.employment_status || 'active'))
+          ) {
+            return { blocked: true as const };
+          }
+        }
+
+        const totpEnabled = Number(pRow?.totp_enabled ?? 0) === 1;
+        const totpCode = typeof body.totpCode === 'string' ? body.totpCode.trim() : '';
+        const recoveryCode = typeof body.recoveryCode === 'string' ? body.recoveryCode.trim() : '';
+
+        if (!totpEnabled) {
+          return { blocked: false as const, requiresEnrollment: true as const };
+        }
+
+        if (!totpCode && !recoveryCode) {
+          return { blocked: false as const, requiresEnrollment: false as const, needsMfaCode: true as const };
+        }
+
+        const mfaRes = await verifyPlatformMfaFactor(exec, {
+          userId: String(user.id),
+          totpCode: totpCode || undefined,
+          recoveryCode: recoveryCode || undefined,
+        });
+        if (!mfaRes.verified) {
+          return { blocked: false as const, requiresEnrollment: false as const, mfaFailedReason: mfaRes.reason || 'Invalid authenticator code' };
+        }
+
+        const nowLogin = nowIso();
+        await exec
+          .prepare(`UPDATE platform_staff_profiles SET last_login_at = ?, updated_at = ? WHERE user_id = ?`)
+          .run(nowLogin, nowLogin, user.id);
+
+        return { blocked: false as const, requiresEnrollment: false as const, verifiedAt: nowLogin };
+      };
+
+      const pRes =
+        db.dialect === 'postgres'
+          ? await withPlatformAdminTransaction(String(user.id), checkAndTrackPlatformLogin)
+          : await checkAndTrackPlatformLogin(db);
+
+      if (pRes.blocked) {
+        return NextResponse.json(
+          { error: 'Your GNV internal account is suspended or deactivated. Contact Root Admin.' },
+          { status: 403 }
+        );
+      }
+
+      if (pRes.requiresEnrollment) {
+        const enrollmentToken = createPlatformMfaChallengeToken(
+          String(user.id),
+          portalScope as 'gnv_staff' | 'root_control' | 'super_admin',
+          10 * 60 * 1000,
+          'enroll_mfa'
+        );
+        return NextResponse.json({
+          ok: false,
+          requiresMfaEnrollment: true,
+          mfaMethods: ['totp'],
+          enrollmentToken,
+        });
+      }
+
+      if (pRes.needsMfaCode) {
+        const challengeToken = createPlatformMfaChallengeToken(
+          String(user.id),
+          portalScope as 'gnv_staff' | 'root_control' | 'super_admin',
+          5 * 60 * 1000,
+          'login_mfa'
+        );
+        return NextResponse.json({
+          ok: false,
+          requiresMfa: true,
+          mfaMethods: ['totp', 'recovery_code'],
+          challengeToken,
+        });
+      }
+
+      if (pRes.mfaFailedReason) {
+        await recordRateLimitFailure(req, ipAcctKey, LOGIN_IP_ACCT_FAIL_LIMIT, LOGIN_ACCT_WINDOW_MS, 'ip');
+        return NextResponse.json(
+          { error: pRes.mfaFailedReason, code: 'INVALID_MFA_CODE' },
+          { status: 401 }
+        );
+      }
+
+      if (!pRes.verifiedAt) {
+        return NextResponse.json(
+          { error: 'Platform administrator MFA verification timestamp missing.', code: 'MFA_VERIFICATION_REQUIRED' },
+          { status: 403 }
+        );
+      }
+
+      mfaVerifiedAt = pRes.verifiedAt;
+    }
+
     const session = await createUserSession({
       userId: String(user.id),
       businessId: user.business_id ? String(user.business_id) : user.rider_business_id ? String(user.rider_business_id) : null,
       branchId: user.branch_id ? String(user.branch_id) : user.rider_branch_id ? String(user.rider_branch_id) : null,
+      portalType: user.portal_type as 'customer' | 'staff' | 'ceo' | 'platform_admin',
+      mfaVerifiedAt,
+      portalScope,
       deviceInfo: req.headers.get('user-agent') || '',
       ipAddress: ip,
     });
 
+    if (user.portal_type === 'platform_admin') {
+      const writeLoginAudit = async (exec: DbClient) =>
+        recordAuditLog(exec, {
+          businessId: null,
+          actorUserId: String(user.id),
+          actorName: String(user.full_name),
+          action: 'platform_admin_login',
+          entityType: 'platform_staff',
+          entityId: String(user.id),
+          ipAddress: ip,
+          newValue: {
+            platformRole: user.platform_role || null,
+            mfaVerified: true,
+            portalScope,
+          },
+        });
+      if (db.dialect === 'postgres') {
+        await withPlatformAdminTransaction(String(user.id), writeLoginAudit);
+      } else {
+        await writeLoginAudit(db);
+      }
+    }
+
     const requiresPasswordChange = Number(user.must_change_password ?? 0) === 1;
     const defaultRedirectTo =
       user.portal_type === 'platform_admin'
-        ? '/super-admin'
+        ? user.platform_role === 'root_admin'
+          ? '/root-control'
+          : user.platform_role === 'super_admin'
+          ? '/super-admin'
+          : '/gnv-staff'
         : user.role === 'rider' || user.rider_id
         ? '/rider'
         : user.portal_type === 'ceo' || user.role === 'manager' || user.role === 'branch_manager' || user.role === 'delivery_manager'
@@ -198,6 +392,7 @@ export async function POST(req: NextRequest) {
 
     const authorizedPortal = resolveAuthorizedPortalPath({
       portalType: user.portal_type ? String(user.portal_type) : null,
+      platformRole: user.platform_role ? String(user.platform_role) : null,
       role: user.role ? String(user.role) : null,
       riderId: user.rider_id ? String(user.rider_id) : null,
       mustChangePassword: false,
@@ -220,6 +415,7 @@ export async function POST(req: NextRequest) {
         mustChangePassword: requiresPasswordChange,
       },
       requiresPasswordChange,
+      requiresMfaEnrollment,
       authorizedPortal,
       redirectTo,
     });

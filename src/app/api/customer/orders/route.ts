@@ -204,7 +204,12 @@ export async function POST(req: NextRequest) {
     }
     const db = await getDb();
     const branch = (await db
-      .prepare(`SELECT business_id FROM branches WHERE id = ? AND is_active = 1`)
+      .prepare(
+        `SELECT br.business_id
+         FROM branches br
+         JOIN businesses b ON b.id = br.business_id
+         WHERE br.id = ? AND br.is_active = 1 AND b.status = 'active'`
+      )
       .get(branchId)) as { business_id: string } | undefined;
     if (!branch) return NextResponse.json({ error: 'Branch not found or inactive' }, { status: 404 });
     const businessId = String(branch.business_id);

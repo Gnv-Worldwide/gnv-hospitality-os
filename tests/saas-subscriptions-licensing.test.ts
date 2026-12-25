@@ -13,6 +13,7 @@ process.env.PAYSTACK_SECRET_KEY = 'sk_test_gnv_demo_platform';
 import { closeDbForTest, getDb, newId } from '@/lib/db/client';
 import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
 import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { loginPlatformAdminWithMfaInTest } from './helpers/platform-mfa';
 import { hashPassword } from '@/lib/auth/crypto';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
 import { POST as registerCustomerRoute } from '@/app/api/auth/register/route';
@@ -65,25 +66,21 @@ describe('GNV Hospitality Management — SaaS Subscription, Licensing, Renewal &
     const db = await getDb();
     await ensureGnvPlatformBaseline(db);
 
-    // Login Super Admin & Support Admin
-    const saRes = await loginRoute(
-      makeJsonReq('http://localhost/api/auth/login', 'POST', {
-        email: 'superadmin@gnvworldwide.com',
-        password: 'GnvSuperAdmin2027!',
-      })
+    // Login Super Admin & Support Admin (with mandatory TOTP MFA)
+    const saRes = await loginPlatformAdminWithMfaInTest(
+      'superadmin@gnvworldwide.com',
+      'GnvSuperAdmin2027!'
     );
     expect(saRes.status).toBe(200);
-    expect((await saRes.json()).redirectTo).toBe('/super-admin');
-    superAdminCookie = saRes.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    expect(saRes.body.redirectTo).toBe('/super-admin');
+    superAdminCookie = saRes.cookie;
 
-    const supRes = await loginRoute(
-      makeJsonReq('http://localhost/api/auth/login', 'POST', {
-        email: 'supportadmin@gnvworldwide.com',
-        password: 'GnvSuperAdmin2027!',
-      })
+    const supRes = await loginPlatformAdminWithMfaInTest(
+      'supportadmin@gnvworldwide.com',
+      'GnvSuperAdmin2027!'
     );
     expect(supRes.status).toBe(200);
-    supportAdminCookie = supRes.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    supportAdminCookie = supRes.cookie;
 
     const custRes = await registerCustomerRoute(
       makeJsonReq('http://localhost/api/auth/register', 'POST', {

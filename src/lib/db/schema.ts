@@ -13,8 +13,12 @@ CREATE TABLE IF NOT EXISTS businesses (
   timezone TEXT NOT NULL DEFAULT 'Africa/Lagos',
   supports_delivery INTEGER NOT NULL DEFAULT 1,
   delivery_fee REAL NOT NULL DEFAULT 1500,
-  status TEXT NOT NULL DEFAULT 'active',
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'restricted', 'suspended', 'deactivated', 'archived')),
   suspension_reason TEXT NOT NULL DEFAULT '',
+  admin_status_locked INTEGER NOT NULL DEFAULT 0,
+  admin_status_reason TEXT NOT NULL DEFAULT '',
+  admin_status_updated_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  admin_status_updated_at TEXT,
   inventory_deduction_stage TEXT NOT NULL DEFAULT 'received',
   menu_publish_time TEXT NOT NULL DEFAULT '06:00',
   allow_alcohol INTEGER NOT NULL DEFAULT 1,
@@ -137,10 +141,20 @@ CREATE TABLE IF NOT EXISTS sessions (
   device_info TEXT DEFAULT '',
   ip_address TEXT DEFAULT '',
   expires_at TEXT NOT NULL,
+  last_active_at TEXT,
+  absolute_expires_at TEXT,
+  mfa_verified_at TEXT,
+  portal_scope TEXT NOT NULL DEFAULT 'standard',
   revoked_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_single_active_root_admin
+  ON users(platform_role)
+  WHERE portal_type = 'platform_admin' AND platform_role = 'root_admin' AND is_active = 1;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_single_root_admin_lock
+  ON users(platform_role)
+  WHERE portal_type = 'platform_admin' AND platform_role = 'root_admin';
 
 CREATE TABLE IF NOT EXISTS password_reset_tokens (
   id TEXT PRIMARY KEY,
@@ -155,7 +169,7 @@ CREATE TABLE IF NOT EXISTS email_otp_codes (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   email TEXT NOT NULL,
-  purpose TEXT NOT NULL CHECK(purpose IN ('verify_email', 'reset_password')),
+  purpose TEXT NOT NULL CHECK(purpose IN ('verify_email', 'reset_password', 'login_mfa', 'sensitive_action_mfa', 'mfa_recovery')),
   code_hash TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
   max_attempts INTEGER NOT NULL DEFAULT 5,
@@ -2007,19 +2021,44 @@ CREATE TABLE IF NOT EXISTS support_tickets (
   id TEXT PRIMARY KEY,
   ticket_ref TEXT NOT NULL UNIQUE,
   business_id TEXT REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT REFERENCES branches(id) ON DELETE SET NULL,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   portal_origin TEXT NOT NULL DEFAULT 'business' CHECK(portal_origin IN ('customer','business','staff','rider')),
   category TEXT NOT NULL DEFAULT 'general',
   priority TEXT NOT NULL DEFAULT 'normal' CHECK(priority IN ('low','normal','high','urgent')),
+  severity TEXT NOT NULL DEFAULT 'medium' CHECK(severity IN ('low','medium','high','critical')),
+  target_role_slug TEXT NOT NULL DEFAULT 'support_admin',
   subject TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','in_progress','waiting_user','resolved','closed')),
+  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','assigned','in_progress','waiting_user','waiting_business','waiting_internal_review','escalated','resolved','closed')),
+  current_tier TEXT NOT NULL DEFAULT 'support_admin' CHECK(current_tier IN ('business','support_admin','super_admin','root_admin')),
   assigned_to_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  team_super_admin_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  sla_response_due_at TEXT,
+  first_responded_at TEXT,
+  sla_due_at TEXT,
+  sla_warning_notified_at TEXT,
+  sla_breach_notified_at TEXT,
+  escalated_at TEXT,
+  reopened_count INTEGER NOT NULL DEFAULT 0,
+  last_reopened_at TEXT,
+  resolved_at TEXT,
+  resolved_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  closed_at TEXT,
+  closed_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  incident_classification TEXT NOT NULL DEFAULT 'standard' CHECK(incident_classification IN ('standard','operational','billing_dispute','technical_incident','fraud_suspected','security_incident','platform_risk','emergency_override')),
+  is_emergency INTEGER NOT NULL DEFAULT 0 CHECK(is_emergency IN (0, 1)),
+  bypass_subscription_restrictions INTEGER NOT NULL DEFAULT 0 CHECK(bypass_subscription_restrictions IN (0, 1)),
+  client_tx_id TEXT,
   resolution_notes TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_support_tickets_biz ON support_tickets(business_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_support_tickets_user ON support_tickets(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_tier_assigned ON support_tickets(current_tier, assigned_to_user_id, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_sla ON support_tickets(status, sla_due_at, sla_response_due_at);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_role_route ON support_tickets(target_role_slug, status, updated_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_support_tickets_user_client_tx ON support_tickets(user_id, client_tx_id) WHERE client_tx_id IS NOT NULL AND client_tx_id != '';
 
 CREATE TABLE IF NOT EXISTS support_ticket_messages (
   id TEXT PRIMARY KEY,
@@ -2135,4 +2174,275 @@ CREATE TABLE IF NOT EXISTS security_logs (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_security_logs_biz_branch ON security_logs(business_id, branch_id, created_at);
+
+CREATE TABLE IF NOT EXISTS platform_roles (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  hierarchy_level INTEGER NOT NULL CHECK (hierarchy_level IN (1, 2, 3)),
+  permissions_json TEXT NOT NULL DEFAULT '[]',
+  is_system INTEGER NOT NULL DEFAULT 0 CHECK (is_system IN (0, 1)),
+  is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+  created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_roles_single_root ON platform_roles(hierarchy_level) WHERE hierarchy_level = 1;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_roles_single_super_rank ON platform_roles(hierarchy_level) WHERE hierarchy_level = 2;
+CREATE INDEX IF NOT EXISTS idx_platform_roles_level_active ON platform_roles(hierarchy_level, is_active);
+
+INSERT OR IGNORE INTO platform_roles (id, slug, name, description, hierarchy_level, permissions_json, is_system, is_active)
+VALUES
+  ('role_root_admin', 'root_admin', 'Root Admin', 'Level 1 Platform Owner with ultimate governance, Super Admin management, permanent deletion approval, and system override authority.', 1, '["business.view","business.verify","business.restrict","business.suspend","business.activate","business.archive","business.delete.request","business.delete.approve","business.support_access","subscription.view","subscription.manage","billing.view","billing.manage","support.ticket.view","support.ticket.assign","support.ticket.resolve","support.ticket.escalate","support.kb.manage","staff.view","staff.invite","staff.manage","staff.transfer","staff.sessions.revoke","admin.create","admin.manage","roles.manage","audit.view","fraud.flag","fraud.investigate","platform.settings.manage","platform.health.view","platform.emails.view","platform.emails.manage","root.override"]', 1, 1),
+  ('role_super_admin', 'super_admin', 'Super Admin', 'Level 2 Senior Platform Administrator managing platform operations and subordinate Level 3 specialist teams.', 2, '["business.view","business.verify","business.restrict","business.suspend","business.activate","business.archive","business.delete.request","business.support_access","subscription.view","subscription.manage","billing.view","billing.manage","support.ticket.view","support.ticket.assign","support.ticket.resolve","support.ticket.escalate","support.kb.manage","staff.view","staff.invite","staff.manage","staff.sessions.revoke","roles.manage","audit.view","fraud.flag","fraud.investigate","platform.settings.manage","platform.health.view","platform.emails.view","platform.emails.manage"]', 1, 1),
+  ('role_support_admin', 'support_admin', 'Support Admin', 'Level 3 Specialist handling business complaints, account issues, and routine customer and business support.', 3, '["business.view","support.ticket.view","support.ticket.assign","support.ticket.resolve","support.ticket.escalate"]', 1, 1),
+  ('role_operations_admin', 'operations_admin', 'Operations Admin', 'Level 3 Specialist handling business onboarding, verification reviews, and operational quality checks.', 3, '["business.view","business.verify","support.ticket.view","support.ticket.resolve","support.ticket.escalate"]', 1, 1),
+  ('role_billing_admin', 'billing_admin', 'Billing Admin', 'Level 3 Specialist handling subscription inquiries, invoices, and payment complaint resolution.', 3, '["business.view","subscription.view","billing.view","support.ticket.view","support.ticket.resolve","support.ticket.escalate"]', 1, 1),
+  ('role_technical_support', 'technical_support', 'Technical Support', 'Level 3 Specialist handling technical troubleshooting, software defect investigation, and technical escalations.', 3, '["business.view","support.ticket.view","support.ticket.assign","support.ticket.resolve","support.ticket.escalate","platform.health.view"]', 1, 1);
+
+CREATE TABLE IF NOT EXISTS platform_staff_profiles (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+  role_id TEXT NOT NULL REFERENCES platform_roles(id) ON DELETE RESTRICT,
+  department TEXT NOT NULL DEFAULT 'Support',
+  job_title TEXT NOT NULL DEFAULT '',
+  supervisor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  managing_super_admin_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  account_status TEXT NOT NULL DEFAULT 'active' CHECK (account_status IN ('invited', 'active', 'suspended', 'deactivated')),
+  employment_status TEXT NOT NULL DEFAULT 'active' CHECK (employment_status IN ('active', 'on_leave', 'suspended', 'terminated')),
+  invitation_status TEXT NOT NULL DEFAULT 'accepted' CHECK (invitation_status IN ('not_invited', 'pending', 'accepted', 'revoked', 'expired')),
+  custom_permissions_json TEXT NOT NULL DEFAULT '{"grants":[],"revokes":[]}',
+  assigned_business_ids_json TEXT NOT NULL DEFAULT '[]',
+  assigned_branch_ids_json TEXT NOT NULL DEFAULT '[]',
+  can_manage_cross_team INTEGER NOT NULL DEFAULT 0 CHECK (can_manage_cross_team IN (0, 1)),
+  mfa_enforced INTEGER NOT NULL DEFAULT 1 CHECK (mfa_enforced IN (0, 1)),
+  created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  activated_at TEXT,
+  last_login_at TEXT,
+  suspended_at TEXT,
+  suspended_reason TEXT NOT NULL DEFAULT '',
+  deactivated_at TEXT,
+  deactivated_reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_platform_staff_role ON platform_staff_profiles(role_id, account_status);
+CREATE INDEX IF NOT EXISTS idx_platform_staff_super_admin ON platform_staff_profiles(managing_super_admin_id, account_status);
+CREATE INDEX IF NOT EXISTS idx_platform_staff_supervisor ON platform_staff_profiles(supervisor_user_id);
+
+CREATE TABLE IF NOT EXISTS platform_mfa_credentials (
+  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  totp_secret_encrypted TEXT NOT NULL DEFAULT '',
+  totp_enabled INTEGER NOT NULL DEFAULT 0 CHECK (totp_enabled IN (0, 1)),
+  totp_enrolled_at TEXT,
+  totp_verified_at TEXT,
+  last_totp_step INTEGER,
+  recovery_codes_hash_json TEXT NOT NULL DEFAULT '[]',
+  recovery_codes_remaining INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS platform_staff_invitations (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL,
+  full_name TEXT NOT NULL,
+  phone TEXT NOT NULL DEFAULT '',
+  role_id TEXT NOT NULL REFERENCES platform_roles(id) ON DELETE RESTRICT,
+  department TEXT NOT NULL DEFAULT 'Support',
+  job_title TEXT NOT NULL DEFAULT '',
+  supervisor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  managing_super_admin_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  custom_permissions_json TEXT NOT NULL DEFAULT '{"grants":[],"revokes":[]}',
+  assigned_business_ids_json TEXT NOT NULL DEFAULT '[]',
+  assigned_branch_ids_json TEXT NOT NULL DEFAULT '[]',
+  token_hash TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'revoked', 'expired')),
+  invited_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  invited_by_name TEXT NOT NULL DEFAULT '',
+  expires_at TEXT NOT NULL,
+  accepted_at TEXT,
+  accepted_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  revoked_at TEXT,
+  revoked_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_staff_invites_active_email ON platform_staff_invitations(LOWER(email)) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_platform_staff_invites_status ON platform_staff_invitations(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS platform_staff_team_transfers (
+  id TEXT PRIMARY KEY,
+  staff_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  from_super_admin_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  to_super_admin_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  from_supervisor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  to_supervisor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  transferred_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_platform_team_transfers_staff ON platform_staff_team_transfers(staff_user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS business_restrictions (
+  business_id TEXT PRIMARY KEY REFERENCES businesses(id) ON DELETE CASCADE,
+  disable_public_listing INTEGER NOT NULL DEFAULT 0 CHECK (disable_public_listing IN (0, 1)),
+  disable_storefront INTEGER NOT NULL DEFAULT 0 CHECK (disable_storefront IN (0, 1)),
+  disable_qr_ordering INTEGER NOT NULL DEFAULT 0 CHECK (disable_qr_ordering IN (0, 1)),
+  disable_customer_bookings INTEGER NOT NULL DEFAULT 0 CHECK (disable_customer_bookings IN (0, 1)),
+  disable_new_transactions INTEGER NOT NULL DEFAULT 0 CHECK (disable_new_transactions IN (0, 1)),
+  disable_staff_login INTEGER NOT NULL DEFAULT 0 CHECK (disable_staff_login IN (0, 1)),
+  full_lockdown INTEGER NOT NULL DEFAULT 0 CHECK (full_lockdown IN (0, 1)),
+  restricted_modules_json TEXT NOT NULL DEFAULT '[]',
+  restricted_branch_ids_json TEXT NOT NULL DEFAULT '[]',
+  reason TEXT NOT NULL DEFAULT '',
+  updated_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS support_ticket_escalations (
+  id TEXT PRIMARY KEY,
+  ticket_id TEXT NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
+  business_id TEXT REFERENCES businesses(id) ON DELETE CASCADE,
+  from_tier TEXT NOT NULL CHECK (from_tier IN ('business', 'support_admin', 'super_admin', 'root_admin')),
+  to_tier TEXT NOT NULL CHECK (to_tier IN ('business', 'support_admin', 'super_admin', 'root_admin')),
+  escalated_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  target_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  reason TEXT NOT NULL,
+  investigation_notes TEXT NOT NULL DEFAULT '',
+  actions_taken TEXT NOT NULL DEFAULT '',
+  recommended_action TEXT NOT NULL DEFAULT '',
+  evidence_json TEXT NOT NULL DEFAULT '[]',
+  decision_status TEXT NOT NULL DEFAULT 'pending' CHECK (decision_status IN ('pending', 'returned', 'approved', 'rejected', 'overridden')),
+  decision_notes TEXT NOT NULL DEFAULT '',
+  decided_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  decided_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_ticket_escalations_ticket ON support_ticket_escalations(ticket_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS support_ticket_internal_notes (
+  id TEXT PRIMARY KEY,
+  ticket_id TEXT NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
+  author_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  author_name TEXT NOT NULL DEFAULT '',
+  author_role TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_ticket_internal_notes_ticket ON support_ticket_internal_notes(ticket_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS support_ticket_attachments (
+  id TEXT PRIMARY KEY,
+  ticket_id TEXT NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
+  business_id TEXT REFERENCES businesses(id) ON DELETE CASCADE,
+  message_id TEXT REFERENCES support_ticket_messages(id) ON DELETE SET NULL,
+  uploaded_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  file_name TEXT NOT NULL,
+  mime_type TEXT NOT NULL DEFAULT '',
+  file_size_bytes INTEGER NOT NULL DEFAULT 0,
+  storage_path TEXT NOT NULL,
+  storage_provider TEXT NOT NULL DEFAULT 'local_encrypted',
+  visibility TEXT NOT NULL DEFAULT 'ticket_parties' CHECK (visibility IN ('ticket_parties', 'internal_only')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_ticket_attachments_ticket ON support_ticket_attachments(ticket_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_ticket_attachments_biz ON support_ticket_attachments(business_id, ticket_id);
+
+CREATE TABLE IF NOT EXISTS business_risk_assessments (
+  business_id TEXT PRIMARY KEY REFERENCES businesses(id) ON DELETE CASCADE,
+  risk_level TEXT NOT NULL DEFAULT 'normal' CHECK (risk_level IN ('normal', 'under_review', 'elevated_risk', 'high_risk', 'critical')),
+  summary TEXT NOT NULL DEFAULT '',
+  next_review_date TEXT,
+  last_assessed_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  last_assessed_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS business_compliance_cases (
+  id TEXT PRIMARY KEY,
+  case_ref TEXT NOT NULL UNIQUE,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  ticket_id TEXT REFERENCES support_tickets(id) ON DELETE SET NULL,
+  flag_category TEXT NOT NULL,
+  risk_level TEXT NOT NULL DEFAULT 'under_review' CHECK (risk_level IN ('normal', 'under_review', 'elevated_risk', 'high_risk', 'critical')),
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'investigating', 'escalated_to_root', 'cleared', 'restricted', 'closed')),
+  summary TEXT NOT NULL,
+  evidence_json TEXT NOT NULL DEFAULT '[]',
+  findings TEXT NOT NULL DEFAULT '',
+  decision TEXT NOT NULL DEFAULT '',
+  review_due_date TEXT,
+  opened_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  assigned_to_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  decided_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  decided_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_compliance_cases_biz ON business_compliance_cases(business_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS support_access_grants (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  ticket_id TEXT NOT NULL REFERENCES support_tickets(id) ON DELETE RESTRICT,
+  staff_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  approved_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  access_scope TEXT NOT NULL DEFAULT 'read_diagnostics' CHECK (access_scope IN ('read_diagnostics', 'config_support')),
+  allow_sensitive_docs INTEGER NOT NULL DEFAULT 0 CHECK (allow_sensitive_docs IN (0, 1)),
+  reason TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'expired', 'revoked')),
+  expires_at TEXT NOT NULL,
+  revoked_at TEXT,
+  revoked_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  owner_notified_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_support_access_active ON support_access_grants(staff_user_id, business_id, status, expires_at);
+
+CREATE TABLE IF NOT EXISTS business_deletion_requests (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE RESTRICT,
+  requested_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  reason TEXT NOT NULL,
+  dependency_summary_json TEXT NOT NULL DEFAULT '{}',
+  has_blocking_records INTEGER NOT NULL DEFAULT 1 CHECK (has_blocking_records IN (0, 1)),
+  status TEXT NOT NULL DEFAULT 'pending_root_approval' CHECK (status IN ('pending_root_approval', 'approved', 'rejected', 'blocked_by_retention', 'completed')),
+  reviewed_by_root_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  decision_reason TEXT NOT NULL DEFAULT '',
+  reviewed_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_business_deletion_requests_biz ON business_deletion_requests(business_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS support_ticket_events (
+  id TEXT PRIMARY KEY,
+  ticket_id TEXT NOT NULL REFERENCES support_tickets(id) ON DELETE RESTRICT,
+  business_id TEXT REFERENCES businesses(id) ON DELETE CASCADE,
+  actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  actor_name TEXT NOT NULL DEFAULT '',
+  actor_role TEXT NOT NULL DEFAULT '',
+  event_type TEXT NOT NULL,
+  visibility TEXT NOT NULL DEFAULT 'ticket_parties' CHECK (visibility IN ('ticket_parties', 'internal_only')),
+  from_status TEXT NOT NULL DEFAULT '',
+  to_status TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_ticket_events_ticket_created ON support_ticket_events(ticket_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_ticket_events_biz_vis ON support_ticket_events(business_id, visibility, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS support_sla_policies (
+  id TEXT PRIMARY KEY,
+  category TEXT NOT NULL,
+  severity TEXT NOT NULL CHECK (severity IN ('low', 'medium', 'high', 'critical')),
+  first_response_minutes INTEGER NOT NULL CHECK (first_response_minutes >= 5),
+  resolution_minutes INTEGER NOT NULL CHECK (resolution_minutes >= 15),
+  warning_threshold_pct INTEGER NOT NULL DEFAULT 75 CHECK (warning_threshold_pct BETWEEN 50 AND 95),
+  is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+  updated_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (category, severity)
+);
 `;

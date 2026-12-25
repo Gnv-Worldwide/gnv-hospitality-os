@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, nowIso, withTenantTransaction } from '@/lib/db/client';
 import { notifyCeoWorkforceEvent } from '@/lib/auth/employee-authority';
-import { hashPasswordAsync, validateNewPasswordPolicy } from '@/lib/auth/crypto';
+import { hashPasswordAsync, validateNewPasswordPolicy, validatePrivilegedPasswordPolicy } from '@/lib/auth/crypto';
 import { hashOtpCode, issueEmailOtp, verifyEmailOtp } from '@/lib/auth/otp';
 import { recordAuditLog } from '@/lib/domain/audit';
 import {
@@ -105,8 +105,16 @@ export async function POST(req: NextRequest) {
     const now = nowIso();
     const newHash = await hashPasswordAsync(passwordCheck.password);
     const existingUser = (await db
-      .prepare(`SELECT full_name, must_change_password FROM users WHERE id = ? LIMIT 1`)
-      .get(verified.userId)) as { full_name?: string; must_change_password?: number } | undefined;
+      .prepare(`SELECT full_name, portal_type, must_change_password FROM users WHERE id = ? LIMIT 1`)
+      .get(verified.userId)) as
+      | { full_name?: string; portal_type?: string; must_change_password?: number }
+      | undefined;
+    if (existingUser?.portal_type === 'platform_admin') {
+      const privCheck = validatePrivilegedPasswordPolicy(body.newPassword);
+      if (!privCheck.valid) {
+        return NextResponse.json({ error: privCheck.error }, { status: 400 });
+      }
+    }
     const wasFirstLogin = Number(existingUser?.must_change_password ?? 0) === 1;
 
     await db

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
-import { requirePlatformAdminSession, requireSession } from '@/lib/auth/session';
+import { getDb, withPlatformAdminTransaction } from '@/lib/db/client';
+import { PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
+import { requireSession } from '@/lib/auth/session';
 import { getPlatformDomainConfig, updatePlatformDomainConfig } from '@/lib/domain/qr';
 import {
   CatalogueSuperCategory,
@@ -13,9 +14,9 @@ import { handleApiError } from '@/lib/utils/format';
 export async function GET(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
-    requirePlatformAdminSession(rawSession);
-    const { searchParams } = new URL(req.url);
     const db = await getDb();
+    await requirePlatformPermission(rawSession, PLATFORM_PERMISSIONS.PLATFORM_SETTINGS_MANAGE, { db });
+    const { searchParams } = new URL(req.url);
 
     const [catalogue, domainConfig, qrStatsRows] = await Promise.all([
       searchGlobalCatalogue(db, {
@@ -52,16 +53,23 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
-    const admin = requirePlatformAdminSession(rawSession, { requireSuperAdmin: true });
-    const body = await req.json();
     const db = await getDb();
+    const { session: admin } = await requirePlatformPermission(
+      rawSession,
+      PLATFORM_PERMISSIONS.PLATFORM_SETTINGS_MANAGE,
+      { db }
+    );
+    const body = await req.json();
 
     if (body.action === 'update_central_domain') {
-      const next = await updatePlatformDomainConfig(db, {
-        centralQrDomain: String(body.centralQrDomain || ''),
-        actorUserId: admin.userId,
-        actorName: admin.fullName,
-      });
+      const runDomain = (exec: typeof db) =>
+        updatePlatformDomainConfig(exec, {
+          centralQrDomain: String(body.centralQrDomain || ''),
+          actorUserId: admin.userId,
+          actorName: admin.fullName,
+        });
+      const next =
+        db.dialect === 'postgres' ? await withPlatformAdminTransaction(admin.userId, runDomain) : await runDomain(db);
       return NextResponse.json({ ok: true, domainConfig: next });
     }
 

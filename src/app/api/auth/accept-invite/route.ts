@@ -4,10 +4,15 @@ import { hashToken } from '@/lib/auth/crypto';
 import { createUserSession, SESSION_COOKIE_NAME, sessionCookieOptions } from '@/lib/auth/session';
 import { resolveAuthorizedPortalPath } from '@/lib/auth/session-config';
 import { acceptEmployeeInvitation } from '@/lib/domain/workforce';
+import { checkRequestRateLimit, getClientIpForAudit } from '@/lib/utils/rate-limit';
 import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
+    const rl = await checkRequestRateLimit(req, 'accept-invite-get', 30, 15 * 60_000, 'ip');
+    if (!rl.allowed) {
+      return NextResponse.json({ error: 'Too many requests. Please try again later.' }, { status: 429 });
+    }
     const rawToken = (req.nextUrl.searchParams.get('token') || '').trim();
     if (!rawToken) {
       return NextResponse.json({ error: 'Invitation token is required.' }, { status: 400 });
@@ -48,6 +53,10 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const rl = await checkRequestRateLimit(req, 'accept-invite-post', 15, 15 * 60_000, 'ip');
+    if (!rl.allowed) {
+      return NextResponse.json({ error: 'Too many acceptance attempts. Please wait.' }, { status: 429 });
+    }
     const body = await parseBoundedJson<{
       token?: string;
       password?: string;
@@ -67,7 +76,7 @@ export async function POST(req: NextRequest) {
       businessId: created.businessId,
       branchId: created.branchId,
       deviceInfo: req.headers.get('user-agent') || '',
-      ipAddress: req.headers.get('x-forwarded-for') || '',
+      ipAddress: getClientIpForAudit(req),
     });
 
     const redirectTo = resolveAuthorizedPortalPath({ portalType: 'staff', role: created.role });

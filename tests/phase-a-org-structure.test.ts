@@ -12,6 +12,7 @@ process.env.HOSPITALITY_DB_PATH = TEST_DB_PATH;
 
 import { hashPassword } from '@/lib/auth/crypto';
 import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { loginPlatformAdminWithMfaInTest } from './helpers/platform-mfa';
 import { closeDbForTest, getDb, newId } from '@/lib/db/client';
 import { SQLITE_SCHEMA_SQL } from '@/lib/db/schema';
 import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
@@ -54,14 +55,12 @@ describe('Phase A: Single-Owner Governance, Canonical Seats, Lifecycle Triggers,
     const db = await getDb();
     await ensureGnvPlatformBaseline(db);
 
-    const saLogin = await loginRoute(
-      makeJsonReq('http://localhost/api/auth/login', 'POST', {
-        email: 'superadmin@gnvworldwide.com',
-        password: 'GnvSuperAdmin2027!',
-      })
+    const saLogin = await loginPlatformAdminWithMfaInTest(
+      'superadmin@gnvworldwide.com',
+      'GnvSuperAdmin2027!'
     );
     expect(saLogin.status).toBe(200);
-    superAdminCookie = saLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    superAdminCookie = saLogin.cookie;
 
     // Register Essential business (max_staff = 3, max_branches = 1)
     const regRes = await registerBusinessRoute(

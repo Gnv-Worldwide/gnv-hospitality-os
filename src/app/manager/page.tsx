@@ -571,6 +571,12 @@ export default function ManagerPortalPage() {
             >
               Staff Operations →
             </a>
+            <a
+              href="/support"
+              className="text-xs px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)] font-medium"
+            >
+              Support Desk →
+            </a>
           </div>
         </div>
 

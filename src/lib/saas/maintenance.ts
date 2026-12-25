@@ -1,5 +1,5 @@
 import type { DbClient } from '@/lib/db/client';
-import { nowIso, withTransaction } from '@/lib/db/client';
+import { nowIso, withTenantTransaction } from '@/lib/db/client';
 import { recordAuditLog } from '@/lib/domain/audit';
 import {
   getPlatformEmailSettings,
@@ -106,7 +106,7 @@ export async function runSubscriptionLifecycleSweep(
     if (isTrial) {
       if (nowMs >= expMs) {
         if (status !== 'expired' || lastStage !== 'trial_expired') {
-          const deferredTrialExpiredNotice = await withTransaction(async (tx) => {
+          const deferredTrialExpiredNotice = await withTenantTransaction(businessId, async (tx) => {
             await tx
               .prepare(
                 `UPDATE subscriptions
@@ -177,7 +177,7 @@ export async function runSubscriptionLifecycleSweep(
       const trialDaysLeftDisplay = trialStage === 'trial_1d' ? 1 : Math.min(3, Math.max(2, Math.ceil(hoursRemaining / 24)));
       const milestone: SubscriptionMilestone = trialStage;
 
-      const deferredTrialReminder = await withTransaction(async (tx) => {
+      const deferredTrialReminder = await withTenantTransaction(businessId, async (tx) => {
         await tx
           .prepare(
             `UPDATE subscriptions SET status = 'expiring_soon', last_reminder_stage = ?, updated_at = ? WHERE id = ?`
@@ -237,7 +237,7 @@ export async function runSubscriptionLifecycleSweep(
     // 1. Expired past grace period -> LOCKED ('expired') + post-expiry renewal email
     if (nowMs >= graceMs) {
       if (status !== 'expired') {
-        const deferredExpiredNotice = await withTransaction(async (tx) => {
+        const deferredExpiredNotice = await withTenantTransaction(businessId, async (tx) => {
           await tx
             .prepare(
               `UPDATE subscriptions SET status = 'expired', last_reminder_stage = 'expired', updated_at = ? WHERE id = ?`
@@ -297,7 +297,7 @@ export async function runSubscriptionLifecycleSweep(
 
     // 2. Past expiry date, inside grace period -> 'grace_period'
     if (nowMs >= expMs && nowMs < graceMs && status !== 'grace_period') {
-      const deferredGraceNotice = await withTransaction(async (tx) => {
+      const deferredGraceNotice = await withTenantTransaction(businessId, async (tx) => {
         await tx
           .prepare(
             `UPDATE subscriptions SET status = 'grace_period', grace_ends_at = ?, last_reminder_stage = 'grace', updated_at = ? WHERE id = ?`
@@ -372,7 +372,7 @@ export async function runSubscriptionLifecycleSweep(
       };
       const milestone: SubscriptionMilestone = milestoneMap[matchedInterval] || 'reminder_7d';
 
-      const deferredReminderNotice: DeferredSubscriptionNotice | null = await withTransaction(async (tx) => {
+      const deferredReminderNotice: DeferredSubscriptionNotice | null = await withTenantTransaction(businessId, async (tx) => {
         await tx
           .prepare(
             `UPDATE subscriptions SET status = 'expiring_soon', last_reminder_stage = ?, updated_at = ? WHERE id = ?`

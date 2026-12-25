@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { requirePlatformAdminSession, requireSession } from '@/lib/auth/session';
+import { PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
+import { requireSession } from '@/lib/auth/session';
 import { evaluateProductionReadiness } from '@/lib/config/production-readiness';
 import { getDb } from '@/lib/db/client';
 import { handleApiError } from '@/lib/utils/format';
@@ -11,9 +12,8 @@ import { handleApiError } from '@/lib/utils/format';
 export async function GET(req: NextRequest) {
   try {
     const session = await requireSession(req);
-    requirePlatformAdminSession(session);
-
     const db = await getDb();
+    await requirePlatformPermission(session, PLATFORM_PERMISSIONS.PLATFORM_HEALTH_VIEW, { db });
     await db.prepare('SELECT 1 AS ok').get();
     const readiness = evaluateProductionReadiness();
 

@@ -13,6 +13,7 @@ import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
 import { hashPassword } from '@/lib/auth/crypto';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { hasPermission, SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { loginPlatformAdminWithMfaInTest } from './helpers/platform-mfa';
 import { GET as authMeGet } from '@/app/api/auth/me/route';
 import { GET as staffWorkspaceGet } from '@/app/api/staff/workspace/route';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
@@ -64,13 +65,12 @@ describe('C-1 Security Remediation: Employee Management Privilege Escalation', (
     const db = await getDb();
     await ensureGnvPlatformBaseline(db);
 
-    const saLogin = await loginRoute(
-      makeJsonReq('http://localhost/api/auth/login', 'POST', {
-        email: 'superadmin@gnvworldwide.com',
-        password: 'GnvSuperAdmin2027!',
-      })
+    const saLogin = await loginPlatformAdminWithMfaInTest(
+      'superadmin@gnvworldwide.com',
+      'GnvSuperAdmin2027!'
     );
-    superAdminCookie = saLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    expect(saLogin.status).toBe(200);
+    superAdminCookie = saLogin.cookie;
     expect(superAdminCookie).toBeTruthy();
 
     // Register Business A

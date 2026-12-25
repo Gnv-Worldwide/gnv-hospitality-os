@@ -436,11 +436,15 @@ export function inspectMaintenanceAttachmentMagicBytes(buf: Buffer): VerifiedAtt
   return null;
 }
 
-export async function storeValidatedMaintenanceAttachment(params: {
+async function storeValidatedPrivateFolderAttachment(params: {
   bytes: Buffer;
   declaredMime?: string;
-  businessId: string;
+  scopeId: string;
   userId: string;
+  folder: 'maintenance' | 'support';
+  tag: 'mnt' | 'sup';
+  authErrorMessage: string;
+  allowVideo?: boolean;
 }): Promise<{
   filename: string;
   storagePath: string;
@@ -450,8 +454,8 @@ export async function storeValidatedMaintenanceAttachment(params: {
   sizeBytes: number;
   provider: 'supabase_private' | 'local_encrypted';
 }> {
-  if (!params.businessId || !params.userId) {
-    throw new DomainError('Authenticated tenant session required to upload maintenance attachments.', 401);
+  if (!params.scopeId || !params.userId) {
+    throw new DomainError(params.authErrorMessage, 401);
   }
   if (!params.bytes || params.bytes.byteLength === 0) {
     throw new DomainError('Empty file payload.', 400, 'EMPTY_UPLOAD');
@@ -462,9 +466,11 @@ export async function storeValidatedMaintenanceAttachment(params: {
   }
 
   const inspected = inspectMaintenanceAttachmentMagicBytes(params.bytes);
-  if (!inspected) {
+  if (!inspected || (!params.allowVideo && inspected.kind === 'video')) {
     throw new DomainError(
-      'Unsupported or unsafe file format. Allowed formats: PNG, JPEG, WebP photos; PDF documents; MP4, WebM, MOV videos.',
+      params.allowVideo
+        ? 'Unsupported or unsafe file format. Allowed formats: PNG, JPEG, WebP photos; PDF documents; MP4, WebM, MOV videos.'
+        : 'Unsupported or unsafe file format. Allowed formats: PNG, JPEG, WebP screenshots/photos and PDF documents.',
       400,
       'INVALID_FILE_CONTENT'
     );
@@ -484,17 +490,17 @@ export async function storeValidatedMaintenanceAttachment(params: {
     );
   }
 
-  const safeBiz = params.businessId.replace(/[^a-zA-Z0-9_-]/g, '');
-  if (!safeBiz || safeBiz !== params.businessId) {
-    throw new DomainError('Invalid business identifier.', 400);
+  const safeScope = params.scopeId.replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!safeScope || safeScope !== params.scopeId) {
+    throw new DomainError('Invalid storage scope identifier.', 400);
   }
   const randomHex = crypto.randomBytes(12).toString('hex');
-  const filename = `${safeBiz}-mnt-${randomHex}.${inspected.ext}`;
+  const filename = `${safeScope}-${params.tag}-${randomHex}.${inspected.ext}`;
 
   const sb = getSupabaseStorageRuntimeConfig('private_doc');
   if (sb) {
     await ensureSupabaseBucket(sb, false);
-    const objectPath = `tenant-private/${safeBiz}/maintenance/${filename}`;
+    const objectPath = `tenant-private/${safeScope}/${params.folder}/${filename}`;
     const up = await fetch(`${sb.url}/storage/v1/object/${encodeURIComponent(sb.bucket)}/${objectPath}`, {
       method: 'POST',
       headers: {
@@ -507,7 +513,7 @@ export async function storeValidatedMaintenanceAttachment(params: {
     });
     if (!up.ok) {
       const msg = await up.text().catch(() => '');
-      throw new DomainError(`Private maintenance storage upload failed (${up.status}): ${msg.slice(0, 120)}`, 502);
+      throw new DomainError(`Private ${params.folder} storage upload failed (${up.status}): ${msg.slice(0, 120)}`, 502);
     }
     return {
       filename,
@@ -528,13 +534,13 @@ export async function storeValidatedMaintenanceAttachment(params: {
     );
   }
 
-  const dir = path.join(getPrivateFilesRoot(), safeBiz, 'maintenance');
+  const dir = path.join(getPrivateFilesRoot(), safeScope, params.folder);
   await fsp.mkdir(dir, { recursive: true });
   const encFilename = `${filename}.enc`;
   await fsp.writeFile(path.join(dir, encFilename), encryptBytes(params.bytes));
   return {
     filename,
-    storagePath: `${safeBiz}/maintenance/${encFilename}`,
+    storagePath: `${safeScope}/${params.folder}/${encFilename}`,
     mimeType: inspected.mimeType,
     ext: inspected.ext,
     kind: inspected.kind,
@@ -543,13 +549,15 @@ export async function storeValidatedMaintenanceAttachment(params: {
   };
 }
 
-export async function readMaintenanceAttachmentBytes(
-  businessId: string,
-  filename: string
+async function readPrivateFolderAttachmentBytes(
+  scopeId: string,
+  folder: 'maintenance' | 'support',
+  storedPathOrFilename: string
 ): Promise<{ bytes: Buffer; mimeType: VerifiedAttachmentMime } | null> {
+  const filename = path.posix.basename(String(storedPathOrFilename || '').replace(/\\/g, '/')).replace(/\.enc$/i, '');
   if (!isValidSafeMaintenanceFilename(filename)) return null;
-  const safeBiz = businessId.replace(/[^a-zA-Z0-9_-]/g, '');
-  if (!safeBiz || safeBiz !== businessId) return null;
+  const safeScope = scopeId.replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!safeScope || safeScope !== scopeId) return null;
 
   const sbPrimary = getSupabaseStorageRuntimeConfig('private_doc');
   const sbGuest = getSupabaseStorageRuntimeConfig('guest_id');
@@ -558,7 +566,7 @@ export async function readMaintenanceAttachmentBytes(
       Boolean(item) && arr.findIndex((other) => other?.bucket === item?.bucket) === idx
   );
   for (const sb of bucketsToCheck) {
-    const objectPath = `tenant-private/${safeBiz}/maintenance/${filename}`;
+    const objectPath = `tenant-private/${safeScope}/${folder}/${filename}`;
     const res = await fetch(
       `${sb.url}/storage/v1/object/authenticated/${encodeURIComponent(sb.bucket)}/${objectPath}`,
       { headers: { Authorization: `Bearer ${sb.serviceKey}`, apikey: sb.serviceKey } }
@@ -572,7 +580,7 @@ export async function readMaintenanceAttachmentBytes(
   if (bucketsToCheck.length > 0 && isProductionStorageRequired()) return null;
 
   const root = getPrivateFilesRoot();
-  const resolved = path.resolve(root, safeBiz, 'maintenance', `${filename}.enc`);
+  const resolved = path.resolve(root, safeScope, folder, `${filename}.enc`);
   if (!resolved.startsWith(root)) return null;
   if (!fs.existsSync(resolved)) return null;
 
@@ -582,6 +590,50 @@ export async function readMaintenanceAttachmentBytes(
   const checked = inspectMaintenanceAttachmentMagicBytes(plain);
   if (!checked) return null;
   return { bytes: plain, mimeType: checked.mimeType };
+}
+
+export function storeValidatedMaintenanceAttachment(params: {
+  bytes: Buffer;
+  declaredMime?: string;
+  businessId: string;
+  userId: string;
+}) {
+  return storeValidatedPrivateFolderAttachment({
+    bytes: params.bytes,
+    declaredMime: params.declaredMime,
+    scopeId: params.businessId,
+    userId: params.userId,
+    folder: 'maintenance',
+    tag: 'mnt',
+    authErrorMessage: 'Authenticated tenant session required to upload maintenance attachments.',
+    allowVideo: true,
+  });
+}
+
+export function readMaintenanceAttachmentBytes(businessId: string, filename: string) {
+  return readPrivateFolderAttachmentBytes(businessId, 'maintenance', filename);
+}
+
+export function storeValidatedSupportAttachment(params: {
+  bytes: Buffer;
+  declaredMime?: string;
+  scopeId: string;
+  userId: string;
+}) {
+  return storeValidatedPrivateFolderAttachment({
+    bytes: params.bytes,
+    declaredMime: params.declaredMime,
+    scopeId: params.scopeId,
+    userId: params.userId,
+    folder: 'support',
+    tag: 'sup',
+    authErrorMessage: 'Authenticated session required to upload support attachments.',
+    allowVideo: false,
+  });
+}
+
+export function readSupportAttachmentBytes(scopeId: string, storedPathOrFilename: string) {
+  return readPrivateFolderAttachmentBytes(scopeId, 'support', storedPathOrFilename);
 }
 
 export function mintPrivateFileSignedUrl(params: {

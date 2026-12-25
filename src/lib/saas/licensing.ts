@@ -85,6 +85,17 @@ export function computeLicenceVerificationHash(params: {
 export async function generateNextLicenceNumber(db: DbClient, year?: number): Promise<string> {
   const targetYear = year || new Date().getUTCFullYear();
   const prefix = `GNV-HM-${targetYear}-`;
+
+  if (db.dialect === 'postgres') {
+    const ctx = (await db
+      .prepare(`SELECT NULLIF(current_setting('app.current_business_id', true), '') AS biz`)
+      .get()) as { biz?: string | null } | undefined;
+    if (ctx?.biz) {
+      // Inside a strict tenant RLS transaction, global licence sequences from other tenants are hidden.
+      return `${prefix}${crypto.randomInt(10000, 100000)}`;
+    }
+  }
+
   const rows = (await db
     .prepare(`SELECT licence_number FROM licences WHERE licence_number LIKE ? ORDER BY licence_number DESC LIMIT 20`)
     .all(`${prefix}%`)) as Array<{ licence_number: string }>;
@@ -159,6 +170,73 @@ export async function issueOrUpdateLicenceForSubscription(
   }
 
   const licenceId = newId('lic');
+  const inPgTenantTx =
+    db.dialect === 'postgres' &&
+    Boolean(
+      (
+        (await db
+          .prepare(`SELECT NULLIF(current_setting('app.current_business_id', true), '') AS biz`)
+          .get()) as { biz?: string | null } | undefined
+      )?.biz
+    );
+
+  if (inPgTenantTx) {
+    let candidateNum = licenceNumber;
+    let candidateHash = verificationHash;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await db.prepare('SAVEPOINT sp_lic_insert').run();
+      try {
+        await db
+          .prepare(
+            `INSERT INTO licences
+             (id, business_id, subscription_id, licence_number, plan_name, issued_at, expires_at, status,
+              authorized_staff, authorized_branches, features_json, verification_hash, issued_by_user_id, notes, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            licenceId,
+            params.businessId,
+            params.subscriptionId,
+            candidateNum,
+            params.planName,
+            now,
+            params.expiresAt,
+            params.status,
+            params.authorizedStaff,
+            params.authorizedBranches,
+            JSON.stringify(params.features),
+            candidateHash,
+            params.issuedByUserId ?? null,
+            params.notes || '',
+            now,
+            now
+          );
+        await db.prepare('RELEASE SAVEPOINT sp_lic_insert').run();
+        return { id: licenceId, licenceNumber: candidateNum, status: params.status };
+      } catch (err) {
+        await db.prepare('ROLLBACK TO SAVEPOINT sp_lic_insert').run();
+        await db.prepare('RELEASE SAVEPOINT sp_lic_insert').run();
+        const pgErr = err as { code?: string; constraint?: string; message?: string };
+        const isLicConflict =
+          pgErr?.code === '23505' &&
+          (`${pgErr.constraint || ''} ${pgErr.message || ''}`.toLowerCase().includes('licence_number'));
+        if (!isLicConflict || attempt === 4) {
+          throw err;
+        }
+        const yr = new Date().getUTCFullYear();
+        candidateNum = `GNV-HM-${yr}-${crypto.randomInt(10000, 100000)}`;
+        candidateHash = computeLicenceVerificationHash({
+          businessId: params.businessId,
+          subscriptionId: params.subscriptionId,
+          licenceNumber: candidateNum,
+          expiresAt: params.expiresAt,
+          authorizedStaff: params.authorizedStaff,
+          authorizedBranches: params.authorizedBranches,
+        });
+      }
+    }
+  }
+
   await db
     .prepare(
       `INSERT INTO licences

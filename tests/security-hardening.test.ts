@@ -11,6 +11,7 @@ process.env.CRON_SECRET = 'test_cron_secret_9876543210_abcdef_strong';
 import { closeDbForTest, getDb, withTenantTransaction } from '@/lib/db/client';
 import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
 import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { loginPlatformAdminWithMfaInTest } from './helpers/platform-mfa';
 import { getAuthSecret, getEncryptionAesKey } from '@/lib/auth/crypto';
 import {
   evaluateDocumentExpiry,
@@ -88,13 +89,12 @@ describe('HOSPITALITY OS — Security Hardening & Identification Data Protection
     const db = await getDb();
     await ensureGnvPlatformBaseline(db);
 
-    const saLogin = await loginRoute(
-      makeJsonReq('http://localhost/api/auth/login', 'POST', {
-        email: 'superadmin@gnvworldwide.com',
-        password: 'GnvSuperAdmin2027!',
-      })
+    const saLogin = await loginPlatformAdminWithMfaInTest(
+      'superadmin@gnvworldwide.com',
+      'GnvSuperAdmin2027!'
     );
-    superAdminCookie = saLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    expect(saLogin.status).toBe(200);
+    superAdminCookie = saLogin.cookie;
 
     // Register Hotel A
     const regA = await registerBusinessRoute(

@@ -9,9 +9,11 @@ process.env.HOSPITALITY_DB_PATH = TEST_DB_PATH;
 process.env.AUTH_SECRET = 'enterprise-completion-test-secret';
 
 import { closeDbForTest, getDb, newId } from '@/lib/db/client';
+import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
 import { hashPassword } from '@/lib/auth/crypto';
 import { ROLE_DEFAULT_PERMISSIONS } from '@/lib/auth/permissions';
 import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { loginPlatformAdminWithMfaInTest } from './helpers/platform-mfa';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
 import { POST as managerExpensesPost, PATCH as managerExpensesPatch } from '@/app/api/manager/expenses/route';
@@ -53,6 +55,7 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
 
   beforeAll(async () => {
     const db = await getDb();
+    await ensureGnvPlatformBaseline(db);
 
     const reg = await registerBusinessRoute(
       reqWithCookie('http://localhost/api/businesses/register', 'POST', {
@@ -155,9 +158,18 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
          VALUES (?, 'platform_admin', 'super_admin', 'GNV Audit SuperAdmin', 'sa.ent@gnvworldwide.com', '+2348000009999', ?, 1, 1)`
       )
       .run(saUsrId, await hashPassword('SuperPass123!'));
-    superAdminCookie = (
-      await loginRoute(reqWithCookie('http://localhost/api/auth/login', 'POST', { email: 'sa.ent@gnvworldwide.com', password: 'SuperPass123!' }))
-    ).cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    await db
+      .prepare(
+        `INSERT INTO platform_staff_profiles (
+           id, user_id, role_id, department, job_title,
+           account_status, employment_status, invitation_status, mfa_enforced, activated_at, created_at, updated_at
+         )
+         VALUES (?, ?, 'role_super_admin', 'Executive Operations', 'Super Administrator', 'active', 'active', 'accepted', 1, datetime('now'), datetime('now'), datetime('now'))`
+      )
+      .run(newId('pstf'), saUsrId);
+    const saLogin = await loginPlatformAdminWithMfaInTest('sa.ent@gnvworldwide.com', 'SuperPass123!');
+    expect(saLogin.status).toBe(200);
+    superAdminCookie = saLogin.cookie;
 
     // Create 1 room category + 1 room
     const catRes = await managerProductsPost(

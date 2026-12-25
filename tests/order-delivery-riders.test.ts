@@ -9,9 +9,11 @@ process.env.HOSPITALITY_DB_PATH = TEST_DB_PATH;
 process.env.AUTH_SECRET = 'delivery-riders-eta-workflow-test-secret';
 
 import { closeDbForTest, getDb, newId } from '@/lib/db/client';
+import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
 import { hashPassword } from '@/lib/auth/crypto';
 import { ROLE_DEFAULT_PERMISSIONS } from '@/lib/auth/permissions';
 import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { loginPlatformAdminWithMfaInTest } from './helpers/platform-mfa';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
 import { POST as registerCustomerRoute } from '@/app/api/auth/register/route';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
@@ -73,6 +75,7 @@ describe('Order Acceptance, ETA Workflow, Delivery Pricing, Hybrid Riders & Live
 
   beforeAll(async () => {
     const db = await getDb();
+    await ensureGnvPlatformBaseline(db);
 
     // 1. Register Business A (Chef Bistro) & Business B (Rival Venue)
     const regA = await registerBusinessRoute(
@@ -147,32 +150,12 @@ describe('Order Acceptance, ETA Workflow, Delivery Pricing, Hybrid Riders & Live
     bizBCeoCookie = loginCeoB.cookies.get(SESSION_COOKIE_NAME)?.value || '';
     expect(bizBCeoCookie).toBeTruthy();
 
-    const loginSA = await loginRoute(
-      reqWithCookie('http://localhost/api/auth/login', 'POST', {
-        email: 'superadmin@gnvworldwide.com',
-        password: process.env.GNV_SUPERADMIN_PASSWORD || 'GnvSuperAdmin#2026!',
-      })
+    const loginSA = await loginPlatformAdminWithMfaInTest(
+      'superadmin@gnvworldwide.com',
+      process.env.GNV_SUPERADMIN_PASSWORD || 'GnvSuperAdmin2027!'
     );
-    if (loginSA.status === 200) {
-      superAdminCookie = loginSA.cookies.get(SESSION_COOKIE_NAME)?.value || '';
-    } else {
-      // Seed deterministic test superadmin user if seed hasn't created or custom password env set
-      const saId = newId('usr');
-      const pw = await hashPassword('SuperPass123!');
-      await db
-        .prepare(
-          `INSERT INTO users (id, portal_type, platform_role, full_name, email, phone, password_hash, is_active, email_verified)
-           VALUES (?, 'platform_admin', 'super_admin', 'GNV Super Admin Test', 'satest@gnvworldwide.com', '+2348000000000', ?, 1, 1)`
-        )
-        .run(saId, pw);
-      const lsa = await loginRoute(
-        reqWithCookie('http://localhost/api/auth/login', 'POST', {
-          email: 'satest@gnvworldwide.com',
-          password: 'SuperPass123!',
-        })
-      );
-      superAdminCookie = lsa.cookies.get(SESSION_COOKIE_NAME)?.value || '';
-    }
+    expect(loginSA.status).toBe(200);
+    superAdminCookie = loginSA.cookie;
     expect(superAdminCookie).toBeTruthy();
 
     // Find Kitchen and Bar departments for Business A

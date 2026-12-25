@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
-import { requirePlatformAdminSession, requireSession } from '@/lib/auth/session';
+import { PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
+import { requireSession } from '@/lib/auth/session';
 import {
   listExternalPoolForSuperAdmin,
   registerRider,
@@ -12,8 +13,8 @@ import { handleApiError } from '@/lib/utils/format';
 export async function GET(req: NextRequest) {
   try {
     const raw = await requireSession(req);
-    requirePlatformAdminSession(raw, { requireSuperAdmin: true });
     const db = await getDb();
+    await requirePlatformPermission(raw, PLATFORM_PERMISSIONS.PLATFORM_SETTINGS_MANAGE, { db });
     const data = await listExternalPoolForSuperAdmin(db);
     return NextResponse.json(data);
   } catch (err) {
@@ -24,9 +25,13 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const raw = await requireSession(req);
-    const admin = requirePlatformAdminSession(raw, { requireSuperAdmin: true });
-    const body = await req.json();
     const db = await getDb();
+    const { session: admin } = await requirePlatformPermission(
+      raw,
+      PLATFORM_PERMISSIONS.PLATFORM_SETTINGS_MANAGE,
+      { db }
+    );
+    const body = await req.json();
 
     if (body.kind === 'provider') {
       const provider = await upsertExternalProvider(db, {
@@ -73,9 +78,13 @@ export async function POST(req: NextRequest) {
 export async function PATCH(req: NextRequest) {
   try {
     const raw = await requireSession(req);
-    const admin = requirePlatformAdminSession(raw, { requireSuperAdmin: true });
-    const body = await req.json();
     const db = await getDb();
+    const { session: admin } = await requirePlatformPermission(
+      raw,
+      PLATFORM_PERMISSIONS.PLATFORM_SETTINGS_MANAGE,
+      { db }
+    );
+    const body = await req.json();
 
     if (body.kind === 'provider') {
       const provider = await upsertExternalProvider(db, {

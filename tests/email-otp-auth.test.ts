@@ -12,6 +12,7 @@ import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
 import { hashPassword, verifyPassword } from '@/lib/auth/crypto';
 import { setOtpTestObserver, hashOtpCode } from '@/lib/auth/otp';
 import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { loginPlatformAdminWithMfaInTest } from './helpers/platform-mfa';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
 import { POST as authRegisterRoute } from '@/app/api/auth/register/route';
 import { POST as verifyEmailRoute } from '@/app/api/auth/verify-email/route';
@@ -329,20 +330,17 @@ describe('Email 6-Digit OTP Verification (Business Registration & Forgot Passwor
     );
     expect(oldLoginRes.status).toBe(401);
 
-    // Step 4: Immediate login with new password + padded/mixed-case email succeeds cleanly
-    const newLoginRes = await loginRoute(
-      makeJsonReq('http://localhost/api/auth/login', 'POST', {
-        email: '  SuperAdmin@gnvworldwide.com ',
-        password: nextSaPassword,
-      })
+    // Step 4: Immediate login with new password + padded/mixed-case email succeeds cleanly (with mandatory MFA)
+    const newLoginRes = await loginPlatformAdminWithMfaInTest(
+      '  SuperAdmin@gnvworldwide.com ',
+      nextSaPassword
     );
     expect(newLoginRes.status).toBe(200);
-    const loginJson = await newLoginRes.json();
-    expect(loginJson.redirectTo).toBe('/super-admin');
-    expect(loginJson.user.portalType).toBe('platform_admin');
-    expect(loginJson.user.platformRole).toBe('super_admin');
+    expect(newLoginRes.body.redirectTo).toBe('/super-admin');
+    expect((newLoginRes.body.user as { portalType: string }).portalType).toBe('platform_admin');
+    expect((newLoginRes.body.user as { platformRole: string }).platformRole).toBe('super_admin');
 
-    const saCookie = newLoginRes.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    const saCookie = newLoginRes.cookie;
     expect(saCookie).toBeTruthy();
 
     // Step 5: Super Admin overview & health endpoints authorize cleanly with new session

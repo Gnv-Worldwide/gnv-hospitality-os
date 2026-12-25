@@ -1,5 +1,9 @@
 import type { DbClient } from '@/lib/db/client';
-import { newId, nowIso, withTransaction } from '@/lib/db/client';
+import { newId, nowIso, withPlatformAdminTransaction, withTransaction } from '@/lib/db/client';
+
+function runAdminTx<T>(db: DbClient, actorUserId: string, fn: (tx: DbClient) => Promise<T>): Promise<T> {
+  return db.dialect === 'postgres' ? withPlatformAdminTransaction(actorUserId, fn) : withTransaction(fn);
+}
 import { recordAuditLog } from '@/lib/domain/audit';
 import { evaluateProductionReadiness } from '@/lib/config/production-readiness';
 import { DomainError, generateRef, safeJsonParse } from '@/lib/utils/format';
@@ -410,7 +414,7 @@ export async function adminPerformBusinessAction(
   const now = new Date();
   const nowStr = now.toISOString();
 
-  const deferredNotice = await withTransaction(async (tx) => {
+  const deferredNotice = await runAdminTx(db, params.actorUserId, async (tx) => {
     let pendingNotice: DeferredSubscriptionNotice | null = null;
     const sub = (await tx
       .prepare(`SELECT * FROM subscriptions WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`)
@@ -425,8 +429,13 @@ export async function adminPerformBusinessAction(
         )
         .run(nowStr, reason, nowStr, subId);
       await tx
-        .prepare(`UPDATE businesses SET status = 'suspended', suspension_reason = ?, updated_at = ? WHERE id = ?`)
-        .run(reason, nowStr, params.businessId);
+        .prepare(
+          `UPDATE businesses
+           SET status = 'suspended', suspension_reason = ?, admin_status_locked = 1,
+               admin_status_reason = ?, admin_status_updated_by = ?, admin_status_updated_at = ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(reason, reason, params.actorUserId ?? null, nowStr, nowStr, params.businessId);
       await tx
         .prepare(`UPDATE licences SET status = 'suspended', notes = ?, updated_at = ? WHERE subscription_id = ?`)
         .run(reason, nowStr, subId);
@@ -466,8 +475,18 @@ export async function adminPerformBusinessAction(
         )
         .run(nowStr, newExpiresAt, graceEndsAt, nowStr, subId);
       await tx
-        .prepare(`UPDATE businesses SET status = 'active', suspension_reason = '', updated_at = ? WHERE id = ?`)
-        .run(nowStr, params.businessId);
+        .prepare(
+          `UPDATE businesses
+           SET status = CASE WHEN status = 'archived' THEN 'archived' ELSE 'active' END,
+               suspension_reason = CASE WHEN status = 'archived' THEN suspension_reason ELSE '' END,
+               admin_status_locked = CASE WHEN status = 'archived' THEN admin_status_locked ELSE 0 END,
+               admin_status_reason = CASE WHEN status = 'archived' THEN admin_status_reason ELSE '' END,
+               admin_status_updated_by = ?,
+               admin_status_updated_at = ?,
+               updated_at = ?
+           WHERE id = ?`
+        )
+        .run(params.actorUserId ?? null, nowStr, nowStr, params.businessId);
       await issueOrUpdateLicenceForSubscription(tx, {
         businessId: params.businessId,
         subscriptionId: subId,
@@ -506,7 +525,19 @@ export async function adminPerformBusinessAction(
         )
         .run(newExpiresAt, graceEndsAt, nowStr, subId);
       await tx
-        .prepare(`UPDATE businesses SET status = 'active', suspension_reason = '', updated_at = ? WHERE id = ?`)
+        .prepare(
+          `UPDATE businesses
+           SET status = CASE
+                 WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('deactivated', 'archived') THEN 'active'
+                 ELSE status
+               END,
+               suspension_reason = CASE
+                 WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('deactivated', 'archived') THEN ''
+                 ELSE suspension_reason
+               END,
+               updated_at = ?
+           WHERE id = ?`
+        )
         .run(nowStr, params.businessId);
       await issueOrUpdateLicenceForSubscription(tx, {
         businessId: params.businessId,
@@ -585,7 +616,15 @@ export async function adminPerformBusinessAction(
       await tx
         .prepare(
           `UPDATE businesses
-           SET status = 'active', suspension_reason = '', trial_ends_at = ?, updated_at = ?
+           SET status = CASE
+                 WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('suspended', 'deactivated', 'archived') THEN 'active'
+                 ELSE status
+               END,
+               suspension_reason = CASE
+                 WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('suspended', 'deactivated', 'archived') THEN ''
+                 ELSE suspension_reason
+               END,
+               trial_ends_at = ?, updated_at = ?
            WHERE id = ?`
         )
         .run(newExpiresAt, nowStr, params.businessId);
@@ -675,7 +714,7 @@ export async function adminReviewSubscriptionTransfer(
     actorName: string;
   }
 ) {
-  const txOutcome = await withTransaction(async (tx) => {
+  const txOutcome = await runAdminTx(db, params.actorUserId, async (tx) => {
     const pay = (await tx
       .prepare(`SELECT * FROM subscription_payments WHERE id = ?`)
       .get(params.paymentId)) as Record<string, unknown> | undefined;
@@ -750,7 +789,7 @@ export async function adminRefundSubscriptionPayment(
   }
 ) {
   if (!params.reason.trim()) throw new DomainError('Refund reason is required.', 400);
-  return withTransaction(async (tx) => {
+  return runAdminTx(db, params.actorUserId, async (tx) => {
     const pay = (await tx
       .prepare(`SELECT * FROM subscription_payments WHERE id = ?`)
       .get(params.paymentId)) as Record<string, unknown> | undefined;

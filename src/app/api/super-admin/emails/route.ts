@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, nowIso } from '@/lib/db/client';
-import { requirePlatformAdminSession, requireSession } from '@/lib/auth/session';
+import { PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
+import { requireSession } from '@/lib/auth/session';
 import {
   cancelScheduledCampaign,
   createOrUpdateCampaign,
@@ -23,10 +24,10 @@ import { handleApiError } from '@/lib/utils/format';
 export async function GET(req: NextRequest) {
   try {
     const raw = await requireSession(req);
-    requirePlatformAdminSession(raw);
+    const db = await getDb();
+    await requirePlatformPermission(raw, PLATFORM_PERMISSIONS.PLATFORM_EMAILS_VIEW, { db });
 
     const { searchParams } = new URL(req.url);
-    const db = await getDb();
     await ensureDefaultEmailTemplates(db);
 
     if (searchParams.get('action') === 'preview_audience') {
@@ -143,10 +144,14 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const raw = await requireSession(req);
-    const admin = requirePlatformAdminSession(raw, { requireSuperAdmin: true });
+    const db = await getDb();
+    const { session: admin } = await requirePlatformPermission(
+      raw,
+      PLATFORM_PERMISSIONS.PLATFORM_EMAILS_MANAGE,
+      { db }
+    );
     const body = await req.json();
     const action = String(body.action || '');
-    const db = await getDb();
     await ensureDefaultEmailTemplates(db);
 
     if (action === 'preview') {

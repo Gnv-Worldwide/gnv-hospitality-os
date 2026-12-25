@@ -13,6 +13,7 @@ process.env.PAYMENT_ENCRYPTION_KEY = 'final_readiness_enc_secret_strong_01234567
 import { closeDbForTest, getDb } from '@/lib/db/client';
 import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
 import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { loginPlatformAdminWithMfaInTest } from './helpers/platform-mfa';
 import { evaluateProductionReadiness } from '@/lib/config/production-readiness';
 import { saveGuestIdDocumentToPrivateStorage } from '@/lib/domain/guest-registration';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
@@ -62,13 +63,12 @@ describe('HOSPITALITY OS — Final Security Hardening & Production Readiness', (
     const db = await getDb();
     await ensureGnvPlatformBaseline(db);
 
-    const saLogin = await loginRoute(
-      makeJsonReq('http://localhost/api/auth/login', 'POST', {
-        email: 'superadmin@gnvworldwide.com',
-        password: 'GnvSuperAdmin2027!',
-      })
+    const saLogin = await loginPlatformAdminWithMfaInTest(
+      'superadmin@gnvworldwide.com',
+      'GnvSuperAdmin2027!'
     );
-    superAdminCookie = saLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    expect(saLogin.status).toBe(200);
+    superAdminCookie = saLogin.cookie;
 
     const rA = await registerBusinessRoute(
       makeJsonReq('http://localhost/api/businesses/register', 'POST', {

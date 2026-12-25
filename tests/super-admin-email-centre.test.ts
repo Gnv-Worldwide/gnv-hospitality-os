@@ -13,6 +13,7 @@ process.env.RESEND_WEBHOOK_SECRET = `whsec_${crypto.randomBytes(32).toString('ba
 import { closeDbForTest, getDb } from '@/lib/db/client';
 import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
 import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { loginPlatformAdminWithMfaInTest } from './helpers/platform-mfa';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
 import { GET as superAdminEmailsGet, POST as superAdminEmailsPost } from '@/app/api/super-admin/emails/route';
@@ -90,21 +91,19 @@ describe('HOSPITALITY OS — Super Admin Central Email Communication & Subscript
     const db = await getDb();
     await ensureGnvPlatformBaseline(db);
 
-    const saLogin = await loginRoute(
-      makeJsonReq('http://localhost/api/auth/login', 'POST', {
-        email: 'superadmin@gnvworldwide.com',
-        password: 'GnvSuperAdmin2027!',
-      })
+    const saLogin = await loginPlatformAdminWithMfaInTest(
+      'superadmin@gnvworldwide.com',
+      'GnvSuperAdmin2027!'
     );
-    superAdminCookie = saLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    expect(saLogin.status).toBe(200);
+    superAdminCookie = saLogin.cookie;
 
-    const supLogin = await loginRoute(
-      makeJsonReq('http://localhost/api/auth/login', 'POST', {
-        email: 'supportadmin@gnvworldwide.com',
-        password: 'GnvSuperAdmin2027!',
-      })
+    const supLogin = await loginPlatformAdminWithMfaInTest(
+      'supportadmin@gnvworldwide.com',
+      'GnvSuperAdmin2027!'
     );
-    supportAdminCookie = supLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    expect(supLogin.status).toBe(200);
+    supportAdminCookie = supLogin.cookie;
 
     // Register Business 1 (Active Enterprise)
     const r1 = await registerBusinessRoute(

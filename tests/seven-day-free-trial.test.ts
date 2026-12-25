@@ -13,6 +13,7 @@ import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
 import { encryptSecret, hashPassword } from '@/lib/auth/crypto';
 import { setOtpTestObserver } from '@/lib/auth/otp';
 import { createUserSession, SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { loginPlatformAdminWithMfaInTest } from './helpers/platform-mfa';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
 import { POST as verifyEmailRoute } from '@/app/api/auth/verify-email/route';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
@@ -97,17 +98,12 @@ describe('Phase 4: 7-Day Free Trial Architecture & Subscription Security', () =>
     await ensureGnvPlatformBaseline(db);
     setOtpTestObserver((ev) => capturedOtps.push(ev));
 
-    const saRow = (await db
-      .prepare(`SELECT id FROM users WHERE portal_type = 'platform_admin' LIMIT 1`)
-      .get()) as { id: string };
-    const saSess = await createUserSession({
-      userId: saRow.id,
-      businessId: null,
-      branchId: null,
-      deviceInfo: 'vitest-superadmin',
-      ipAddress: '127.0.0.1',
-    });
-    superAdminCookie = saSess.signedCookie;
+    const saLogin = await loginPlatformAdminWithMfaInTest(
+      'superadmin@gnvworldwide.com',
+      'GnvSuperAdmin2027!'
+    );
+    expect(saLogin.status).toBe(200);
+    superAdminCookie = saLogin.cookie;
   });
 
   afterAll(async () => {

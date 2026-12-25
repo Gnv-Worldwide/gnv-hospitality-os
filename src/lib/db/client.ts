@@ -350,6 +350,90 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
   ensureColumnSqlite(database, 'maintenance_requests', 'completion_notes', "TEXT NOT NULL DEFAULT ''");
   ensureColumnSqlite(database, 'maintenance_requests', 'started_at', 'TEXT');
   ensureColumnSqlite(database, 'maintenance_requests', 'completed_by_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'sessions', 'last_active_at', 'TEXT');
+  ensureColumnSqlite(database, 'sessions', 'absolute_expires_at', 'TEXT');
+  ensureColumnSqlite(database, 'sessions', 'mfa_verified_at', 'TEXT');
+  ensureColumnSqlite(database, 'sessions', 'portal_scope', "TEXT NOT NULL DEFAULT 'standard'");
+  ensureColumnSqlite(database, 'businesses', 'admin_status_locked', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'businesses', 'admin_status_reason', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'businesses', 'admin_status_updated_by', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'businesses', 'admin_status_updated_at', 'TEXT');
+  ensureColumnSqlite(database, 'support_tickets', 'branch_id', 'TEXT REFERENCES branches(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'support_tickets', 'current_tier', "TEXT NOT NULL DEFAULT 'support_admin'");
+  ensureColumnSqlite(database, 'support_tickets', 'team_super_admin_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'support_tickets', 'sla_due_at', 'TEXT');
+  ensureColumnSqlite(database, 'support_tickets', 'escalated_at', 'TEXT');
+  ensureColumnSqlite(database, 'support_tickets', 'resolved_at', 'TEXT');
+  ensureColumnSqlite(database, 'support_tickets', 'resolved_by_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'support_tickets', 'severity', "TEXT NOT NULL DEFAULT 'medium'");
+  ensureColumnSqlite(database, 'support_tickets', 'target_role_slug', "TEXT NOT NULL DEFAULT 'support_admin'");
+  ensureColumnSqlite(database, 'support_tickets', 'sla_response_due_at', 'TEXT');
+  ensureColumnSqlite(database, 'support_tickets', 'first_responded_at', 'TEXT');
+  ensureColumnSqlite(database, 'support_tickets', 'sla_warning_notified_at', 'TEXT');
+  ensureColumnSqlite(database, 'support_tickets', 'sla_breach_notified_at', 'TEXT');
+  ensureColumnSqlite(database, 'support_tickets', 'reopened_count', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'support_tickets', 'last_reopened_at', 'TEXT');
+  ensureColumnSqlite(database, 'support_tickets', 'closed_at', 'TEXT');
+  ensureColumnSqlite(database, 'support_tickets', 'closed_by_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'support_tickets', 'incident_classification', "TEXT NOT NULL DEFAULT 'standard'");
+  ensureColumnSqlite(database, 'support_tickets', 'is_emergency', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'support_tickets', 'bypass_subscription_restrictions', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'support_tickets', 'client_tx_id', 'TEXT');
+  ensureColumnSqlite(database, 'support_ticket_attachments', 'business_id', 'TEXT REFERENCES businesses(id) ON DELETE CASCADE');
+  ensureColumnSqlite(database, 'support_ticket_attachments', 'storage_provider', "TEXT NOT NULL DEFAULT 'local_encrypted'");
+
+  // Upgrade legacy email_otp_codes CHECK constraint safely to include MFA purposes
+  const otpTableMeta = database
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'email_otp_codes'`)
+    .get() as { sql?: string } | undefined;
+  if (otpTableMeta?.sql && !otpTableMeta.sql.includes("'login_mfa'")) {
+    const beforeOtpCnt = Number(
+      ((database.prepare(`SELECT COUNT(*) AS cnt FROM email_otp_codes`).get() as { cnt?: number })?.cnt) ?? 0
+    );
+    database.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      database.exec('BEGIN IMMEDIATE;');
+      database.exec(`
+        CREATE TABLE email_otp_codes_025_rebuild (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          email TEXT NOT NULL,
+          purpose TEXT NOT NULL CHECK(purpose IN ('verify_email', 'reset_password', 'login_mfa', 'sensitive_action_mfa', 'mfa_recovery')),
+          code_hash TEXT NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 5,
+          expires_at TEXT NOT NULL,
+          consumed_at TEXT,
+          last_sent_at TEXT NOT NULL DEFAULT (datetime('now')),
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        INSERT INTO email_otp_codes_025_rebuild (id, user_id, email, purpose, code_hash, attempts, max_attempts, expires_at, consumed_at, last_sent_at, created_at)
+        SELECT id, user_id, email, purpose, code_hash, attempts, max_attempts, expires_at, consumed_at, last_sent_at, created_at FROM email_otp_codes;
+      `);
+      const afterOtpCnt = Number(
+        ((database.prepare(`SELECT COUNT(*) AS cnt FROM email_otp_codes_025_rebuild`).get() as { cnt?: number })?.cnt) ?? 0
+      );
+      if (afterOtpCnt !== beforeOtpCnt) {
+        throw new Error(`email_otp_codes rebuild row count mismatch (${afterOtpCnt} vs ${beforeOtpCnt})`);
+      }
+      database.exec(`
+        DROP TABLE email_otp_codes;
+        ALTER TABLE email_otp_codes_025_rebuild RENAME TO email_otp_codes;
+        CREATE INDEX IF NOT EXISTS idx_email_otp_lookup ON email_otp_codes(email, purpose, created_at);
+        CREATE INDEX IF NOT EXISTS idx_email_otp_user ON email_otp_codes(user_id, purpose, created_at);
+        COMMIT;
+      `);
+    } catch (err) {
+      try {
+        database.exec('ROLLBACK;');
+      } catch {
+        // ignore
+      }
+      throw err;
+    } finally {
+      database.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
 
   database.exec(`
     CREATE INDEX IF NOT EXISTS idx_maintenance_biz_approval ON maintenance_requests(business_id, approval_status, urgency, created_at);
@@ -643,6 +727,109 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_ownership_transfers_pending ON ownership_transfers(business_id) WHERE status = 'pending_acceptance';
     CREATE INDEX IF NOT EXISTS idx_security_logs_biz_branch ON security_logs(business_id, branch_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_biz_action_created ON audit_logs(business_id, action, created_at DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_users_single_active_root_admin ON users(platform_role) WHERE portal_type = 'platform_admin' AND platform_role = 'root_admin' AND is_active = 1;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_users_single_root_admin_lock ON users(platform_role) WHERE portal_type = 'platform_admin' AND platform_role = 'root_admin';
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_roles_single_root ON platform_roles(hierarchy_level) WHERE hierarchy_level = 1;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_roles_single_super_rank ON platform_roles(hierarchy_level) WHERE hierarchy_level = 2;
+    CREATE INDEX IF NOT EXISTS idx_platform_roles_level_active ON platform_roles(hierarchy_level, is_active);
+    CREATE INDEX IF NOT EXISTS idx_platform_staff_role ON platform_staff_profiles(role_id, account_status);
+    CREATE INDEX IF NOT EXISTS idx_platform_staff_super_admin ON platform_staff_profiles(managing_super_admin_id, account_status);
+    CREATE INDEX IF NOT EXISTS idx_platform_staff_supervisor ON platform_staff_profiles(supervisor_user_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_staff_invites_active_email ON platform_staff_invitations(LOWER(email)) WHERE status = 'pending';
+    CREATE INDEX IF NOT EXISTS idx_platform_staff_invites_status ON platform_staff_invitations(status, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_platform_team_transfers_staff ON platform_staff_team_transfers(staff_user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_support_tickets_tier_assigned ON support_tickets(current_tier, assigned_to_user_id, status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ticket_escalations_ticket ON support_ticket_escalations(ticket_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ticket_internal_notes_ticket ON support_ticket_internal_notes(ticket_id, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_ticket_attachments_ticket ON support_ticket_attachments(ticket_id, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_ticket_attachments_biz ON support_ticket_attachments(business_id, ticket_id);
+    CREATE INDEX IF NOT EXISTS idx_support_tickets_sla ON support_tickets(status, sla_due_at, sla_response_due_at);
+    CREATE INDEX IF NOT EXISTS idx_support_tickets_role_route ON support_tickets(target_role_slug, status, updated_at DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_support_tickets_user_client_tx ON support_tickets(user_id, client_tx_id) WHERE client_tx_id IS NOT NULL AND client_tx_id != '';
+    CREATE INDEX IF NOT EXISTS idx_ticket_events_ticket_created ON support_ticket_events(ticket_id, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_ticket_events_biz_vis ON support_ticket_events(business_id, visibility, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_compliance_cases_biz ON business_compliance_cases(business_id, status, created_at DESC);
+
+    CREATE TRIGGER IF NOT EXISTS trg_support_ticket_events_no_update
+      BEFORE UPDATE ON support_ticket_events
+    BEGIN
+      SELECT RAISE(ABORT, 'Support ticket event history is immutable');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_support_ticket_events_no_delete
+      BEFORE DELETE ON support_ticket_events
+    BEGIN
+      SELECT RAISE(ABORT, 'Support ticket event history is immutable');
+    END;
+
+    INSERT OR IGNORE INTO support_sla_policies (id, category, severity, first_response_minutes, resolution_minutes, warning_threshold_pct, is_active)
+    VALUES
+      ('sla_def_low', 'default', 'low', 480, 2880, 75, 1),
+      ('sla_def_med', 'default', 'medium', 240, 1440, 75, 1),
+      ('sla_def_high', 'default', 'high', 60, 480, 75, 1),
+      ('sla_def_crit', 'default', 'critical', 15, 240, 75, 1),
+      ('sla_sec_high', 'security', 'high', 15, 120, 75, 1),
+      ('sla_sec_crit', 'security', 'critical', 10, 60, 75, 1),
+      ('sla_frd_high', 'fraud', 'high', 15, 120, 75, 1),
+      ('sla_frd_crit', 'fraud', 'critical', 10, 60, 75, 1),
+      ('sla_bil_high', 'billing', 'high', 45, 360, 75, 1),
+      ('sla_tech_crit', 'technical', 'critical', 15, 180, 75, 1);
+    CREATE INDEX IF NOT EXISTS idx_support_access_active ON support_access_grants(staff_user_id, business_id, status, expires_at);
+    CREATE INDEX IF NOT EXISTS idx_business_deletion_requests_biz ON business_deletion_requests(business_id, status, created_at DESC);
+  `);
+
+  database.exec(`
+    INSERT OR IGNORE INTO platform_staff_profiles (
+      id, user_id, role_id, department, job_title,
+      account_status, employment_status, invitation_status,
+      mfa_enforced, activated_at, created_at, updated_at
+    )
+    SELECT
+      'pstf_' || lower(hex(randomblob(8))),
+      u.id,
+      CASE
+        WHEN u.platform_role = 'root_admin' THEN 'role_root_admin'
+        WHEN u.platform_role = 'super_admin' THEN 'role_super_admin'
+        WHEN u.platform_role = 'operations_admin' THEN 'role_operations_admin'
+        WHEN u.platform_role = 'billing_admin' THEN 'role_billing_admin'
+        WHEN u.platform_role = 'technical_support' THEN 'role_technical_support'
+        ELSE 'role_support_admin'
+      END,
+      CASE
+        WHEN u.platform_role = 'super_admin' THEN 'Executive Operations'
+        WHEN u.platform_role = 'billing_admin' THEN 'Billing & Subscriptions'
+        WHEN u.platform_role = 'operations_admin' THEN 'Onboarding & Verification'
+        WHEN u.platform_role = 'technical_support' THEN 'Technical Engineering Support'
+        ELSE 'Customer & Business Support'
+      END,
+      CASE
+        WHEN u.platform_role = 'super_admin' THEN 'Platform Super Admin'
+        WHEN u.platform_role = 'root_admin' THEN 'Root Admin'
+        ELSE 'Support Admin'
+      END,
+      CASE WHEN u.is_active = 1 THEN 'active' ELSE 'deactivated' END,
+      CASE WHEN u.is_active = 1 THEN 'active' ELSE 'terminated' END,
+      'accepted',
+      1,
+      u.created_at,
+      datetime('now'),
+      datetime('now')
+    FROM users u
+    WHERE u.portal_type = 'platform_admin'
+      AND NOT EXISTS (SELECT 1 FROM platform_staff_profiles p WHERE p.user_id = u.id);
+
+    CREATE TRIGGER IF NOT EXISTS trg_businesses_status_insert_check
+    BEFORE INSERT ON businesses
+    WHEN NEW.status NOT IN ('active', 'restricted', 'suspended', 'deactivated', 'archived')
+    BEGIN
+      SELECT RAISE(ABORT, 'Invalid business status');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_businesses_status_update_check
+    BEFORE UPDATE OF status ON businesses
+    WHEN NEW.status NOT IN ('active', 'restricted', 'suspended', 'deactivated', 'archived')
+    BEGIN
+      SELECT RAISE(ABORT, 'Invalid business status');
+    END;
   `);
 
   database.exec(`
@@ -1423,6 +1610,45 @@ export async function withTenantTransaction<T>(
     await client.query("SELECT set_config('app.current_business_id', $1, true)", [
       cleanBusinessId,
     ]);
+    const result = await fn(txClient);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    if (isTransientPgConnectError(err)) destroyConn = true;
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      destroyConn = true;
+    }
+    throw err;
+  } finally {
+    client.release(destroyConn);
+  }
+}
+
+export async function withPlatformAdminTransaction<T>(
+  actorUserId: string,
+  fn: (tx: DbClient) => Promise<T>
+): Promise<T> {
+  const cleanActorId = String(actorUserId || '').trim();
+  if (!cleanActorId) {
+    throw new Error('withPlatformAdminTransaction requires a non-empty actorUserId');
+  }
+
+  if (useSqlite()) {
+    return withTransaction(fn);
+  }
+
+  const pool = getPgPool();
+  await ensurePgReady(pool);
+  const client = await acquirePgClient(pool);
+  const txClient = createPgClient(client);
+  let destroyConn = false;
+  try {
+    await client.query('BEGIN');
+    await client.query('SET LOCAL ROLE hospitality_rls_enforced');
+    await client.query("SELECT set_config('app.is_platform_admin', 'true', true)");
+    await client.query("SELECT set_config('app.platform_actor_user_id', $1, true)", [cleanActorId]);
     const result = await fn(txClient);
     await client.query('COMMIT');
     return result;

@@ -1,67 +1,60 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, newId, nowIso } from '@/lib/db/client';
+import { getDb } from '@/lib/db/client';
 import { getCurrentSession, requireSession } from '@/lib/auth/session';
-import { isManagementRole } from '@/lib/auth/permissions';
 import { sendSupportTicketEmails } from '@/lib/email/transactional-notices';
-import { generateRef, handleApiError } from '@/lib/utils/format';
+import {
+  createBusinessSupportTicket,
+  getBusinessSupportWorkspace,
+  reopenBusinessSupportTicket,
+  replyBusinessSupportTicket,
+  runWithSessionTicketScope,
+} from '@/lib/domain/support';
+import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
     const session = await getCurrentSession(req);
-    const db = await getDb();
-
-    const [articles, announcements] = await Promise.all([
-      db
-        .prepare(
-          `SELECT id, slug, title, category, summary, body_markdown, audience, updated_at
-           FROM knowledge_base_articles WHERE is_published = 1 ORDER BY category ASC, title ASC`
-        )
-        .all(),
-      db
-        .prepare(
-          `SELECT id, title, message, severity, audience, starts_at, ends_at
-           FROM platform_announcements WHERE is_active = 1 ORDER BY created_at DESC LIMIT 10`
-        )
-        .all(),
-    ]);
-
-    let tickets: Array<Record<string, unknown>> = [];
-    if (session && !session.mustChangePassword) {
-      if (session.businessId && isManagementRole(session.role)) {
-        tickets = (await db
+    if (!session) {
+      const db = await getDb();
+      const [articles, announcements] = await Promise.all([
+        db
           .prepare(
-            `SELECT * FROM support_tickets
-             WHERE business_id = ? OR user_id = ?
-             ORDER BY updated_at DESC LIMIT 60`
+            `SELECT id, slug, title, category, summary, body_markdown, audience, updated_at
+             FROM knowledge_base_articles WHERE is_published = 1 ORDER BY category ASC, title ASC`
           )
-          .all(session.businessId, session.userId)) as Array<Record<string, unknown>>;
-      } else {
-        tickets = (await db
+          .all(),
+        db
           .prepare(
-            `SELECT * FROM support_tickets
-             WHERE user_id = ?
-             ORDER BY updated_at DESC LIMIT 60`
+            `SELECT id, title, message, severity, audience, starts_at, ends_at
+             FROM platform_announcements WHERE is_active = 1 ORDER BY created_at DESC LIMIT 10`
           )
-          .all(session.userId)) as Array<Record<string, unknown>>;
-      }
-
-      if (tickets.length > 0) {
-        const ph = tickets.map(() => '?').join(',');
-        const msgs = (await db
-          .prepare(`SELECT * FROM support_ticket_messages WHERE ticket_id IN (${ph}) ORDER BY created_at ASC`)
-          .all(...tickets.map((t) => String(t.id)))) as Array<Record<string, unknown>>;
-        const msgMap = new Map<string, Array<Record<string, unknown>>>();
-        for (const m of msgs) {
-          const tid = String(m.ticket_id);
-          const arr = msgMap.get(tid) ?? [];
-          arr.push(m);
-          msgMap.set(tid, arr);
-        }
-        tickets = tickets.map((t) => ({ ...t, messages: msgMap.get(String(t.id)) ?? [] }));
-      }
+          .all(),
+      ]);
+      return NextResponse.json({
+        articles,
+        announcements,
+        tickets: [],
+        branches: [],
+        authenticated: false,
+        portalPath: '/login',
+      });
     }
 
-    return NextResponse.json({ articles, announcements, tickets });
+    const workspace = await runWithSessionTicketScope(session, (tx) =>
+      getBusinessSupportWorkspace(tx, session)
+    );
+    const portalPath =
+      session.portalType === 'ceo'
+        ? '/ceo'
+        : session.portalType === 'platform_admin'
+          ? session.portalScope === 'root_control'
+            ? '/root-control'
+            : session.portalScope === 'super_admin'
+              ? '/super-admin'
+              : '/gnv-staff'
+          : '/manager';
+    return NextResponse.json({ ...workspace, authenticated: true, portalPath });
   } catch (err) {
     return handleApiError(err);
   }
@@ -70,100 +63,83 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const session = await requireSession(req);
-    const body = await req.json();
-    const db = await getDb();
-    const now = nowIso();
+    const rl = await checkRequestRateLimit(req, `support-post:${session.userId}`, 30, 15 * 60_000, 'ip');
+    if (!rl.allowed) {
+      return NextResponse.json({ error: 'Too many support requests. Please wait a moment.' }, { status: 429 });
+    }
 
-    if (body.action === 'reply' && body.ticketId) {
-      const ticketId = String(body.ticketId);
-      const message = String(body.message || '').trim();
-      if (!message) return NextResponse.json({ error: 'Reply message is required' }, { status: 400 });
+    const contentType = req.headers.get('content-type') || '';
+    let body: Record<string, unknown> = {};
+    const uploadedFiles: Array<{ filename: string; mimeType: string; bytes: Buffer }> = [];
 
-      const ticket = (await db
-        .prepare(`SELECT id, user_id, business_id FROM support_tickets WHERE id = ?`)
-        .get(ticketId)) as { id: string; user_id: string; business_id: string | null } | undefined;
-      if (!ticket) return NextResponse.json({ error: 'Ticket not found' }, { status: 404 });
-
-      const ownsTicket =
-        ticket.user_id === session.userId ||
-        (ticket.business_id && ticket.business_id === session.businessId && isManagementRole(session.role));
-      if (!ownsTicket && session.portalType !== 'platform_admin') {
-        return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+    if (contentType.includes('multipart/form-data')) {
+      const formData = await req.formData();
+      for (const [key, val] of formData.entries()) {
+        if (val instanceof File) {
+          if (val.size > 0) {
+            uploadedFiles.push({
+              filename: val.name || 'attachment',
+              mimeType: val.type || '',
+              bytes: Buffer.from(await val.arrayBuffer()),
+            });
+          }
+        } else if (typeof val === 'string') {
+          body[key] = val;
+        }
       }
-
-      await db
-        .prepare(
-          `INSERT INTO support_ticket_messages (id, ticket_id, sender_user_id, sender_name, sender_role, message, attachment_url, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          newId('smsg'),
-          ticketId,
-          session.userId,
-          session.fullName,
-          session.portalType === 'platform_admin' ? 'GNV Support' : session.role || session.portalType,
-          message,
-          String(body.attachmentUrl || ''),
-          now
-        );
-      await db.prepare(`UPDATE support_tickets SET updated_at = ? WHERE id = ?`).run(now, ticketId);
-      return NextResponse.json({ ok: true });
+    } else {
+      body = await parseBoundedJson<Record<string, unknown>>(req, 64 * 1024);
     }
 
-    const subject = String(body.subject || '').trim();
-    const message = String(body.message || '').trim();
-    if (!subject || !message) {
-      return NextResponse.json({ error: 'Subject and detailed description are required' }, { status: 400 });
-    }
+    const action = String(body.action || '').trim();
 
-    const id = newId('tkt');
-    const ref = generateRef('SUP');
-    const origin =
-      session.portalType === 'customer'
-        ? 'customer'
-        : session.riderId
-          ? 'rider'
-          : session.portalType === 'ceo'
-            ? 'business'
-            : 'staff';
-
-    await db
-      .prepare(
-        `INSERT INTO support_tickets (
-           id, ticket_ref, business_id, user_id, portal_origin, category, priority, subject, status, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`
-      )
-      .run(
-        id,
-        ref,
-        session.businessId || null,
-        session.userId,
-        origin,
-        String(body.category || 'general'),
-        String(body.priority || 'normal'),
-        subject,
-        now,
-        now
+    if (action === 'reply' && body.ticketId) {
+      const res = await runWithSessionTicketScope(session, (tx) =>
+        replyBusinessSupportTicket(tx, session, {
+          ticketId: String(body.ticketId),
+          message: String(body.message || ''),
+          files: uploadedFiles,
+        })
       );
+      return NextResponse.json(res);
+    }
 
-    await db
-      .prepare(
-        `INSERT INTO support_ticket_messages (id, ticket_id, sender_user_id, sender_name, sender_role, message, attachment_url, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(newId('smsg'), id, session.userId, session.fullName, origin, message, String(body.attachmentUrl || ''), now);
+    if (action === 'reopen' && body.ticketId) {
+      const res = await runWithSessionTicketScope(session, (tx) =>
+        reopenBusinessSupportTicket(tx, session, {
+          ticketId: String(body.ticketId),
+          reason: String(body.reason || ''),
+        })
+      );
+      return NextResponse.json(res);
+    }
 
-    await sendSupportTicketEmails({
-      ticketRef: ref,
-      requesterName: session.fullName,
-      requesterEmail: session.email,
-      category: String(body.category || 'general'),
-      priority: String(body.priority || 'normal'),
-      subject,
-      message,
-    });
+    const created = await runWithSessionTicketScope(session, (tx) =>
+      createBusinessSupportTicket(tx, session, {
+        subject: String(body.subject || ''),
+        message: String(body.message || ''),
+        category: body.category ? String(body.category) : undefined,
+        priority: body.priority ? String(body.priority) : undefined,
+        severity: body.severity ? String(body.severity) : undefined,
+        branchId: body.branchId ? String(body.branchId) : null,
+        clientTxId: body.clientTxId ? String(body.clientTxId) : null,
+        files: uploadedFiles,
+      })
+    );
 
-    return NextResponse.json({ ok: true, id, ticketRef: ref }, { status: 201 });
+    if (!created.idempotentReplay) {
+      await sendSupportTicketEmails({
+        ticketRef: created.ticketRef,
+        requesterName: session.fullName,
+        requesterEmail: session.email,
+        category: created.category,
+        priority: created.priority,
+        subject: String(body.subject || '').trim(),
+        message: String(body.message || '').trim(),
+      });
+    }
+
+    return NextResponse.json(created, { status: created.idempotentReplay ? 200 : 201 });
   } catch (err) {
     return handleApiError(err);
   }

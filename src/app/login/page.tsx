@@ -6,6 +6,7 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { Lock, Mail } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
 import { PasswordInput } from '@/components/ui/PasswordInput';
+import { PlatformMfaGate, type PlatformMfaPromptState } from '@/components/platform/PlatformMfaGate';
 import { recordFreshLoginActivity } from '@/lib/auth/inactivity-session';
 
 function safeInternalNextPath(raw: string | null): string | null {
@@ -31,6 +32,7 @@ function LoginForm() {
   const [error, setError] = useState('');
   const [unverifiedEmail, setUnverifiedEmail] = useState('');
   const [resendingOtp, setResendingOtp] = useState(false);
+  const [mfaPrompt, setMfaPrompt] = useState<PlatformMfaPromptState | null>(null);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -59,6 +61,22 @@ function LoginForm() {
           setUnverifiedEmail(String(data.email));
         }
         setError(data.error || 'Sign in failed');
+        return;
+      }
+      if (data.requiresMfaEnrollment && data.enrollmentToken) {
+        setMfaPrompt({
+          mode: 'enroll',
+          enrollmentToken: String(data.enrollmentToken),
+          email: cleanEmail,
+        });
+        return;
+      }
+      if (data.requiresMfa && data.challengeToken) {
+        setMfaPrompt({
+          mode: 'challenge',
+          challengeToken: String(data.challengeToken),
+          email: cleanEmail,
+        });
         return;
       }
       recordFreshLoginActivity(data.user?.id ? String(data.user.id) : null);
@@ -134,6 +152,25 @@ function LoginForm() {
           </div>
         )}
 
+        {mfaPrompt ? (
+          <PlatformMfaGate
+            prompt={mfaPrompt}
+            onBackToLogin={() => {
+              setMfaPrompt(null);
+              setPassword('');
+              setError('');
+            }}
+            onSwitchPrompt={setMfaPrompt}
+            onSuccess={(payload) => {
+              recordFreshLoginActivity(payload.userId || null);
+              if (payload.requiresPasswordChange || payload.redirectTo === '/change-password') {
+                router.push('/change-password');
+                return;
+              }
+              router.push(nextUrl || payload.redirectTo || '/super-admin');
+            }}
+          />
+        ) : (
         <form onSubmit={handleSubmit} className="space-y-4 text-sm">
           <div>
             <div className="flex justify-between items-center mb-1">
@@ -194,6 +231,7 @@ function LoginForm() {
             {loading ? 'Signing in...' : 'Sign In'}
           </button>
         </form>
+        )}
 
         <div className="pt-4 border-t border-[var(--border-subtle)] flex flex-col gap-2 text-xs text-[var(--text-secondary)]">
           <div className="flex justify-between">

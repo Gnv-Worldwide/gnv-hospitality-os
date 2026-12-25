@@ -1,10 +1,11 @@
 import type { DbClient } from '@/lib/db/client';
-import { newId, nowIso } from '@/lib/db/client';
+import { newId, nowIso, withTenantTransaction } from '@/lib/db/client';
 import { createNotification } from '@/lib/domain/audit';
 import { getPublicBrandBaseUrl } from '@/lib/brand/assets';
 import { getBrandContactConfig } from '@/lib/config/brand-contact';
 import { sendTransactionalEmail } from '@/lib/email/mailer';
 import { renderBrandedPlatformEmail } from '@/lib/email/templates';
+import { DomainError } from '@/lib/utils/format';
 
 export type SubscriptionMilestone =
   | 'registration'
@@ -113,64 +114,131 @@ export interface DeferredSubscriptionNotice {
   targetPhone: string;
 }
 
-export async function deliverDeferredSubscriptionNotice(
-  db: DbClient,
-  notice: DeferredSubscriptionNotice
-): Promise<void> {
+export async function persistDeferredSubscriptionNotificationLogs(
+  tx: DbClient,
+  notice: DeferredSubscriptionNotice,
+  outcomes: {
+    emailRes?: { status: string; ref: string } | null;
+    waRes?: { status: string; ref: string } | null;
+  }
+): Promise<{ emailRecorded: boolean; whatsappRecorded: boolean }> {
+  const businessId = String(notice.businessId || '').trim();
+  if (!businessId) {
+    throw new DomainError('Business context is required to persist subscription notifications.', 400, 'TENANT_REQUIRED');
+  }
+
+  const bizRow = (await tx.prepare(`SELECT id FROM businesses WHERE id = ? LIMIT 1`).get(businessId)) as
+    | { id: string }
+    | undefined;
+  if (!bizRow) {
+    throw new DomainError('Target business does not exist or is inaccessible in current tenant context.', 404, 'BUSINESS_NOT_FOUND');
+  }
+
+  if (notice.subscriptionId) {
+    const subRow = (await tx
+      .prepare(`SELECT id, business_id FROM subscriptions WHERE id = ? LIMIT 1`)
+      .get(notice.subscriptionId)) as { id: string; business_id: string } | undefined;
+    if (!subRow || String(subRow.business_id) !== businessId) {
+      throw new DomainError('Subscription does not belong to target business.', 403, 'FORBIDDEN_TENANT_NOTIFICATION');
+    }
+  }
+
   const now = nowIso();
+  let emailRecorded = false;
+  let whatsappRecorded = false;
+
+  if (notice.targetEmail && outcomes.emailRes) {
+    await tx
+      .prepare(
+        `INSERT INTO subscription_notifications
+         (id, business_id, subscription_id, milestone, channel, recipient, subject, body, delivery_status, external_ref, created_at)
+         VALUES (?, ?, ?, ?, 'email', ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        newId('snt'),
+        businessId,
+        notice.subscriptionId,
+        notice.milestone,
+        notice.targetEmail,
+        notice.title,
+        notice.message,
+        outcomes.emailRes.status,
+        outcomes.emailRes.ref,
+        now
+      );
+    emailRecorded = true;
+  }
+
+  if (notice.targetPhone && outcomes.waRes) {
+    await tx
+      .prepare(
+        `INSERT INTO subscription_notifications
+         (id, business_id, subscription_id, milestone, channel, recipient, subject, body, delivery_status, external_ref, created_at)
+         VALUES (?, ?, ?, ?, 'whatsapp', ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        newId('snt'),
+        businessId,
+        notice.subscriptionId,
+        notice.milestone,
+        notice.targetPhone,
+        notice.title,
+        notice.message,
+        outcomes.waRes.status,
+        outcomes.waRes.ref,
+        now
+      );
+    whatsappRecorded = true;
+  }
+
+  return { emailRecorded, whatsappRecorded };
+}
+
+export async function deliverDeferredSubscriptionNotice(
+  _db: DbClient,
+  notice: DeferredSubscriptionNotice,
+  options?: { throwOnError?: boolean }
+): Promise<{ emailRecorded: boolean; whatsappRecorded: boolean }> {
+  const businessId = String(notice.businessId || '').trim();
+  if (!businessId) {
+    if (options?.throwOnError) {
+      throw new DomainError('Business context is required to deliver deferred notification.', 400, 'TENANT_REQUIRED');
+    }
+    return { emailRecorded: false, whatsappRecorded: false };
+  }
+
+  let emailRes: { status: string; ref: string } | null = null;
+  let waRes: { status: string; ref: string } | null = null;
+
+  // Dispatch external email & WhatsApp outside DB locks; mailer logs inside its own tenant transaction when DB is omitted
   if (notice.targetEmail) {
     try {
-      const emailRes = await sendOptionalEmail(notice.targetEmail, notice.title, notice.message, undefined, {
-        businessId: notice.businessId,
+      emailRes = await sendOptionalEmail(notice.targetEmail, notice.title, notice.message, undefined, {
+        businessId,
         subscriptionId: notice.subscriptionId,
-        db,
       });
-      await db
-        .prepare(
-          `INSERT INTO subscription_notifications
-           (id, business_id, subscription_id, milestone, channel, recipient, subject, body, delivery_status, external_ref, created_at)
-           VALUES (?, ?, ?, ?, 'email', ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          newId('snt'),
-          notice.businessId,
-          notice.subscriptionId,
-          notice.milestone,
-          notice.targetEmail,
-          notice.title,
-          notice.message,
-          emailRes.status,
-          emailRes.ref,
-          now
-        );
     } catch (err) {
-      console.error('[Deferred Subscription Email Error]', err);
+      console.error('[Deferred Subscription Email Send Error]', err);
+      emailRes = { status: 'failed', ref: '' };
     }
   }
   if (notice.targetPhone) {
     try {
-      const waRes = await sendOptionalWhatsApp(notice.targetPhone, `${notice.title}: ${notice.message}`);
-      await db
-        .prepare(
-          `INSERT INTO subscription_notifications
-           (id, business_id, subscription_id, milestone, channel, recipient, subject, body, delivery_status, external_ref, created_at)
-           VALUES (?, ?, ?, ?, 'whatsapp', ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          newId('snt'),
-          notice.businessId,
-          notice.subscriptionId,
-          notice.milestone,
-          notice.targetPhone,
-          notice.title,
-          notice.message,
-          waRes.status,
-          waRes.ref,
-          now
-        );
+      waRes = await sendOptionalWhatsApp(notice.targetPhone, `${notice.title}: ${notice.message}`);
     } catch (err) {
-      console.error('[Deferred Subscription WhatsApp Error]', err);
+      console.error('[Deferred Subscription WhatsApp Send Error]', err);
+      waRes = { status: 'failed', ref: '' };
     }
+  }
+
+  try {
+    return await withTenantTransaction(businessId, (tx) =>
+      persistDeferredSubscriptionNotificationLogs(tx, notice, { emailRes, waRes })
+    );
+  } catch (err) {
+    console.error('[Deferred Subscription Notification Persist Error]', err);
+    if (options?.throwOnError) throw err;
+    return { emailRecorded: false, whatsappRecorded: false };
   }
 }
 

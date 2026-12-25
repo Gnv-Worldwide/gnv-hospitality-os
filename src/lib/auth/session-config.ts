@@ -9,6 +9,8 @@ export const DEFAULT_SESSION_INACTIVITY_TIMEOUT_MS = DEFAULT_SESSION_INACTIVITY_
 export const DEFAULT_SESSION_WARNING_BEFORE_LOGOUT_SECONDS = 60; // 60 seconds warning before logout
 export const DEFAULT_SESSION_WARNING_BEFORE_LOGOUT_MS =
   DEFAULT_SESSION_WARNING_BEFORE_LOGOUT_SECONDS * 1000;
+export const PLATFORM_SESSION_IDLE_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes idle limit for GNV platform staff
+export const PLATFORM_SESSION_ABSOLUTE_TTL_MS = 8 * 3600 * 1000; // 8-hour hard re-auth cap for platform admins
 export const SESSION_REFRESH_THROTTLE_MS = 30_000; // Max 1 server refresh call every 30s of active usage
 export const SESSION_COOKIE_MAX_AGE_SECONDS = 72 * 3600; // Long transport cookie TTL; idle enforcement is sliding
 
@@ -63,12 +65,17 @@ export interface ClientSessionPolicy {
  */
 export function resolveAuthorizedPortalPath(user: {
   portalType?: string | null;
+  platformRole?: string | null;
   role?: string | null;
   riderId?: string | null;
   mustChangePassword?: boolean | number | null;
 }): string {
   if (Boolean(user.mustChangePassword)) return '/change-password';
-  if (user.portalType === 'platform_admin') return '/super-admin';
+  if (user.portalType === 'platform_admin') {
+    if (user.platformRole === 'root_admin') return '/root-control';
+    if (user.platformRole && user.platformRole !== 'super_admin') return '/gnv-staff';
+    return '/super-admin';
+  }
   if (user.role === 'rider' || user.riderId) return '/rider';
   if (user.portalType === 'ceo' && user.role === 'ceo') return '/ceo';
   if (

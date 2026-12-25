@@ -8,6 +8,7 @@ const TEST_DB_PATH = path.join(os.tmpdir(), `gnv-phase-b-${Date.now()}.db`);
 process.env.HOSPITALITY_DB_PATH = TEST_DB_PATH;
 
 import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { loginPlatformAdminWithMfaInTest } from './helpers/platform-mfa';
 import { closeDbForTest, getDb, newId } from '@/lib/db/client';
 import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
 import { listSubscriptionPlans } from '@/lib/saas/plans';
@@ -61,14 +62,12 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
     const db = await getDb();
     await ensureGnvPlatformBaseline(db);
 
-    const saLogin = await loginRoute(
-      makeJsonReq('http://localhost/api/auth/login', 'POST', {
-        email: 'superadmin@gnvworldwide.com',
-        password: 'GnvSuperAdmin2027!',
-      })
+    const saLogin = await loginPlatformAdminWithMfaInTest(
+      'superadmin@gnvworldwide.com',
+      'GnvSuperAdmin2027!'
     );
     expect(saLogin.status).toBe(200);
-    superAdminCookie = saLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    superAdminCookie = saLogin.cookie;
 
     // Register main Enterprise test business (max_branches = 5, max_staff = 30)
     const regRes = await registerBusinessRoute(

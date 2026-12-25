@@ -112,6 +112,9 @@ export async function POST(req: NextRequest) {
 
       if (userRow?.business_id) {
         const bizId = String(userRow.business_id);
+        if (tx.dialect === 'postgres') {
+          await tx.prepare(`SELECT set_config('app.current_business_id', ?, true)`).get(bizId);
+        }
         await tx
           .prepare(`UPDATE businesses SET registration_stage = 'completed', updated_at = ? WHERE id = ?`)
           .run(now, bizId);

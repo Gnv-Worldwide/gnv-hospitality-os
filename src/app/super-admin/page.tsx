@@ -38,11 +38,16 @@ const HorizontalBarChart = dynamic(() => import('@/components/ui/Charts').then((
 const EmailCommunicationCentre = dynamic(() => import('@/components/super-admin/EmailCommunicationCentre').then((m) => m.EmailCommunicationCentre), { loading: () => <PanelSkeleton /> });
 const ExternalRiderPoolPanel = dynamic(() => import('@/components/super-admin/ExternalRiderPoolPanel').then((m) => m.ExternalRiderPoolPanel), { loading: () => <PanelSkeleton /> });
 const EnterpriseGovernancePanel = dynamic(() => import('@/components/super-admin/EnterpriseGovernancePanel').then((m) => m.EnterpriseGovernancePanel), { loading: () => <PanelSkeleton /> });
+const PlatformWorkforcePanel = dynamic(() => import('@/components/platform/PlatformWorkforcePanel').then((m) => m.PlatformWorkforcePanel), { loading: () => <PanelSkeleton /> });
+const PlatformTicketWorkspace = dynamic(() => import('@/components/platform/PlatformGovernanceSubpanels').then((m) => m.PlatformTicketWorkspace), { loading: () => <PanelSkeleton /> });
+const PlatformEscalationsAndGovernancePanel = dynamic(() => import('@/components/platform/PlatformGovernanceSubpanels').then((m) => m.PlatformEscalationsAndGovernancePanel), { loading: () => <PanelSkeleton /> });
+const PlatformAuditSecurityAndAccountPanel = dynamic(() => import('@/components/platform/PlatformGovernanceSubpanels').then((m) => m.PlatformAuditSecurityAndAccountPanel), { loading: () => <PanelSkeleton /> });
 
 export default function GnvSuperAdminPage() {
   const router = useRouter();
   const [activeTab, setActiveTab] = useState('overview');
   const [data, setData] = useState<Record<string, unknown> | null>(null);
+  const [govWorkspace, setGovWorkspace] = useState<Record<string, unknown> | null>(null);
   const [adminUser, setAdminUser] = useState<{ fullName: string; platformRole?: string } | null>(null);
   const [filters, setFilters] = useState({ search: '', plan: '', status: '', paymentMethod: '', dateFrom: '', dateTo: '' });
   const [selectedBizId, setSelectedBizId] = useState<string | null>(null);
@@ -141,8 +146,19 @@ export default function GnvSuperAdminPage() {
       router.replace('/change-password');
       return;
     }
-    if (authCheck.user.portalType !== 'platform_admin') {
-      router.push(resolveAuthorizedPortalPath(authCheck.user));
+    if (authCheck.user.portalType !== 'platform_admin' || !authCheck.user.mfaVerifiedAt) {
+      router.push(
+        authCheck.user.portalType === 'platform_admin'
+          ? '/login?next=/super-admin&mfa=required'
+          : resolveAuthorizedPortalPath(authCheck.user)
+      );
+      return;
+    }
+    if (
+      authCheck.user.platformRole !== 'root_admin' &&
+      authCheck.user.platformRole !== 'super_admin'
+    ) {
+      router.replace('/gnv-staff');
       return;
     }
     setAdminUser({
@@ -158,7 +174,13 @@ export default function GnvSuperAdminPage() {
     if (filters.dateFrom) qs.set('dateFrom', filters.dateFrom);
     if (filters.dateTo) qs.set('dateTo', filters.dateTo);
 
-    const res = await fetch(`/api/super-admin/overview?${qs.toString()}`);
+    const [res, govRes] = await Promise.all([
+      fetch(`/api/super-admin/overview?${qs.toString()}`),
+      fetch('/api/root-control/overview', { cache: 'no-store' }),
+    ]);
+    if (govRes.ok) {
+      setGovWorkspace(await govRes.json());
+    }
     if (res.ok) {
       const json = await res.json();
       setData(json);
@@ -412,15 +434,52 @@ export default function GnvSuperAdminPage() {
   const navItems: NavItem[] = [
     { id: 'overview', label: 'Overview & Revenue', icon: <BarChart3 className="w-4 h-4" /> },
     { id: 'businesses', label: 'Hospitality Businesses', icon: <Building2 className="w-4 h-4" />, badge: kpis.totalBusinesses },
+    {
+      id: 'team-workforce',
+      label: 'Specialist Team & Staff',
+      icon: <ShieldCheck className="w-4 h-4" />,
+      badge: ((govWorkspace?.staff as unknown[]) || []).length || undefined,
+    },
+    {
+      id: 'team-escalations',
+      label: 'Ticket Queue & Escalations',
+      icon: <LifeBuoy className="w-4 h-4" />,
+      badge: ((govWorkspace?.tickets as unknown[]) || []).length || undefined,
+    },
     { id: 'emails', label: 'Email Communication Centre', icon: <Mail className="w-4 h-4" /> },
     { id: 'transfers', label: 'Payments & Transfers', icon: <CreditCard className="w-4 h-4" />, badge: kpis.pendingTransfersCount },
     { id: 'plans', label: 'Plans & Promo Offers', icon: <Layers className="w-4 h-4" /> },
     { id: 'licences', label: 'GNV Licences', icon: <Award className="w-4 h-4" /> },
     { id: 'rider-pool', label: 'External Rider Pool', icon: <Bike className="w-4 h-4" /> },
-    { id: 'enterprise-gov', label: 'Support, KB & Marketplace', icon: <LifeBuoy className="w-4 h-4" /> },
+    { id: 'enterprise-gov', label: 'KB & Marketplace Controls', icon: <FileText className="w-4 h-4" /> },
     { id: 'catalogue', label: 'Catalogue & QR Domain', icon: <UtensilsCrossed className="w-4 h-4" /> },
     { id: 'settings', label: 'GNV Settings & Audit', icon: <Settings className="w-4 h-4" /> },
+    { id: 'my-account', label: 'My Account & Devices', icon: <ShieldAlert className="w-4 h-4" /> },
   ];
+
+  const saAuthority = (govWorkspace?.authority || null) as {
+    userId: string;
+    fullName: string;
+    email: string;
+    roleSlug: string;
+    roleName: string;
+    hierarchyLevel: number;
+    department: string;
+    jobTitle: string;
+    permissions: string[];
+    isRootAdmin: boolean;
+    isSuperAdmin: boolean;
+  } | null;
+
+  const notifyGov = (text: string, isErr = false) => {
+    if (isErr) {
+      setErr(text);
+      setMsg('');
+    } else {
+      setMsg(text);
+      setErr('');
+    }
+  };
 
   return (
     <PortalShell
@@ -1473,6 +1532,68 @@ export default function GnvSuperAdminPage() {
 
         {/* SUPPORT, KNOWLEDGE BASE & MARKETPLACE GOVERNANCE */}
         {activeTab === 'enterprise-gov' && <EnterpriseGovernancePanel />}
+
+        {/* SUPER ADMIN TEAM WORKFORCE & SPECIALIST RECRUITMENT */}
+        {activeTab === 'team-workforce' && saAuthority && govWorkspace && (
+          <PlatformWorkforcePanel
+            callerAuthority={saAuthority}
+            staff={(govWorkspace.staff as Array<Record<string, unknown>>) || []}
+            roles={(govWorkspace.roles as Array<Record<string, unknown>>) || []}
+            invitations={(govWorkspace.invitations as Array<Record<string, unknown>>) || []}
+            transfers={(govWorkspace.transfers as Array<Record<string, unknown>>) || []}
+            onRefresh={loadAll}
+            onNotify={notifyGov}
+          />
+        )}
+
+        {/* SUPER ADMIN TICKET QUEUE, ASSIGNMENT & ESCALATION TO ROOT ADMIN */}
+        {activeTab === 'team-escalations' && saAuthority && govWorkspace && (
+          <div className="space-y-6">
+            <PlatformTicketWorkspace
+              callerAuthority={saAuthority}
+              tickets={(govWorkspace.tickets as Array<Record<string, unknown>>) || []}
+              staff={(govWorkspace.staff as Array<Record<string, unknown>>) || []}
+              teamWorkloads={
+                (govWorkspace.teamWorkloads as Array<{
+                  userId: string;
+                  fullName: string;
+                  roleSlug: string;
+                  openCount: number;
+                  escalatedCount: number;
+                  breachedCount: number;
+                }>) || []
+              }
+              onRefresh={loadAll}
+              onNotify={notifyGov}
+            />
+            <PlatformEscalationsAndGovernancePanel
+              callerAuthority={saAuthority}
+              escalations={(govWorkspace.escalations as Array<Record<string, unknown>>) || []}
+              businesses={(govWorkspace.businesses as Array<Record<string, unknown>>) || businesses}
+              riskAssessments={(govWorkspace.riskAssessments as Array<Record<string, unknown>>) || []}
+              restrictions={(govWorkspace.restrictions as Array<Record<string, unknown>>) || []}
+              deletionRequests={(govWorkspace.deletionRequests as Array<Record<string, unknown>>) || []}
+              slaPolicies={(govWorkspace.slaPolicies as Array<Record<string, unknown>>) || []}
+              onRefresh={loadAll}
+              onNotify={notifyGov}
+            />
+          </div>
+        )}
+
+        {/* ACCOUNT & DEVICE SESSIONS */}
+        {activeTab === 'my-account' && saAuthority && govWorkspace && (
+          <PlatformAuditSecurityAndAccountPanel
+            mode="account"
+            callerAuthority={saAuthority}
+            notifications={(govWorkspace.notifications as Array<Record<string, unknown>>) || []}
+            auditLogs={(govWorkspace.auditLogs as Array<Record<string, unknown>>) || []}
+            securityLogs={(govWorkspace.securityLogs as Array<Record<string, unknown>>) || []}
+            activeSessions={(govWorkspace.activeSessions as Array<Record<string, unknown>>) || []}
+            platformSettings={null}
+            onRefresh={loadAll}
+            onNotify={notifyGov}
+          />
+        )}
       </div>
     </PortalShell>
   );

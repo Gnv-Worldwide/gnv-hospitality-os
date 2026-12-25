@@ -12,6 +12,7 @@ process.env.AUTH_SECRET = 'test_auth_secret_delegated_workforce_987654321';
 
 import { PERMISSIONS, RECRUITMENT_PERMISSION_CONTROLS } from '@/lib/auth/permissions';
 import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { loginPlatformAdminWithMfaInTest } from './helpers/platform-mfa';
 import { resolveAuthorizedPortalPath } from '@/lib/auth/session-config';
 import { closeDbForTest, getDb, newId } from '@/lib/db/client';
 import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
@@ -101,7 +102,7 @@ describe('Delegated Workforce Recruitment & Mandatory First-Login Password Activ
       if (evt.purpose === 'reset_password' && evt.code) lastResetOtp = evt.code;
     });
 
-    const sa = await loginAs('superadmin@gnvworldwide.com', 'GnvSuperAdmin2027!');
+    const sa = await loginPlatformAdminWithMfaInTest('superadmin@gnvworldwide.com', 'GnvSuperAdmin2027!');
     expect(sa.status).toBe(200);
     superAdminCookie = sa.cookie;
 

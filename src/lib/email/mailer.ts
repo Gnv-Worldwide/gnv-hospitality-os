@@ -328,34 +328,41 @@ export async function recordTransactionalEmailDeliveryLog(params: {
     const category = params.context?.category || 'general';
     const idempotencyKey = params.context?.idempotencyKey || `tx-${logId}`;
 
-    await db
-      .prepare(
-        `INSERT INTO email_delivery_logs
-         (id, campaign_id, business_id, contact_id, subscription_id, reminder_interval_key, idempotency_key,
-          category, recipient_email, recipient_name, subject, body_html, status, provider, provider_message_id,
-          failure_reason, sent_by_name, accepted_at, failed_at, created_at, updated_at)
-         VALUES (?, NULL, ?, NULL, ?, '', ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (idempotency_key) DO NOTHING`
-      )
-      .run(
-        logId,
-        params.context?.businessId ?? null,
-        params.context?.subscriptionId ?? null,
-        idempotencyKey,
-        category,
-        params.to.trim().toLowerCase(),
-        params.context?.recipientName || '',
-        params.subject.slice(0, 240),
-        status,
-        params.result.channel,
-        params.result.messageId || '',
-        params.result.error ? params.result.error.slice(0, 400) : '',
-        params.context?.actorName || 'HOSPITALITY OS System',
-        status === 'accepted' ? now : null,
-        status === 'failed' ? now : null,
-        now,
-        now
-      );
+    const runInsert = async (exec: typeof db) =>
+      exec
+        .prepare(
+          `INSERT INTO email_delivery_logs
+           (id, campaign_id, business_id, contact_id, subscription_id, reminder_interval_key, idempotency_key,
+            category, recipient_email, recipient_name, subject, body_html, status, provider, provider_message_id,
+            failure_reason, sent_by_name, accepted_at, failed_at, created_at, updated_at)
+           VALUES (?, NULL, ?, NULL, ?, '', ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (idempotency_key) DO NOTHING`
+        )
+        .run(
+          logId,
+          params.context?.businessId ?? null,
+          params.context?.subscriptionId ?? null,
+          idempotencyKey,
+          category,
+          params.to.trim().toLowerCase(),
+          params.context?.recipientName || '',
+          params.subject.slice(0, 240),
+          status,
+          params.result.channel,
+          params.result.messageId || '',
+          params.result.error ? params.result.error.slice(0, 400) : '',
+          params.context?.actorName || 'HOSPITALITY OS System',
+          status === 'accepted' ? now : null,
+          status === 'failed' ? now : null,
+          now,
+          now
+        );
+
+    if (!params.context?.db && params.context?.businessId && db.dialect === 'postgres') {
+      await dbMod.withTenantTransaction(params.context.businessId, runInsert);
+    } else {
+      await runInsert(db);
+    }
   } catch {
     // Non-blocking audit logging: never fail caller flows if log insertion cannot execute (e.g., transient pool pressure or unit mocks).
   }

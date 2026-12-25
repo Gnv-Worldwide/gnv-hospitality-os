@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, nowIso, withTenantTransaction } from '@/lib/db/client';
+import { getDb, nowIso, withPlatformAdminTransaction, withTenantTransaction } from '@/lib/db/client';
 import {
   hashPasswordAsync,
   MAX_VERIFY_PASSWORD_LENGTH,
   validateNewPasswordPolicy,
+  validatePrivilegedPasswordPolicy,
   verifyPasswordAsync,
 } from '@/lib/auth/crypto';
 import { notifyCeoWorkforceEvent } from '@/lib/auth/employee-authority';
@@ -68,6 +69,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (session.portalType === 'platform_admin') {
+      const privCheck = validatePrivilegedPasswordPolicy(newPasswordRaw);
+      if (!privCheck.valid) {
+        return NextResponse.json({ error: privCheck.error, code: 'WEAK_PASSWORD' }, { status: 400 });
+      }
+    }
+
     const db = await getDb();
     const userRow = (await db
       .prepare(`SELECT id, password_hash, must_change_password, is_active FROM users WHERE id = ? LIMIT 1`)
@@ -115,6 +123,9 @@ export async function POST(req: NextRequest) {
       userId: session.userId,
       businessId: session.businessId,
       branchId: session.branchId,
+      portalType: session.portalType,
+      mfaVerifiedAt: session.mfaVerifiedAt ?? null,
+      portalScope: session.portalScope,
       deviceInfo: req.headers.get('user-agent') || '',
       ipAddress: ip,
     });
@@ -156,6 +167,23 @@ export async function POST(req: NextRequest) {
           });
         }
       });
+    } else if (session.portalType === 'platform_admin') {
+      const writePlatformAudit = async (exec: typeof db) =>
+        recordAuditLog(exec, {
+          businessId: null,
+          actorUserId: session.userId,
+          actorName: session.fullName,
+          action: wasFirstLogin ? 'employee_password_activated' : 'user_password_changed',
+          entityType: 'user',
+          entityId: session.userId,
+          ipAddress: ip,
+          newValue: { firstLoginActivation: wasFirstLogin },
+        });
+      if (db.dialect === 'postgres') {
+        await withPlatformAdminTransaction(session.userId, writePlatformAudit);
+      } else {
+        await writePlatformAudit(db);
+      }
     } else {
       await recordAuditLog(db, {
         businessId: null,
@@ -171,6 +199,7 @@ export async function POST(req: NextRequest) {
 
     const redirectTo = resolveAuthorizedPortalPath({
       portalType: session.portalType,
+      platformRole: session.platformRole,
       role: session.role,
       riderId: session.riderId,
       mustChangePassword: false,

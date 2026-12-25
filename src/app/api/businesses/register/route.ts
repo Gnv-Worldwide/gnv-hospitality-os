@@ -276,6 +276,9 @@ export async function POST(req: NextRequest) {
             | undefined;
 
           if (existingEmp) {
+            if (tx.dialect === 'postgres') {
+              await tx.prepare(`SELECT set_config('app.current_business_id', ?, true)`).get(existingEmp.biz_id);
+            }
             const existingSub = (await tx
               .prepare(`SELECT id, status, is_trial, plan_name, annual_price, currency FROM subscriptions WHERE business_id = ? ORDER BY created_at DESC LIMIT 1`)
               .get(existingEmp.biz_id)) as
@@ -409,6 +412,10 @@ export async function POST(req: NextRequest) {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(businessId, slug, businessName, category, currency, taxRate, serviceChargeRate, defaultClosingTime, timezone, targetStage);
+
+      if (tx.dialect === 'postgres') {
+        await tx.prepare(`SELECT set_config('app.current_business_id', ?, true)`).get(businessId);
+      }
 
       await tx
         .prepare(

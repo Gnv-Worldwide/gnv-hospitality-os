@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { DbClient } from '@/lib/db/client';
-import { newId, nowIso, withTransaction } from '@/lib/db/client';
+import { newId, nowIso, withTenantTransaction, withTransaction } from '@/lib/db/client';
 import { AuthError } from '@/lib/auth/errors';
 import { decryptSecret, encryptSecret, maskSecret } from '@/lib/auth/crypto';
 import { recordAuditLog } from '@/lib/domain/audit';
@@ -1523,11 +1523,18 @@ export async function activateOrRenewSubscriptionFromVerifiedPayment(
       );
   }
 
-  // Ensure business itself is active and record trial->paid conversion if upgrading from a trial
+  // Preserve any intentional Root/Admin lock, suspension, deactivation, or archival — billing payments must never auto-reactivate them
   await tx
     .prepare(
       `UPDATE businesses
-       SET status = 'active', suspension_reason = '',
+       SET status = CASE
+             WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('suspended', 'deactivated', 'archived') THEN 'active'
+             ELSE status
+           END,
+           suspension_reason = CASE
+             WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('suspended', 'deactivated', 'archived') THEN ''
+             ELSE suspension_reason
+           END,
            trial_converted_at = CASE WHEN ? = 1 THEN COALESCE(trial_converted_at, ?) ELSE trial_converted_at END,
            updated_at = ?
        WHERE id = ?`
@@ -1833,27 +1840,29 @@ export async function verifyGnvSubscriptionGatewayPayment(
     }
 
     const mappedStatus = result.status === 'refunded' ? 'refunded' : 'failed';
-    await db
-      .prepare(`UPDATE subscription_payments SET status = ?, rejection_reason = ? WHERE id = ?`)
-      .run(mappedStatus, `${result.status.toUpperCase()}: ${result.message}`, String(payment.id));
-    await db
-      .prepare(`UPDATE subscription_invoices SET status = 'failed' WHERE id = ? AND status = 'unpaid'`)
-      .run(String(payment.invoice_id));
+    await withTenantTransaction(params.businessId, async (tx) => {
+      await tx
+        .prepare(`UPDATE subscription_payments SET status = ?, rejection_reason = ? WHERE id = ?`)
+        .run(mappedStatus, `${result.status.toUpperCase()}: ${result.message}`, String(payment.id));
+      await tx
+        .prepare(`UPDATE subscription_invoices SET status = 'failed' WHERE id = ? AND status = 'unpaid'`)
+        .run(String(payment.invoice_id));
 
-    await dispatchSubscriptionNotification(db, {
-      businessId: params.businessId,
-      subscriptionId: payment.subscription_id ? String(payment.subscription_id) : null,
-      milestone: 'payment_failed',
-      title: `GNV Subscription Payment ${result.status === 'abandoned' ? 'Abandoned' : 'Failed'}`,
-      message: `${result.message} (Ref: ${params.paymentRef}). Please retry or pay via Bank Transfer.`,
-      notifyPlatformAdmins: true,
+      await dispatchSubscriptionNotification(tx, {
+        businessId: params.businessId,
+        subscriptionId: payment.subscription_id ? String(payment.subscription_id) : null,
+        milestone: 'payment_failed',
+        title: `GNV Subscription Payment ${result.status === 'abandoned' ? 'Abandoned' : 'Failed'}`,
+        message: `${result.message} (Ref: ${params.paymentRef}). Please retry or pay via Bank Transfer.`,
+        notifyPlatformAdmins: true,
+      });
     });
 
     return { verified: false, status: result.status, message: result.message };
   }
 
   const eventKey = `platform_subscription:${provider}:${params.paymentRef}`;
-  const activated = await withTransaction(async (tx) => {
+  const activated = await withTenantTransaction(params.businessId, async (tx) => {
     const existingEvent = await tx
       .prepare(`SELECT id FROM payment_webhook_events WHERE event_key = ?`)
       .get(eventKey);
@@ -1913,7 +1922,7 @@ export async function submitGnvBankTransfer(
   const paymentRef = generateRef('GNV-TRF');
   const nowStr = nowIso();
 
-  const deferredNotice = await withTransaction(async (tx) => {
+  const deferredNotice = await withTenantTransaction(params.businessId, async (tx) => {
     await tx
       .prepare(
         `INSERT INTO subscription_payments
@@ -2369,6 +2378,24 @@ export async function assertSubscriptionAccess(
     allowDuringRestricted?: boolean;
   }
 ) {
+  const bizRow = (await db
+    .prepare(`SELECT status, admin_status_locked, admin_status_reason, suspension_reason FROM businesses WHERE id = ?`)
+    .get(businessId)) as
+    | { status?: string; admin_status_locked?: number; admin_status_reason?: string; suspension_reason?: string }
+    | undefined;
+  if (!bizRow) {
+    throw new AuthError('Business not found', 404, 'BUSINESS_NOT_FOUND');
+  }
+  const bizStatus = String(bizRow.status || 'active');
+  if (['suspended', 'deactivated', 'archived'].includes(bizStatus) && !options?.allowDuringRestricted) {
+    const why = String(bizRow.admin_status_reason || bizRow.suspension_reason || '').trim();
+    throw new AuthError(
+      `Business account is currently ${bizStatus}${why ? `: ${why}` : ''}. Contact GNV Support.`,
+      403,
+      'BUSINESS_ACCOUNT_RESTRICTED'
+    );
+  }
+
   const sub = await ensureBusinessSubscriptionInitialized(db, businessId);
   let status = String(sub.status) as SubscriptionStatus;
   const isTrialSub = Number(sub.is_trial || 0) === 1;

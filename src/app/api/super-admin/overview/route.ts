@@ -1,13 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
-import { requirePlatformAdminSession, requireSession } from '@/lib/auth/session';
+import { getDb, withPlatformAdminTransaction } from '@/lib/db/client';
+import { PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
+import { requireSession } from '@/lib/auth/session';
 import { getSuperAdminOverview } from '@/lib/saas/super-admin';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
-    requirePlatformAdminSession(rawSession);
+    const db = await getDb();
+    const { authority } = await requirePlatformPermission(rawSession, PLATFORM_PERMISSIONS.BILLING_VIEW, { db });
 
     const { searchParams } = new URL(req.url);
     const filters = {
@@ -20,8 +22,10 @@ export async function GET(req: NextRequest) {
       includeArchived: searchParams.get('includeArchived') === '1' || searchParams.get('includeArchived') === 'true',
     };
 
-    const db = await getDb();
-    const data = await getSuperAdminOverview(db, filters);
+    const data =
+      db.dialect === 'postgres'
+        ? await withPlatformAdminTransaction(authority.userId, (tx) => getSuperAdminOverview(tx, filters))
+        : await getSuperAdminOverview(db, filters);
 
     if (searchParams.get('format') === 'csv') {
       const lines = [
@@ -50,7 +54,21 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    return NextResponse.json(data);
+    const perms = authority.permissionsSet;
+    const canManageBillingOrSettings =
+      authority.isRootAdmin ||
+      perms.has(PLATFORM_PERMISSIONS.BILLING_MANAGE) ||
+      perms.has(PLATFORM_PERMISSIONS.PLATFORM_SETTINGS_MANAGE);
+    const canViewAudit = authority.isRootAdmin || perms.has(PLATFORM_PERMISSIONS.AUDIT_VIEW);
+    const canViewHealth = authority.isRootAdmin || perms.has(PLATFORM_PERMISSIONS.PLATFORM_HEALTH_VIEW);
+
+    return NextResponse.json({
+      ...data,
+      platformGateways: canManageBillingOrSettings ? data.platformGateways : undefined,
+      platformBank: canManageBillingOrSettings ? data.platformBank : undefined,
+      auditLogs: canViewAudit ? data.auditLogs : [],
+      productionReadiness: canViewHealth ? data.productionReadiness : undefined,
+    });
   } catch (err) {
     return handleApiError(err);
   }

@@ -142,12 +142,30 @@ export function maskSecret(plaintext: string | null | undefined): string {
 }
 
 export const MIN_PASSWORD_LENGTH = 6;
+export const PRIVILEGED_MIN_PASSWORD_LENGTH = 12;
 export const MAX_NEW_PASSWORD_LENGTH = 128;
 export const MAX_VERIFY_PASSWORD_LENGTH = 1024;
 
 export type PasswordValidationResult =
   | { valid: true; password: string }
   | { valid: false; error: string };
+
+/**
+ * Enforces stronger password complexity for Level 1/2/3 internal GNV platform accounts.
+ */
+export function validatePrivilegedPasswordPolicy(rawPassword: unknown): PasswordValidationResult {
+  const base = validateNewPasswordPolicy(rawPassword, PRIVILEGED_MIN_PASSWORD_LENGTH);
+  if (!base.valid) return base;
+  const pw = base.password;
+  if (!/[a-z]/.test(pw) || !/[A-Z]/.test(pw) || !/\d/.test(pw) || !/[^A-Za-z0-9]/.test(pw)) {
+    return {
+      valid: false,
+      error:
+        'Platform administrator passwords must include uppercase, lowercase, a number, and a special character.',
+    };
+  }
+  return { valid: true, password: pw };
+}
 
 /**
  * Validates new passwords consistently across registration, reset, and onboarding flows.

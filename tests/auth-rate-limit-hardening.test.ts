@@ -20,6 +20,7 @@ import {
 } from '@/lib/auth/crypto';
 import { setOtpTestObserver } from '@/lib/auth/otp';
 import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { loginPlatformAdminWithMfaInTest } from './helpers/platform-mfa';
 import {
   getTrustedClientIp,
   pruneExpiredRateLimitBuckets,
@@ -69,14 +70,12 @@ describe('Phase 2 Security Remediation: Authentication, Rate Limiting & Password
     await ensureGnvPlatformBaseline(db);
     setOtpTestObserver((ev) => capturedOtps.push(ev));
 
-    const saLogin = await loginRoute(
-      makeReq('http://localhost/api/auth/login', 'POST', {
-        email: 'superadmin@gnvworldwide.com',
-        password: 'GnvSuperAdmin2027!',
-      })
+    const saLogin = await loginPlatformAdminWithMfaInTest(
+      'superadmin@gnvworldwide.com',
+      'GnvSuperAdmin2027!'
     );
     expect(saLogin.status).toBe(200);
-    superAdminCookie = saLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    superAdminCookie = saLogin.cookie;
 
     const regRes = await registerBusinessRoute(
       makeReq('http://localhost/api/businesses/register', 'POST', {
@@ -757,14 +756,12 @@ describe('Phase 2 Security Remediation: Authentication, Rate Limiting & Password
     expect(badPortal.status).toBe(400);
 
     // Shared /login (omitted portal) preserves normal routing across Super Admin, CEO, and Customer
-    const sharedSa = await loginRoute(
-      makeReq('http://localhost/api/auth/login', 'POST', {
-        email: 'superadmin@gnvworldwide.com',
-        password: 'GnvSuperAdmin2027!',
-      })
+    const sharedSa = await loginPlatformAdminWithMfaInTest(
+      'superadmin@gnvworldwide.com',
+      'GnvSuperAdmin2027!'
     );
     expect(sharedSa.status).toBe(200);
-    expect((await sharedSa.json()).redirectTo).toBe('/super-admin');
+    expect(sharedSa.body.redirectTo).toBe('/super-admin');
 
     const sharedCeo = await loginRoute(
       makeReq('http://localhost/api/auth/login', 'POST', {

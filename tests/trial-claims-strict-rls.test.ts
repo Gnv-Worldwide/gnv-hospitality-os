@@ -20,7 +20,7 @@ import {
 import { getSupabaseStorageRuntimeConfig } from '@/lib/storage/media';
 import { emitBusinessEvent } from '@/lib/events/bus';
 import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
-import { createUserSession } from '@/lib/auth/session';
+import { loginPlatformAdminWithMfaInTest } from './helpers/platform-mfa';
 import {
   activateEligibleSevenDayTrial,
   assessTrialEligibilityForRegistration,
@@ -606,11 +606,13 @@ describe('Phase 5: Strict Trial Claims RLS Policy & Migration 018 Hardening', ()
     expect(paidSubAfter.status).toBe('active');
     expect(paidSubAfter.plan_code).toBe('professional');
 
-    // Super Admin governance can review trial claims cleanly
+    // Super Admin governance can review trial claims cleanly (after mandatory TOTP MFA)
     const sa = (await db
-      .prepare(`SELECT id, full_name FROM users WHERE portal_type = 'platform_admin' LIMIT 1`)
-      .get()) as { id: string; full_name: string };
-    await createUserSession({ userId: sa.id, deviceInfo: 'test', ipAddress: '127.0.0.1' });
+      .prepare(`SELECT id, email, full_name FROM users WHERE portal_type = 'platform_admin' ORDER BY created_at ASC LIMIT 1`)
+      .get()) as { id: string; email: string; full_name: string };
+    const saAuth = await loginPlatformAdminWithMfaInTest(sa.email, 'GnvSuperAdmin2027!');
+    expect(saAuth.status).toBe(200);
+    expect(saAuth.cookie).toBeTruthy();
 
     const ov = await getSuperAdminOverview(db);
     expect(ov.kpis.activeTrials).toBeGreaterThanOrEqual(2);

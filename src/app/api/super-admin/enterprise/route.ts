@@ -1,38 +1,54 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, newId, nowIso } from '@/lib/db/client';
-import { requirePlatformAdminSession, requireSession } from '@/lib/auth/session';
+import { getDb, newId, nowIso, withPlatformAdminTransaction } from '@/lib/db/client';
+import { PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
+import { requireSession } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { executePlatformTicketAction } from '@/lib/domain/platform-governance';
+import { canPlatformCallerAccessTicket } from '@/lib/domain/support';
 import { handleApiError } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
-    requirePlatformAdminSession(rawSession);
     const db = await getDb();
 
-    const [tickets, articles, announcements, businesses] = await Promise.all([
-      db
-        .prepare(
-          `SELECT t.*, b.name AS business_name, u.full_name AS reporter_name, u.email AS reporter_email
-           FROM support_tickets t
-           LEFT JOIN businesses b ON b.id = t.business_id
-           JOIN users u ON u.id = t.user_id
-           ORDER BY t.updated_at DESC LIMIT 100`
-        )
-        .all(),
-      db.prepare(`SELECT * FROM knowledge_base_articles ORDER BY category ASC, title ASC`).all(),
-      db.prepare(`SELECT * FROM platform_announcements ORDER BY created_at DESC LIMIT 40`).all(),
-      db
-        .prepare(
-          `SELECT id, name, slug, category, status, verification_status, is_marketplace_published
-           FROM businesses
-           WHERE COALESCE(status, 'active') != 'archived'
-           ORDER BY created_at DESC LIMIT 100`
-        )
-        .all(),
-    ]);
+    const load = async (exec: typeof db) => {
+      const { authority } = await requirePlatformPermission(rawSession, PLATFORM_PERMISSIONS.SUPPORT_TICKET_VIEW, {
+        db: exec,
+      });
+      const canViewBusinesses = authority.permissionsSet.has(PLATFORM_PERMISSIONS.BUSINESS_VIEW) || authority.isRootAdmin;
 
-    return NextResponse.json({ tickets, articles, announcements, businesses });
+      const [rawTickets, articles, announcements, businesses] = await Promise.all([
+        exec
+          .prepare(
+            `SELECT t.*, b.name AS business_name, u.full_name AS reporter_name, u.email AS reporter_email
+             FROM support_tickets t
+             LEFT JOIN businesses b ON b.id = t.business_id
+             JOIN users u ON u.id = t.user_id
+             ORDER BY t.updated_at DESC LIMIT 100`
+          )
+          .all() as Promise<Array<Record<string, unknown>>>,
+        exec.prepare(`SELECT * FROM knowledge_base_articles ORDER BY category ASC, title ASC`).all(),
+        exec.prepare(`SELECT * FROM platform_announcements ORDER BY created_at DESC LIMIT 40`).all(),
+        canViewBusinesses
+          ? exec
+              .prepare(
+                `SELECT id, name, slug, category, status, verification_status, is_marketplace_published
+                 FROM businesses
+                 WHERE COALESCE(status, 'active') != 'archived'
+                 ORDER BY created_at DESC LIMIT 100`
+              )
+              .all()
+          : Promise.resolve([]),
+      ]);
+
+      const tickets = rawTickets.filter((t) => canPlatformCallerAccessTicket(authority, t));
+      return { tickets, articles, announcements, businesses };
+    };
+
+    const payload =
+      db.dialect === 'postgres' ? await withPlatformAdminTransaction(rawSession.userId, load) : await load(db);
+    return NextResponse.json(payload);
   } catch (err) {
     return handleApiError(err);
   }
@@ -41,9 +57,13 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
-    const admin = requirePlatformAdminSession(rawSession);
-    const body = await req.json();
     const db = await getDb();
+    const { session: admin } = await requirePlatformPermission(
+      rawSession,
+      PLATFORM_PERMISSIONS.SUPPORT_KB_MANAGE,
+      { db }
+    );
+    const body = await req.json();
     const now = nowIso();
     const kind = String(body.kind || '');
 
@@ -86,55 +106,72 @@ export async function POST(req: NextRequest) {
 export async function PATCH(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
-    const admin = requirePlatformAdminSession(rawSession);
     const body = await req.json();
     const db = await getDb();
     const now = nowIso();
     const kind = String(body.kind || '');
 
-    if (kind === 'ticket_status') {
-      const ticketId = String(body.ticketId || '');
-      const status = String(body.status || 'in_progress');
-      await db
-        .prepare(
-          `UPDATE support_tickets SET status = ?, resolution_notes = COALESCE(?, resolution_notes), assigned_to_user_id = ?, updated_at = ?
-           WHERE id = ?`
-        )
-        .run(status, body.resolutionNotes ?? null, admin.userId, now, ticketId);
-
-      if (body.replyMessage && String(body.replyMessage).trim()) {
-        await db
-          .prepare(
-            `INSERT INTO support_ticket_messages (id, ticket_id, sender_user_id, sender_name, sender_role, message, created_at)
-             VALUES (?, ?, ?, ?, 'GNV Support', ?, ?)`
-          )
-          .run(newId('smsg'), ticketId, admin.userId, admin.fullName, String(body.replyMessage).trim(), now);
+    const runWrite = async (exec: typeof db) => {
+      if (kind === 'ticket_status') {
+        const { authority } = await requirePlatformPermission(
+          rawSession,
+          PLATFORM_PERMISSIONS.SUPPORT_TICKET_RESOLVE,
+          { db: exec }
+        );
+        const ticketId = String(body.ticketId || '');
+        const status = String(body.status || 'in_progress');
+        if (body.replyMessage && String(body.replyMessage).trim()) {
+          await executePlatformTicketAction(
+            authority,
+            { action: 'reply', ticketId, message: String(body.replyMessage).trim() },
+            exec
+          );
+        }
+        const res = await executePlatformTicketAction(
+          authority,
+          {
+            action: 'update_status',
+            ticketId,
+            status,
+            resolutionNotes: body.resolutionNotes ? String(body.resolutionNotes) : undefined,
+          },
+          exec
+        );
+        return NextResponse.json(res);
       }
-      return NextResponse.json({ ok: true, status });
-    }
 
-    if (kind === 'business_verification') {
-      const businessId = String(body.businessId || '');
-      const verificationStatus = String(body.verificationStatus || 'verified');
-      const isPublished = body.isMarketplacePublished !== undefined ? (body.isMarketplacePublished ? 1 : 0) : 1;
-      await db
-        .prepare(
-          `UPDATE businesses SET verification_status = ?, is_marketplace_published = ?, updated_at = ? WHERE id = ?`
-        )
-        .run(verificationStatus, isPublished, now, businessId);
-      await recordAuditLog(db, {
-        businessId,
-        actorUserId: admin.userId,
-        actorName: admin.fullName,
-        action: 'business_marketplace_verification_updated',
-        entityType: 'business',
-        entityId: businessId,
-        newValue: { verificationStatus, isPublished },
-      });
-      return NextResponse.json({ ok: true, verificationStatus, isMarketplacePublished: Boolean(isPublished) });
-    }
+      if (kind === 'business_verification') {
+        const businessId = String(body.businessId || '');
+        const { session: admin } = await requirePlatformPermission(
+          rawSession,
+          PLATFORM_PERMISSIONS.BUSINESS_VERIFY,
+          { db: exec, targetBusinessId: businessId }
+        );
+        const verificationStatus = String(body.verificationStatus || 'verified');
+        const isPublished = body.isMarketplacePublished !== undefined ? (body.isMarketplacePublished ? 1 : 0) : 1;
+        await exec
+          .prepare(
+            `UPDATE businesses SET verification_status = ?, is_marketplace_published = ?, updated_at = ? WHERE id = ?`
+          )
+          .run(verificationStatus, isPublished, now, businessId);
+        await recordAuditLog(exec, {
+          businessId,
+          actorUserId: admin.userId,
+          actorName: admin.fullName,
+          action: 'business_marketplace_verification_updated',
+          entityType: 'business',
+          entityId: businessId,
+          newValue: { verificationStatus, isPublished },
+        });
+        return NextResponse.json({ ok: true, verificationStatus, isMarketplacePublished: Boolean(isPublished) });
+      }
 
-    return NextResponse.json({ error: 'Unknown admin patch kind' }, { status: 400 });
+      return NextResponse.json({ error: 'Unknown admin patch kind' }, { status: 400 });
+    };
+
+    return db.dialect === 'postgres'
+      ? await withPlatformAdminTransaction(rawSession.userId, runWrite)
+      : await runWrite(db);
   } catch (err) {
     return handleApiError(err);
   }

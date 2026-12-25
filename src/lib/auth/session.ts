@@ -4,6 +4,7 @@ import {
   deferSqlitePostRollbackTask,
   getDb,
   newId,
+  withPlatformAdminTransaction,
   withTenantTransaction,
   type DbClient,
 } from '@/lib/db/client';
@@ -12,6 +13,8 @@ import { AuthError } from './errors';
 import {
   getSessionInactivityTimeoutMs,
   isBusinessInactivityManagedPortal,
+  PLATFORM_SESSION_ABSOLUTE_TTL_MS,
+  PLATFORM_SESSION_IDLE_TIMEOUT_MS,
   SESSION_COOKIE_MAX_AGE_SECONDS,
 } from './session-config';
 import {
@@ -71,22 +74,19 @@ export interface AuthSession {
   role: string | null;
   permissions: string[];
   mustChangePassword?: boolean;
+  mfaVerifiedAt?: string | null;
+  portalScope?: string;
   customerId: string | null;
   riderId: string | null;
   riderType: 'business_owned' | 'external_pool' | null;
   expiresAt?: string;
+  absoluteExpiresAt?: string | null;
 }
 
 async function resolveSessionTtlMs(
   db: DbClient,
   params: { userId: string; ttlHours?: number; ttlMs?: number; portalType?: string }
-): Promise<number> {
-  if (typeof params.ttlMs === 'number' && Number.isFinite(params.ttlMs) && params.ttlMs > 0) {
-    return params.ttlMs;
-  }
-  if (typeof params.ttlHours === 'number' && Number.isFinite(params.ttlHours) && params.ttlHours > 0) {
-    return params.ttlHours * 3600 * 1000;
-  }
+): Promise<{ ttlMs: number; portalType: string | undefined; absoluteExpiresAt: string | null }> {
   let portalType = params.portalType;
   if (!portalType) {
     const u = (await db
@@ -94,10 +94,25 @@ async function resolveSessionTtlMs(
       .get(params.userId)) as { portal_type?: string } | undefined;
     portalType = u?.portal_type;
   }
-  if (isBusinessInactivityManagedPortal(portalType)) {
-    return getSessionInactivityTimeoutMs();
+
+  const absoluteExpiresAt =
+    portalType === 'platform_admin'
+      ? new Date(Date.now() + PLATFORM_SESSION_ABSOLUTE_TTL_MS).toISOString()
+      : null;
+
+  if (typeof params.ttlMs === 'number' && Number.isFinite(params.ttlMs) && params.ttlMs > 0) {
+    return { ttlMs: params.ttlMs, portalType, absoluteExpiresAt };
   }
-  return SESSION_COOKIE_MAX_AGE_SECONDS * 1000;
+  if (typeof params.ttlHours === 'number' && Number.isFinite(params.ttlHours) && params.ttlHours > 0) {
+    return { ttlMs: params.ttlHours * 3600 * 1000, portalType, absoluteExpiresAt };
+  }
+  if (isBusinessInactivityManagedPortal(portalType)) {
+    return { ttlMs: getSessionInactivityTimeoutMs(), portalType, absoluteExpiresAt };
+  }
+  if (portalType === 'platform_admin') {
+    return { ttlMs: PLATFORM_SESSION_IDLE_TIMEOUT_MS, portalType, absoluteExpiresAt };
+  }
+  return { ttlMs: SESSION_COOKIE_MAX_AGE_SECONDS * 1000, portalType, absoluteExpiresAt };
 }
 
 export async function createUserSession(params: {
@@ -109,29 +124,52 @@ export async function createUserSession(params: {
   ttlHours?: number;
   ttlMs?: number;
   portalType?: 'customer' | 'staff' | 'ceo' | 'platform_admin';
+  mfaVerifiedAt?: string | null;
+  portalScope?: string;
+  tx?: DbClient;
 }): Promise<{ rawToken: string; signedCookie: string; expiresAt: string; sessionId: string }> {
-  const db = await getDb();
+  const db = params.tx ?? (await getDb());
+  const { ttlMs, portalType, absoluteExpiresAt } = await resolveSessionTtlMs(db, params);
+  if (portalType === 'platform_admin' && !params.mfaVerifiedAt) {
+    throw new AuthError(
+      'Platform administrator sessions require verified TOTP MFA.',
+      403,
+      'MFA_VERIFICATION_REQUIRED'
+    );
+  }
   const rawToken = generateToken(32);
   const tokenHash = hashToken(rawToken);
   const sessionId = newId('sess');
-  const ttlMs = await resolveSessionTtlMs(db, params);
+  const now = new Date().toISOString();
   const expiresAt = new Date(Date.now() + ttlMs).toISOString();
 
-  await db
-    .prepare(
-      `INSERT INTO sessions (id, token_hash, user_id, business_id, branch_id, device_info, ip_address, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      sessionId,
-      tokenHash,
-      params.userId,
-      params.businessId ?? null,
-      params.branchId ?? null,
-      params.deviceInfo ?? '',
-      params.ipAddress ?? '',
-      expiresAt
-    );
+  const insertSession = async (exec: DbClient) => {
+    await exec
+      .prepare(
+        `INSERT INTO sessions (id, token_hash, user_id, business_id, branch_id, device_info, ip_address, expires_at, last_active_at, absolute_expires_at, mfa_verified_at, portal_scope)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        sessionId,
+        tokenHash,
+        params.userId,
+        params.businessId ?? null,
+        params.branchId ?? null,
+        params.deviceInfo ?? '',
+        params.ipAddress ?? '',
+        expiresAt,
+        now,
+        absoluteExpiresAt,
+        params.mfaVerifiedAt ?? null,
+        params.portalScope ?? 'standard'
+      );
+  };
+
+  if (portalType === 'platform_admin' && db.dialect === 'postgres' && !params.tx) {
+    await withPlatformAdminTransaction(params.userId, insertSession);
+  } else {
+    await insertSession(db);
+  }
 
   return {
     rawToken,
@@ -147,7 +185,7 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
   const row = (await db
     .prepare(
       `SELECT s.id AS session_id, s.user_id, s.business_id AS session_business_id, s.branch_id AS session_branch_id,
-              s.expires_at, s.revoked_at,
+              s.expires_at, s.absolute_expires_at, s.mfa_verified_at, s.portal_scope, s.revoked_at,
               u.email, u.full_name, u.portal_type, u.platform_role, u.email_verified, u.is_active AS user_active, u.must_change_password,
               e.id AS employee_id, e.business_id AS emp_business_id, e.branch_id AS emp_branch_id,
               e.delegated_branches_json, e.department_id, e.role, e.permissions_json, e.permission_overrides_json, e.status AS emp_status,
@@ -169,6 +207,41 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
   if (!row.user_active) return null;
   if (Number(row.email_verified ?? 1) === 0) return null;
   if (new Date(String(row.expires_at)).getTime() <= Date.now()) return null;
+  if (row.absolute_expires_at && new Date(String(row.absolute_expires_at)).getTime() <= Date.now()) {
+    return null;
+  }
+
+  if (row.portal_type === 'platform_admin') {
+    if (!row.mfa_verified_at) {
+      return null;
+    }
+    const readPlatformState = async (exec: DbClient) =>
+      exec
+        .prepare(
+          `SELECT p.account_status, p.employment_status, COALESCE(m.totp_enabled, 0) AS totp_enabled
+           FROM users u
+           LEFT JOIN platform_staff_profiles p ON p.user_id = u.id
+           LEFT JOIN platform_mfa_credentials m ON m.user_id = u.id
+           WHERE u.id = ? LIMIT 1`
+        )
+        .get(String(row.user_id)) as Promise<
+        { account_status?: string; employment_status?: string; totp_enabled?: number } | undefined
+      >;
+    const pState =
+      db.dialect === 'postgres'
+        ? await withPlatformAdminTransaction(String(row.user_id), readPlatformState)
+        : await readPlatformState(db);
+    if (!pState || Number(pState.totp_enabled ?? 0) !== 1) {
+      return null;
+    }
+    if (
+      pState.account_status &&
+      (String(pState.account_status) !== 'active' ||
+        ['suspended', 'terminated'].includes(String(pState.employment_status || 'active')))
+    ) {
+      return null;
+    }
+  }
 
   if (row.employee_id && row.emp_status !== 'active') {
     return null;
@@ -229,10 +302,13 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
     role: (row.role || (row.rider_id ? 'rider' : null)) as string | null,
     permissions,
     mustChangePassword: Number(row.must_change_password ?? 0) === 1,
+    mfaVerifiedAt: row.mfa_verified_at ? String(row.mfa_verified_at) : null,
+    portalScope: row.portal_scope ? String(row.portal_scope) : 'standard',
     customerId: (row.customer_id || null) as string | null,
     riderId: (row.rider_id || null) as string | null,
     riderType: (row.rider_type || null) as 'business_owned' | 'external_pool' | null,
     expiresAt: String(row.expires_at),
+    absoluteExpiresAt: row.absolute_expires_at ? String(row.absolute_expires_at) : null,
   };
 }
 
@@ -289,13 +365,22 @@ export async function refreshActiveSession(req?: NextRequest): Promise<{
   const { session, rawToken } = resolved;
   const ttlMs = isBusinessInactivityManagedPortal(session.portalType)
     ? getSessionInactivityTimeoutMs()
+    : session.portalType === 'platform_admin'
+    ? PLATFORM_SESSION_IDLE_TIMEOUT_MS
     : SESSION_COOKIE_MAX_AGE_SECONDS * 1000;
-  const nextExpiresAt = new Date(Date.now() + ttlMs).toISOString();
+  let nextExpiryMs = Date.now() + ttlMs;
+  if (session.absoluteExpiresAt) {
+    const absMs = new Date(session.absoluteExpiresAt).getTime();
+    if (absMs <= Date.now()) return null;
+    nextExpiryMs = Math.min(nextExpiryMs, absMs);
+  }
+  const nextExpiresAt = new Date(nextExpiryMs).toISOString();
+  const now = new Date().toISOString();
 
   const db = await getDb();
   const upd = await db
-    .prepare(`UPDATE sessions SET expires_at = ? WHERE id = ? AND revoked_at IS NULL`)
-    .run(nextExpiresAt, session.sessionId);
+    .prepare(`UPDATE sessions SET expires_at = ?, last_active_at = ? WHERE id = ? AND revoked_at IS NULL`)
+    .run(nextExpiresAt, now, session.sessionId);
 
   if (Number(upd.changes || 0) === 0) {
     return null;
@@ -335,12 +420,18 @@ export function requireTenantStaffSession(session: AuthSession): AuthSession & {
 
 export function requirePlatformAdminSession(
   session: AuthSession,
-  options?: { requireSuperAdmin?: boolean }
+  options?: { requireSuperAdmin?: boolean; requireRootAdmin?: boolean }
 ): AuthSession {
   if (session.portalType !== 'platform_admin') {
     throw new AuthError('GNV Platform Administrator authorization required', 403, 'FORBIDDEN_PLATFORM_ADMIN');
   }
-  if (options?.requireSuperAdmin && session.platformRole !== 'super_admin') {
+  if (!session.mfaVerifiedAt) {
+    throw new AuthError('Mandatory TOTP MFA verification required', 403, 'MFA_VERIFICATION_REQUIRED');
+  }
+  if (options?.requireRootAdmin && session.platformRole !== 'root_admin') {
+    throw new AuthError('GNV Root Admin role required for this action', 403, 'FORBIDDEN_ROOT_ADMIN');
+  }
+  if (options?.requireSuperAdmin && !['super_admin', 'root_admin'].includes(String(session.platformRole || ''))) {
     throw new AuthError('GNV Super Admin role required for this action', 403, 'FORBIDDEN_SUPER_ADMIN');
   }
   return session;

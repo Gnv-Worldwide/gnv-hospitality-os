@@ -8,7 +8,12 @@ import { getEmailBrandLogoUrl } from '@/lib/brand/assets';
 import { getBrandContactConfig } from '@/lib/config/brand-contact';
 import { DomainError } from '@/lib/utils/format';
 
-export type OtpPurpose = 'verify_email' | 'reset_password';
+export type OtpPurpose =
+  | 'verify_email'
+  | 'reset_password'
+  | 'login_mfa'
+  | 'sensitive_action_mfa'
+  | 'mfa_recovery';
 
 export const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
 export const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
@@ -47,9 +52,21 @@ export function buildOtpEmailContent(params: {
   const isVerify = params.purpose === 'verify_email';
   const subject = isVerify
     ? 'Verify your HOSPITALITY OS business email'
+    : params.purpose === 'login_mfa'
+    ? 'Your HOSPITALITY OS login security code'
+    : params.purpose === 'sensitive_action_mfa'
+    ? 'Your HOSPITALITY OS sensitive action authorization code'
+    : params.purpose === 'mfa_recovery'
+    ? 'Your HOSPITALITY OS MFA recovery verification code'
     : 'Your HOSPITALITY OS password reset code';
   const intro = isVerify
     ? 'Welcome to HOSPITALITY OS (by GNV Worldwide). Use the 6-digit verification code below to verify your email address and activate your workspace:'
+    : params.purpose === 'login_mfa'
+    ? 'Use the 6-digit secondary security code below to complete your sign-in verification:'
+    : params.purpose === 'sensitive_action_mfa'
+    ? 'Use the 6-digit confirmation code below to authorize your requested sensitive administrative action:'
+    : params.purpose === 'mfa_recovery'
+    ? 'Use the 6-digit recovery verification code below to confirm your MFA account recovery:'
     : 'We received a request to reset your HOSPITALITY OS account password. Enter the 6-digit code below to continue:';
 
   const text = [

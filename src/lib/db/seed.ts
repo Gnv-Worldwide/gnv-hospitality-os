@@ -38,6 +38,35 @@ export async function ensureGnvPlatformBaseline(db: DbClient): Promise<void> {
         )
         .run(pwHash);
     }
+
+    // Ensure platform_staff_profiles exist for seeded test platform admins
+    await db
+      .prepare(
+        `INSERT INTO platform_staff_profiles (
+           id, user_id, role_id, department, job_title,
+           account_status, employment_status, invitation_status, mfa_enforced, activated_at, created_at, updated_at
+         )
+         SELECT 'pstf_seed_sa', 'usr_gnv_superadmin', 'role_super_admin', 'Executive Operations', 'Platform Super Admin',
+                'active', 'active', 'accepted', 1, datetime('now'), datetime('now'), datetime('now')
+         WHERE EXISTS (SELECT 1 FROM users WHERE id = 'usr_gnv_superadmin')
+           AND NOT EXISTS (SELECT 1 FROM platform_staff_profiles WHERE user_id = 'usr_gnv_superadmin')`
+      )
+      .run();
+
+    await db
+      .prepare(
+        `INSERT INTO platform_staff_profiles (
+           id, user_id, role_id, department, job_title,
+           managing_super_admin_id, supervisor_user_id,
+           account_status, employment_status, invitation_status, mfa_enforced, activated_at, created_at, updated_at
+         )
+         SELECT 'pstf_seed_sup', 'usr_gnv_support', 'role_support_admin', 'Customer & Business Support', 'Support Admin',
+                'usr_gnv_superadmin', 'usr_gnv_superadmin',
+                'active', 'active', 'accepted', 1, datetime('now'), datetime('now'), datetime('now')
+         WHERE EXISTS (SELECT 1 FROM users WHERE id = 'usr_gnv_support')
+           AND NOT EXISTS (SELECT 1 FROM platform_staff_profiles WHERE user_id = 'usr_gnv_support')`
+      )
+      .run();
   }
 
   const billingCfg = await db

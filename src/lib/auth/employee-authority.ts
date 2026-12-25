@@ -18,7 +18,16 @@ import {
   TrustedEmployeeAuthority,
 } from '@/lib/auth/session';
 
-const RESERVED_PLATFORM_ROLES = new Set(['super_admin', 'platform_admin', 'root']);
+const RESERVED_PLATFORM_ROLES = new Set([
+  'root',
+  'root_admin',
+  'super_admin',
+  'platform_admin',
+  'support_admin',
+  'operations_admin',
+  'billing_admin',
+  'technical_support',
+]);
 
 export function assertTrustedPermission(caller: TrustedEmployeeAuthority, permission: Permission): void {
   if (caller.isCeo) return;

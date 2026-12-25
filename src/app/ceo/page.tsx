@@ -384,6 +384,9 @@ function CeoPortalContent() {
             <a href="/staff" className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
               Staff Operations →
             </a>
+            <a href="/support" className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+              Support Desk →
+            </a>
           </div>
         </div>
 

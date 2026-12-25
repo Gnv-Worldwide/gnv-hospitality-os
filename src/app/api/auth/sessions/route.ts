@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, newId, withTenantTransaction } from '@/lib/db/client';
+import { getDb, newId, withPlatformAdminTransaction, withTenantTransaction } from '@/lib/db/client';
 import { isCeoAuthority, isManagementRole } from '@/lib/auth/permissions';
 import {
   assertBranchAccessOrAlert,
@@ -135,15 +135,29 @@ export async function DELETE(req: NextRequest) {
         )
         .run(session.userId, session.sessionId);
 
-      await recordAuditLog(db, {
-        businessId: session.businessId,
-        branchId: session.branchId,
-        actorUserId: session.userId,
-        actorName: session.fullName,
-        action: 'device_sessions_revoked_others',
-        entityType: 'session',
-        entityId: session.sessionId,
-      });
+      if (session.portalType === 'platform_admin' && db.dialect === 'postgres') {
+        await withPlatformAdminTransaction(session.userId, (tx) =>
+          recordAuditLog(tx, {
+            businessId: null,
+            branchId: null,
+            actorUserId: session.userId,
+            actorName: session.fullName,
+            action: 'device_sessions_revoked_others',
+            entityType: 'session',
+            entityId: session.sessionId,
+          })
+        );
+      } else {
+        await recordAuditLog(db, {
+          businessId: session.businessId,
+          branchId: session.branchId,
+          actorUserId: session.userId,
+          actorName: session.fullName,
+          action: 'device_sessions_revoked_others',
+          entityType: 'session',
+          entityId: session.sessionId,
+        });
+      }
 
       return NextResponse.json({ ok: true, revokedAllOthers: true });
     }
