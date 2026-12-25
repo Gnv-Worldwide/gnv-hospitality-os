@@ -441,8 +441,8 @@ async function storeValidatedPrivateFolderAttachment(params: {
   declaredMime?: string;
   scopeId: string;
   userId: string;
-  folder: 'maintenance' | 'support';
-  tag: 'mnt' | 'sup';
+  folder: 'maintenance' | 'support' | 'verification';
+  tag: 'mnt' | 'sup' | 'kyc';
   authErrorMessage: string;
   allowVideo?: boolean;
 }): Promise<{
@@ -551,7 +551,7 @@ async function storeValidatedPrivateFolderAttachment(params: {
 
 async function readPrivateFolderAttachmentBytes(
   scopeId: string,
-  folder: 'maintenance' | 'support',
+  folder: 'maintenance' | 'support' | 'verification',
   storedPathOrFilename: string
 ): Promise<{ bytes: Buffer; mimeType: VerifiedAttachmentMime } | null> {
   const filename = path.posix.basename(String(storedPathOrFilename || '').replace(/\\/g, '/')).replace(/\.enc$/i, '');
@@ -634,6 +634,28 @@ export function storeValidatedSupportAttachment(params: {
 
 export function readSupportAttachmentBytes(scopeId: string, storedPathOrFilename: string) {
   return readPrivateFolderAttachmentBytes(scopeId, 'support', storedPathOrFilename);
+}
+
+export function storeValidatedVerificationDocument(params: {
+  bytes: Buffer;
+  declaredMime?: string;
+  businessId: string;
+  userId: string;
+}) {
+  return storeValidatedPrivateFolderAttachment({
+    bytes: params.bytes,
+    declaredMime: params.declaredMime,
+    scopeId: params.businessId,
+    userId: params.userId,
+    folder: 'verification',
+    tag: 'kyc',
+    authErrorMessage: 'Authenticated business session required to upload verification documents.',
+    allowVideo: false,
+  });
+}
+
+export function readVerificationDocumentBytes(businessId: string, storedPathOrFilename: string) {
+  return readPrivateFolderAttachmentBytes(businessId, 'verification', storedPathOrFilename);
 }
 
 export function mintPrivateFileSignedUrl(params: {

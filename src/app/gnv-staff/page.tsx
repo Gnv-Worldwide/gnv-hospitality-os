@@ -23,6 +23,9 @@ import {
   PlatformEscalationsAndGovernancePanel,
   PlatformTicketWorkspace,
 } from '@/components/platform/PlatformGovernanceSubpanels';
+import { EnterpriseVerificationPanel } from '@/components/platform/EnterpriseVerificationPanel';
+import { GnvFinancialIntelligencePanel } from '@/components/platform/GnvFinancialIntelligencePanel';
+import { PlatformAnalyticsAndMonitoringPanel } from '@/components/platform/PlatformAnalyticsAndMonitoringPanel';
 
 export default function GnvStaffPortalPage() {
   const router = useRouter();
@@ -129,10 +132,16 @@ export default function GnvStaffPortalPage() {
 
   const canTickets = perms.has('support.ticket.view') || authority.isRootAdmin;
   const canOnboardingOps = perms.has('business.verify') || authority.isRootAdmin;
-  const canBillingDesk = perms.has('billing.view') || perms.has('subscription.view') || authority.isRootAdmin;
-  const canTechHealth = perms.has('platform.health.view') || authority.isRootAdmin;
+  const canBillingDesk = perms.has('billing.view') || perms.has('subscription.view') || perms.has('finance.reconcile') || authority.isRootAdmin;
+  const canTechHealth = perms.has('platform.health.view') || perms.has('monitoring.manage') || authority.isRootAdmin;
+  const canAnalytics = perms.has('analytics.view') || authority.isRootAdmin;
   const canRiskOrEsc =
-    perms.has('fraud.flag') || perms.has('business.restrict') || authority.isSuperAdmin || authority.isRootAdmin;
+    perms.has('fraud.flag') ||
+    perms.has('compliance.manage') ||
+    perms.has('business.restrict') ||
+    perms.has('business.support_access') ||
+    authority.isSuperAdmin ||
+    authority.isRootAdmin;
 
   const navItems: NavItem[] = [
     { id: 'dashboard', label: `${authority.roleName} Desk`, icon: <BarChart3 className="w-4 h-4" /> },
@@ -141,13 +150,16 @@ export default function GnvStaffPortalPage() {
       ? [{ id: 'operations', label: 'Business Verification', icon: <FileCheck2 className="w-4 h-4" />, badge: businesses.length }]
       : []),
     ...(canBillingDesk
-      ? [{ id: 'billing', label: 'Billing & Subscriptions', icon: <CreditCard className="w-4 h-4" /> }]
+      ? [{ id: 'billing', label: 'Billing & Finance', icon: <CreditCard className="w-4 h-4" /> }]
+      : []),
+    ...(canAnalytics
+      ? [{ id: 'analytics', label: 'Performance Analytics', icon: <BarChart3 className="w-4 h-4" /> }]
       : []),
     ...(canTechHealth
-      ? [{ id: 'technical', label: 'Technical Health & System', icon: <Activity className="w-4 h-4" /> }]
+      ? [{ id: 'technical', label: 'Health & Incidents', icon: <Activity className="w-4 h-4" /> }]
       : []),
     ...(canRiskOrEsc
-      ? [{ id: 'escalations', label: 'Escalations & Risk', icon: <CheckCircle2 className="w-4 h-4" />, badge: escalations.length }]
+      ? [{ id: 'escalations', label: 'Governance & Risk', icon: <CheckCircle2 className="w-4 h-4" />, badge: escalations.length }]
       : []),
     { id: 'notifications', label: 'Notifications', icon: <Bell className="w-4 h-4" />, badge: unreadNotifs || undefined },
     { id: 'account', label: 'My Account & Sessions', icon: <ShieldCheck className="w-4 h-4" /> },
@@ -269,113 +281,31 @@ export default function GnvStaffPortalPage() {
         )}
 
         {activeTab === 'operations' && canOnboardingOps && (
-          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 text-xs">
-            <h3 className="text-sm font-bold flex items-center gap-2">
-              <FileCheck2 className="w-4 h-4 text-emerald-400" /> Onboarding &amp; Business Verification Queue
-            </h3>
-            <div className="space-y-2.5">
-              {businesses.map((b) => (
-                <div key={String(b.id)} className="rounded-xl bg-[var(--bg-app)] p-3.5 flex flex-wrap justify-between items-center gap-3">
-                  <div>
-                    <strong className="text-sm">{String(b.name)}</strong> ({String(b.category)})
-                    <div className="text-[11px] text-[var(--text-secondary)]">
-                      Status: <strong className="uppercase">{String(b.status)}</strong> • Verification:{' '}
-                      <strong className="uppercase text-sky-300">{String(b.verification_status || 'verified')}</strong> • Published:{' '}
-                      <strong>{Number(b.is_marketplace_published ?? 1) === 1 ? 'YES' : 'HIDDEN'}</strong>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handleToggleVerification(b, 'verified', true)}
-                      className="rounded-lg bg-emerald-600 text-white px-3 py-1.5 font-semibold"
-                    >
-                      Verify &amp; Publish
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleToggleVerification(b, 'pending', false)}
-                      className="rounded-lg border border-amber-500/40 text-amber-300 px-3 py-1.5"
-                    >
-                      Hold Review
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
+          <EnterpriseVerificationPanel
+            canVerify={perms.has('business.verify') || authority.isRootAdmin}
+            onNotify={notify}
+          />
         )}
 
         {activeTab === 'billing' && canBillingDesk && (
-          <div className="space-y-4 text-xs">
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">
-              <h3 className="text-sm font-bold flex items-center gap-2">
-                <CreditCard className="w-4 h-4 text-sky-400" /> Billing &amp; Subscription Inquiry Desk
-              </h3>
-              {!billingOverview ? (
-                <div className="text-[var(--text-secondary)]">Loading subscription ledger...</div>
-              ) : (
-                <>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                    <div className="rounded-xl bg-[var(--bg-app)] p-3">
-                      <div className="text-[10px] text-[var(--text-secondary)]">Active Businesses</div>
-                      <div className="text-lg font-bold">{String((billingOverview.kpis as Record<string, number>)?.activeSubscriptions ?? 0)}</div>
-                    </div>
-                    <div className="rounded-xl bg-[var(--bg-app)] p-3">
-                      <div className="text-[10px] text-[var(--text-secondary)]">Pending Transfers</div>
-                      <div className="text-lg font-bold">{String((billingOverview.kpis as Record<string, number>)?.pendingTransfersCount ?? 0)}</div>
-                    </div>
-                    <div className="rounded-xl bg-[var(--bg-app)] p-3">
-                      <div className="text-[10px] text-[var(--text-secondary)]">Outstanding Invoices</div>
-                      <div className="text-lg font-bold">{String(((billingOverview.outstandingInvoices as unknown[]) || []).length)}</div>
-                    </div>
-                    <div className="rounded-xl bg-[var(--bg-app)] p-3">
-                      <div className="text-[10px] text-[var(--text-secondary)]">Active Trials</div>
-                      <div className="text-lg font-bold">{String((billingOverview.kpis as Record<string, number>)?.activeTrials ?? 0)}</div>
-                    </div>
-                  </div>
-                  <div className="space-y-1.5">
-                    {((billingOverview.outstandingInvoices as Array<Record<string, unknown>>) || []).slice(0, 12).map((inv) => (
-                      <div key={String(inv.id)} className="rounded-xl bg-[var(--bg-app)] p-2.5 flex justify-between">
-                        <span>
-                          <strong className="font-mono text-sky-400">{String(inv.invoice_number)}</strong> — {String(inv.business_name)}
-                        </span>
-                        <span className="uppercase font-semibold text-amber-300">
-                          {String(inv.status)} • {String(inv.currency || 'NGN')} {Number(inv.amount || 0).toLocaleString()}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </>
-              )}
-            </div>
-          </div>
+          <GnvFinancialIntelligencePanel
+            canManageBilling={perms.has('billing.manage') || authority.isRootAdmin}
+            canManageSubscriptions={perms.has('subscription.manage') || authority.isRootAdmin}
+            canReconcile={perms.has('finance.reconcile') || perms.has('billing.manage') || authority.isRootAdmin}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'analytics' && canAnalytics && (
+          <PlatformAnalyticsAndMonitoringPanel mode="analytics" onNotify={notify} />
         )}
 
         {activeTab === 'technical' && canTechHealth && (
-          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 text-xs">
-            <h3 className="text-sm font-bold flex items-center gap-2">
-              <Activity className="w-4 h-4 text-emerald-400" /> Technical Health &amp; Security Diagnostics
-            </h3>
-            {!healthInfo ? (
-              <div className="text-[var(--text-secondary)]">Loading diagnostics...</div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="rounded-xl bg-[var(--bg-app)] p-3">
-                  <div className="text-[10px] text-[var(--text-secondary)]">Readiness Verdict</div>
-                  <div className="text-lg font-bold uppercase text-emerald-300">{String(healthInfo.verdict || 'ok')}</div>
-                </div>
-                <div className="rounded-xl bg-[var(--bg-app)] p-3">
-                  <div className="text-[10px] text-[var(--text-secondary)]">Database Dialect</div>
-                  <div className="text-lg font-bold">{String(healthInfo.dialect || 'sqlite')}</div>
-                </div>
-                <div className="rounded-xl bg-[var(--bg-app)] p-3">
-                  <div className="text-[10px] text-[var(--text-secondary)]">RLS Role Enforced</div>
-                  <div className="text-lg font-bold">{String(Boolean(healthInfo.databaseRlsRoleEnforced))}</div>
-                </div>
-              </div>
-            )}
-          </div>
+          <PlatformAnalyticsAndMonitoringPanel
+            mode="monitoring"
+            canManageMonitoring={perms.has('monitoring.manage') || authority.isRootAdmin}
+            onNotify={notify}
+          />
         )}
 
         {activeTab === 'escalations' && canRiskOrEsc && (
@@ -384,9 +314,12 @@ export default function GnvStaffPortalPage() {
             escalations={escalations}
             businesses={businesses}
             riskAssessments={riskAssessments}
+            complianceCases={(workspace.complianceCases as Array<Record<string, unknown>>) || []}
+            supportAccessGrants={(workspace.supportAccessGrants as Array<Record<string, unknown>>) || []}
             restrictions={restrictions}
             deletionRequests={deletionRequests}
             slaPolicies={(workspace.slaPolicies as Array<Record<string, unknown>>) || []}
+            staff={staff}
             onRefresh={loadWorkspace}
             onNotify={notify}
           />

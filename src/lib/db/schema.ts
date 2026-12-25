@@ -33,8 +33,14 @@ CREATE TABLE IF NOT EXISTS businesses (
   allow_rider_decline INTEGER NOT NULL DEFAULT 1,
   customer_notification_template_json TEXT NOT NULL DEFAULT '{}',
   registration_stage TEXT NOT NULL DEFAULT 'completed',
-  verification_status TEXT NOT NULL DEFAULT 'verified' CHECK(verification_status IN ('unverified','pending','verified','rejected')),
+  verification_status TEXT NOT NULL DEFAULT 'verified' CHECK(verification_status IN ('unverified','pending','submitted','under_review','additional_info_required','verified','rejected')),
   is_marketplace_published INTEGER NOT NULL DEFAULT 1,
+  verification_submitted_at TEXT,
+  verification_reviewed_at TEXT,
+  verification_reviewed_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  verification_rejection_reason TEXT NOT NULL DEFAULT '',
+  verification_notes TEXT NOT NULL DEFAULT '',
+  verification_checklist_json TEXT NOT NULL DEFAULT '{}',
   trial_eligible INTEGER NOT NULL DEFAULT 1,
   trial_started_at TEXT,
   trial_ends_at TEXT,
@@ -71,6 +77,10 @@ CREATE TABLE IF NOT EXISTS business_profiles (
   show_powered_by_footer INTEGER NOT NULL DEFAULT 1,
   ordering_preferences_json TEXT NOT NULL DEFAULT '{}',
   guest_registration_config_json TEXT NOT NULL DEFAULT '{}',
+  registered_name TEXT NOT NULL DEFAULT '',
+  trading_name TEXT NOT NULL DEFAULT '',
+  registration_number TEXT NOT NULL DEFAULT '',
+  authorized_representatives_json TEXT NOT NULL DEFAULT '[]',
   rating_avg REAL NOT NULL DEFAULT 0,
   review_count INTEGER NOT NULL DEFAULT 0
 );
@@ -918,12 +928,22 @@ CREATE TABLE IF NOT EXISTS platform_subscription_ledger (
   id TEXT PRIMARY KEY,
   invoice_ref TEXT NOT NULL UNIQUE,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  subscription_id TEXT REFERENCES subscriptions(id) ON DELETE SET NULL,
+  invoice_id TEXT REFERENCES subscription_invoices(id) ON DELETE SET NULL,
+  payment_id TEXT REFERENCES subscription_payments(id) ON DELETE SET NULL,
   plan_name TEXT NOT NULL DEFAULT 'Standard Hospitality SaaS',
-  billing_period TEXT NOT NULL DEFAULT 'monthly',
+  billing_period TEXT NOT NULL DEFAULT 'annual',
+  entry_type TEXT NOT NULL DEFAULT 'charge' CHECK(entry_type IN ('charge', 'refund', 'adjustment')),
   amount REAL NOT NULL DEFAULT 0,
   currency TEXT NOT NULL DEFAULT 'NGN',
-  status TEXT NOT NULL DEFAULT 'paid' CHECK(status IN ('pending', 'paid', 'failed')),
+  status TEXT NOT NULL DEFAULT 'paid' CHECK(status IN ('pending', 'paid', 'failed', 'refunded')),
+  provider TEXT NOT NULL DEFAULT '',
   payment_ref TEXT DEFAULT '',
+  refund_ref TEXT NOT NULL DEFAULT '',
+  reconciliation_status TEXT NOT NULL DEFAULT 'unreconciled' CHECK(reconciliation_status IN ('unreconciled', 'matched', 'mismatch', 'manual_reconciled')),
+  reconciled_at TEXT,
+  reconciled_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  notes TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -1058,6 +1078,12 @@ CREATE TABLE IF NOT EXISTS subscription_plans (
   duration_days INTEGER NOT NULL DEFAULT 365,
   max_staff INTEGER NOT NULL DEFAULT 3,
   max_branches INTEGER NOT NULL DEFAULT 1,
+  billing_interval TEXT NOT NULL DEFAULT 'annual' CHECK(billing_interval IN ('monthly', 'quarterly', 'annual')),
+  trial_duration_days INTEGER NOT NULL DEFAULT 7,
+  max_storage_mb INTEGER NOT NULL DEFAULT 2048,
+  restricted_modules_json TEXT NOT NULL DEFAULT '[]',
+  upgrade_policy TEXT NOT NULL DEFAULT 'immediate_prorated',
+  downgrade_policy TEXT NOT NULL DEFAULT 'end_of_cycle',
   features_json TEXT NOT NULL DEFAULT '[]',
   promo_discount_pct REAL NOT NULL DEFAULT 0,
   promo_label TEXT NOT NULL DEFAULT '',
@@ -1099,6 +1125,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   trial_ends_at TEXT,
   trial_converted_at TEXT,
   annual_price REAL NOT NULL DEFAULT 0,
+  billing_interval TEXT NOT NULL DEFAULT 'annual',
   currency TEXT NOT NULL DEFAULT 'NGN',
   max_staff INTEGER NOT NULL DEFAULT 3,
   max_branches INTEGER NOT NULL DEFAULT 1,
@@ -1132,6 +1159,11 @@ CREATE TABLE IF NOT EXISTS licences (
   features_json TEXT NOT NULL DEFAULT '[]',
   verification_hash TEXT NOT NULL DEFAULT '',
   issued_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  revoked_at TEXT,
+  revoked_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  revocation_reason TEXT NOT NULL DEFAULT '',
+  renewal_count INTEGER NOT NULL DEFAULT 0,
+  last_validated_at TEXT,
   notes TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -1194,6 +1226,13 @@ CREATE TABLE IF NOT EXISTS payment_webhook_events (
   event_key TEXT NOT NULL UNIQUE,
   business_id TEXT REFERENCES businesses(id) ON DELETE SET NULL,
   status TEXT NOT NULL,
+  event_type TEXT NOT NULL DEFAULT '',
+  provider_event_id TEXT NOT NULL DEFAULT '',
+  signature_valid INTEGER NOT NULL DEFAULT 1,
+  error_message TEXT NOT NULL DEFAULT '',
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  replayed_at TEXT,
+  replayed_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   payload_json TEXT NOT NULL DEFAULT '{}',
   processed_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -2194,12 +2233,12 @@ CREATE INDEX IF NOT EXISTS idx_platform_roles_level_active ON platform_roles(hie
 
 INSERT OR IGNORE INTO platform_roles (id, slug, name, description, hierarchy_level, permissions_json, is_system, is_active)
 VALUES
-  ('role_root_admin', 'root_admin', 'Root Admin', 'Level 1 Platform Owner with ultimate governance, Super Admin management, permanent deletion approval, and system override authority.', 1, '["business.view","business.verify","business.restrict","business.suspend","business.activate","business.archive","business.delete.request","business.delete.approve","business.support_access","subscription.view","subscription.manage","billing.view","billing.manage","support.ticket.view","support.ticket.assign","support.ticket.resolve","support.ticket.escalate","support.kb.manage","staff.view","staff.invite","staff.manage","staff.transfer","staff.sessions.revoke","admin.create","admin.manage","roles.manage","audit.view","fraud.flag","fraud.investigate","platform.settings.manage","platform.health.view","platform.emails.view","platform.emails.manage","root.override"]', 1, 1),
-  ('role_super_admin', 'super_admin', 'Super Admin', 'Level 2 Senior Platform Administrator managing platform operations and subordinate Level 3 specialist teams.', 2, '["business.view","business.verify","business.restrict","business.suspend","business.activate","business.archive","business.delete.request","business.support_access","subscription.view","subscription.manage","billing.view","billing.manage","support.ticket.view","support.ticket.assign","support.ticket.resolve","support.ticket.escalate","support.kb.manage","staff.view","staff.invite","staff.manage","staff.sessions.revoke","roles.manage","audit.view","fraud.flag","fraud.investigate","platform.settings.manage","platform.health.view","platform.emails.view","platform.emails.manage"]', 1, 1),
+  ('role_root_admin', 'root_admin', 'Root Admin', 'Level 1 Platform Owner with ultimate governance, Super Admin management, permanent deletion approval, and system override authority.', 1, '["business.view","business.verify","business.restrict","business.suspend","business.activate","business.archive","business.delete.request","business.delete.approve","business.support_access","subscription.view","subscription.manage","billing.view","billing.manage","support.ticket.view","support.ticket.assign","support.ticket.resolve","support.ticket.escalate","support.kb.manage","staff.view","staff.invite","staff.manage","staff.transfer","staff.sessions.revoke","admin.create","admin.manage","roles.manage","audit.view","fraud.flag","fraud.investigate","platform.settings.manage","platform.health.view","platform.emails.view","platform.emails.manage","analytics.view","finance.reconcile","monitoring.manage","compliance.manage","root.override"]', 1, 1),
+  ('role_super_admin', 'super_admin', 'Super Admin', 'Level 2 Senior Platform Administrator managing platform operations and subordinate Level 3 specialist teams.', 2, '["business.view","business.verify","business.restrict","business.suspend","business.activate","business.archive","business.delete.request","business.support_access","subscription.view","subscription.manage","billing.view","billing.manage","support.ticket.view","support.ticket.assign","support.ticket.resolve","support.ticket.escalate","support.kb.manage","staff.view","staff.invite","staff.manage","staff.sessions.revoke","roles.manage","audit.view","fraud.flag","fraud.investigate","platform.settings.manage","platform.health.view","platform.emails.view","platform.emails.manage","analytics.view","finance.reconcile","monitoring.manage","compliance.manage"]', 1, 1),
   ('role_support_admin', 'support_admin', 'Support Admin', 'Level 3 Specialist handling business complaints, account issues, and routine customer and business support.', 3, '["business.view","support.ticket.view","support.ticket.assign","support.ticket.resolve","support.ticket.escalate"]', 1, 1),
-  ('role_operations_admin', 'operations_admin', 'Operations Admin', 'Level 3 Specialist handling business onboarding, verification reviews, and operational quality checks.', 3, '["business.view","business.verify","support.ticket.view","support.ticket.resolve","support.ticket.escalate"]', 1, 1),
-  ('role_billing_admin', 'billing_admin', 'Billing Admin', 'Level 3 Specialist handling subscription inquiries, invoices, and payment complaint resolution.', 3, '["business.view","subscription.view","billing.view","support.ticket.view","support.ticket.resolve","support.ticket.escalate"]', 1, 1),
-  ('role_technical_support', 'technical_support', 'Technical Support', 'Level 3 Specialist handling technical troubleshooting, software defect investigation, and technical escalations.', 3, '["business.view","support.ticket.view","support.ticket.assign","support.ticket.resolve","support.ticket.escalate","platform.health.view"]', 1, 1);
+  ('role_operations_admin', 'operations_admin', 'Operations Admin', 'Level 3 Specialist handling business onboarding, verification reviews, compliance cases, and operational quality checks.', 3, '["business.view","business.verify","business.support_access","compliance.manage","analytics.view","support.ticket.view","support.ticket.assign","support.ticket.resolve","support.ticket.escalate"]', 1, 1),
+  ('role_billing_admin', 'billing_admin', 'Billing Admin', 'Level 3 Specialist handling subscription inquiries, invoices, refunds, and financial reconciliation workflows.', 3, '["business.view","subscription.view","billing.view","finance.reconcile","analytics.view","support.ticket.view","support.ticket.resolve","support.ticket.escalate"]', 1, 1),
+  ('role_technical_support', 'technical_support', 'Technical Support', 'Level 3 Specialist handling technical troubleshooting, platform health monitoring, incidents, and technical escalations.', 3, '["business.view","business.support_access","support.ticket.view","support.ticket.assign","support.ticket.resolve","support.ticket.escalate","platform.health.view","monitoring.manage"]', 1, 1);
 
 CREATE TABLE IF NOT EXISTS platform_staff_profiles (
   id TEXT PRIMARY KEY,
@@ -2445,4 +2484,156 @@ CREATE TABLE IF NOT EXISTS support_sla_policies (
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE (category, severity)
 );
+
+CREATE TABLE IF NOT EXISTS business_verification_documents (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  document_type TEXT NOT NULL CHECK(document_type IN ('cac_certificate', 'tin_certificate', 'director_id', 'address_proof', 'operating_licence', 'other')),
+  document_title TEXT NOT NULL,
+  original_filename TEXT NOT NULL,
+  mime_type TEXT NOT NULL DEFAULT '',
+  file_size_bytes INTEGER NOT NULL DEFAULT 0,
+  storage_provider TEXT NOT NULL DEFAULT 'local_encrypted',
+  storage_key TEXT NOT NULL,
+  sha256_digest TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'submitted' CHECK(status IN ('submitted', 'under_review', 'approved', 'rejected', 'info_requested')),
+  reviewer_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  reviewer_notes TEXT NOT NULL DEFAULT '',
+  uploaded_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  reviewed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_biz_verif_docs_biz ON business_verification_documents(business_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS business_verification_history (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  previous_status TEXT NOT NULL,
+  new_status TEXT NOT NULL,
+  action TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  checklist_json TEXT NOT NULL DEFAULT '{}',
+  actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  actor_name TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_biz_verif_hist_biz ON business_verification_history(business_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS subscription_refund_requests (
+  id TEXT PRIMARY KEY,
+  refund_ref TEXT NOT NULL UNIQUE,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  subscription_id TEXT REFERENCES subscriptions(id) ON DELETE SET NULL,
+  invoice_id TEXT NOT NULL REFERENCES subscription_invoices(id) ON DELETE CASCADE,
+  payment_id TEXT NOT NULL REFERENCES subscription_payments(id) ON DELETE CASCADE,
+  requested_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  requested_by_name TEXT NOT NULL DEFAULT '',
+  reviewed_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  reviewed_by_name TEXT NOT NULL DEFAULT '',
+  refund_amount REAL NOT NULL CHECK(refund_amount > 0),
+  currency TEXT NOT NULL DEFAULT 'NGN',
+  reason TEXT NOT NULL,
+  provider TEXT NOT NULL DEFAULT '',
+  provider_refund_ref TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending_review' CHECK(status IN ('pending_review', 'approved', 'processing', 'completed', 'rejected', 'failed')),
+  provider_response_json TEXT NOT NULL DEFAULT '{}',
+  revoke_licence INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  reviewed_at TEXT,
+  completed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sub_refund_requests_biz ON subscription_refund_requests(business_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS gnv_reconciliation_records (
+  id TEXT PRIMARY KEY,
+  reconciliation_ref TEXT NOT NULL UNIQUE,
+  scope TEXT NOT NULL DEFAULT 'platform_subscription',
+  business_id TEXT REFERENCES businesses(id) ON DELETE SET NULL,
+  invoice_id TEXT REFERENCES subscription_invoices(id) ON DELETE SET NULL,
+  payment_id TEXT REFERENCES subscription_payments(id) ON DELETE SET NULL,
+  webhook_event_id TEXT REFERENCES payment_webhook_events(id) ON DELETE SET NULL,
+  provider TEXT NOT NULL DEFAULT '',
+  provider_ref TEXT NOT NULL DEFAULT '',
+  expected_amount REAL NOT NULL DEFAULT 0,
+  confirmed_amount REAL NOT NULL DEFAULT 0,
+  currency TEXT NOT NULL DEFAULT 'NGN',
+  discrepancy_type TEXT NOT NULL CHECK(discrepancy_type IN ('matched', 'missing_internal', 'missing_provider', 'amount_mismatch', 'duplicate_webhook', 'status_mismatch', 'manual_adjustment')),
+  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'resolved', 'ignored')),
+  resolution_notes TEXT NOT NULL DEFAULT '',
+  reconciled_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  reconciled_by_name TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_gnv_recon_status ON gnv_reconciliation_records(status, discrepancy_type, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS platform_health_snapshots (
+  id TEXT PRIMARY KEY,
+  verdict TEXT NOT NULL CHECK(verdict IN ('healthy', 'degraded', 'critical')),
+  db_latency_ms INTEGER NOT NULL DEFAULT 0,
+  db_ok INTEGER NOT NULL DEFAULT 1,
+  storage_ok INTEGER NOT NULL DEFAULT 1,
+  email_queue_failed INTEGER NOT NULL DEFAULT 0,
+  webhook_failed_24h INTEGER NOT NULL DEFAULT 0,
+  cron_overdue INTEGER NOT NULL DEFAULT 0,
+  details_json TEXT NOT NULL DEFAULT '{}',
+  recorded_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_platform_health_snap_created ON platform_health_snapshots(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS platform_incidents (
+  id TEXT PRIMARY KEY,
+  incident_ref TEXT NOT NULL UNIQUE,
+  category TEXT NOT NULL CHECK(category IN ('database', 'storage', 'email', 'webhook', 'cron', 'security', 'auth', 'api', 'billing')),
+  severity TEXT NOT NULL DEFAULT 'sev3_medium' CHECK(severity IN ('sev4_low', 'sev3_medium', 'sev2_high', 'sev1_critical')),
+  title TEXT NOT NULL,
+  description TEXT NOT NULL,
+  affected_subsystems_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'investigating', 'identified', 'monitoring', 'resolved')),
+  assigned_team TEXT NOT NULL DEFAULT 'technical_support',
+  assigned_to_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  opened_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  resolved_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  resolution_summary TEXT NOT NULL DEFAULT '',
+  detected_at TEXT NOT NULL DEFAULT (datetime('now')),
+  resolved_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_platform_incidents_status ON platform_incidents(status, severity, detected_at DESC);
+
+CREATE TABLE IF NOT EXISTS platform_incident_events (
+  id TEXT PRIMARY KEY,
+  incident_id TEXT NOT NULL REFERENCES platform_incidents(id) ON DELETE RESTRICT,
+  event_type TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  actor_name TEXT NOT NULL DEFAULT '',
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_platform_incident_events_inc ON platform_incident_events(incident_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS platform_alerts (
+  id TEXT PRIMARY KEY,
+  alert_ref TEXT NOT NULL UNIQUE,
+  alert_domain TEXT NOT NULL CHECK(alert_domain IN ('security', 'operational')),
+  alert_type TEXT NOT NULL,
+  severity TEXT NOT NULL DEFAULT 'medium' CHECK(severity IN ('low', 'medium', 'high', 'critical')),
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  source_entity_type TEXT NOT NULL DEFAULT '',
+  source_entity_id TEXT NOT NULL DEFAULT '',
+  business_id TEXT REFERENCES businesses(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'acknowledged', 'resolved', 'dismissed')),
+  acknowledged_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  resolved_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  resolution_notes TEXT NOT NULL DEFAULT '',
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  detected_at TEXT NOT NULL DEFAULT (datetime('now')),
+  resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_platform_alerts_status ON platform_alerts(alert_domain, status, severity, detected_at DESC);
 `;

@@ -479,26 +479,13 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === 'record_platform_subscription') {
-      const id = newId('sub');
-      const invoiceRef = generateRef('SUB');
-      await withTenantTransaction(session.businessId, (tx) =>
-        tx
-          .prepare(
-            `INSERT INTO platform_subscription_ledger (id, invoice_ref, business_id, plan_name, billing_period, amount, currency, status, payment_ref)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 'paid', ?)`
-          )
-          .run(
-            id,
-            invoiceRef,
-            session.businessId,
-            String(body.planName || 'Hospitality OS Commercial SaaS'),
-            String(body.billingPeriod || 'monthly'),
-            Number(body.amount || 0),
-            String(body.currency || 'NGN'),
-            generateRef('PLT')
-          )
+      return NextResponse.json(
+        {
+          error:
+            'Platform SaaS ledger entries are recorded exclusively from verified GNV subscription settlements and cannot be self-recorded.',
+        },
+        { status: 403 }
       );
-      return NextResponse.json({ ok: true, invoiceRef, settings: await getManagerPaymentSettings(db, session.businessId) }, { status: 201 });
     }
 
     return NextResponse.json({ error: 'Unknown payment settings action' }, { status: 400 });

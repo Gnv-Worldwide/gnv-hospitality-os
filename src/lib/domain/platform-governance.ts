@@ -43,6 +43,8 @@ async function upsertBusinessRestrictionRecord(
     disableNewTransactions?: boolean;
     disableStaffLogin?: boolean;
     fullLockdown?: boolean;
+    restrictedModules?: string[];
+    restrictedBranchIds?: string[];
     now: string;
   }
 ) {
@@ -52,14 +54,21 @@ async function upsertBusinessRestrictionRecord(
   const disableNewTx = params.disableNewTransactions || isSuspended || isRestrictedOrders || params.fullLockdown ? 1 : 0;
   const disableStaff = params.disableStaffLogin || isSuspended || params.fullLockdown ? 1 : 0;
   const fullLock = params.fullLockdown ? 1 : 0;
+  const restrictedModulesJson = JSON.stringify(
+    Array.isArray(params.restrictedModules) ? params.restrictedModules.slice(0, 30) : []
+  );
+  const restrictedBranchIdsJson = JSON.stringify(
+    Array.isArray(params.restrictedBranchIds) ? params.restrictedBranchIds.slice(0, 50) : []
+  );
 
   await tx
     .prepare(
       `INSERT INTO business_restrictions (
          business_id, disable_public_listing, disable_storefront, disable_qr_ordering,
          disable_customer_bookings, disable_new_transactions, disable_staff_login, full_lockdown,
+         restricted_modules_json, restricted_branch_ids_json,
          reason, updated_by_user_id, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (business_id) DO UPDATE SET
          disable_public_listing = EXCLUDED.disable_public_listing,
          disable_storefront = EXCLUDED.disable_storefront,
@@ -68,6 +77,8 @@ async function upsertBusinessRestrictionRecord(
          disable_new_transactions = EXCLUDED.disable_new_transactions,
          disable_staff_login = EXCLUDED.disable_staff_login,
          full_lockdown = EXCLUDED.full_lockdown,
+         restricted_modules_json = EXCLUDED.restricted_modules_json,
+         restricted_branch_ids_json = EXCLUDED.restricted_branch_ids_json,
          reason = EXCLUDED.reason,
          updated_by_user_id = EXCLUDED.updated_by_user_id,
          updated_at = EXCLUDED.updated_at`
@@ -81,6 +92,8 @@ async function upsertBusinessRestrictionRecord(
       disableNewTx,
       disableStaff,
       fullLock,
+      restrictedModulesJson,
+      restrictedBranchIdsJson,
       params.reason,
       params.actorUserId,
       params.now,
@@ -149,7 +162,12 @@ export async function getPlatformGovernanceWorkspace(db: DbClient, caller: Platf
     caller.isRootAdmin ||
     p.has(PLATFORM_PERMISSIONS.FRAUD_FLAG) ||
     p.has(PLATFORM_PERMISSIONS.FRAUD_INVESTIGATE) ||
+    p.has(PLATFORM_PERMISSIONS.COMPLIANCE_MANAGE) ||
     p.has(PLATFORM_PERMISSIONS.BUSINESS_VERIFY);
+  const canViewSupportGrants =
+    caller.isRootAdmin ||
+    p.has(PLATFORM_PERMISSIONS.BUSINESS_SUPPORT_ACCESS) ||
+    p.has(PLATFORM_PERMISSIONS.FRAUD_INVESTIGATE);
   const canRevokeSessions =
     caller.isRootAdmin || p.has(PLATFORM_PERMISSIONS.STAFF_SESSIONS_REVOKE) || p.has(PLATFORM_PERMISSIONS.STAFF_MANAGE);
   const canViewSettings = caller.isRootAdmin || p.has(PLATFORM_PERMISSIONS.PLATFORM_SETTINGS_MANAGE);
@@ -182,6 +200,7 @@ export async function getPlatformGovernanceWorkspace(db: DbClient, caller: Platf
     settingsRows,
     healthStats,
     slaPolicies,
+    supportAccessGrants,
   ] = await Promise.all([
     canViewStaff ? listPlatformStaff(db, caller) : Promise.resolve([]),
     canViewRoles ? listPlatformRoles(db, caller) : Promise.resolve([]),
@@ -370,6 +389,18 @@ export async function getPlatformGovernanceWorkspace(db: DbClient, caller: Platf
       )
       .get(),
     canViewTickets || canViewSettings ? listSupportSlaPolicies(db) : Promise.resolve([]),
+    canViewSupportGrants
+      ? db
+          .prepare(
+            `SELECT g.*, b.name AS business_name, st.full_name AS staff_name, app.full_name AS approved_by_name
+             FROM support_access_grants g
+             JOIN businesses b ON b.id = g.business_id
+             JOIN users st ON st.id = g.staff_user_id
+             LEFT JOIN users app ON app.id = g.approved_by_user_id
+             ORDER BY g.created_at DESC LIMIT 80`
+          )
+          .all()
+      : Promise.resolve([]),
   ]);
 
   // Attach internal notes, public messages, attachments & immutable timeline cleanly to tickets when permitted
@@ -1490,6 +1521,8 @@ export async function executePlatformGovernanceAction(
             disableNewTransactions: Boolean(input.disableNewTransactions),
             disableStaffLogin: Boolean(input.disableStaffLogin),
             fullLockdown: Boolean(input.fullLockdown),
+            restrictedModules: Array.isArray(input.restrictedModules) ? input.restrictedModules.map(String) : undefined,
+            restrictedBranchIds: Array.isArray(input.restrictedBranchIds) ? input.restrictedBranchIds.map(String) : undefined,
             now,
           });
         }
@@ -1611,6 +1644,177 @@ export async function executePlatformGovernanceAction(
           newValue: payload,
         });
         return { ok: true, settings: payload };
+      }
+
+      if (action === 'open_compliance_case' || action === 'update_compliance_case') {
+        if (
+          !caller.isRootAdmin &&
+          !caller.permissionsSet.has(PLATFORM_PERMISSIONS.COMPLIANCE_MANAGE) &&
+          !caller.permissionsSet.has(PLATFORM_PERMISSIONS.FRAUD_FLAG) &&
+          !caller.permissionsSet.has(PLATFORM_PERMISSIONS.FRAUD_INVESTIGATE)
+        ) {
+          throw new AuthError('Missing permission to manage compliance cases', 403, 'FORBIDDEN_PLATFORM_PERMISSION');
+        }
+
+        if (action === 'open_compliance_case') {
+          const businessId = String(input.businessId || '').trim();
+          const flagCategory = String(input.flagCategory || 'kyc_verification').trim();
+          const riskLevel = String(input.riskLevel || 'under_review').trim();
+          const summary = String(input.summary || '').trim();
+          if (!businessId || summary.length < 5) {
+            throw new AuthError('businessId and case summary (min 5 chars) are required', 400, 'INVALID_INPUT');
+          }
+          if (!['normal', 'under_review', 'elevated_risk', 'high_risk', 'critical'].includes(riskLevel)) {
+            throw new AuthError('Invalid risk level', 400, 'INVALID_RISK_LEVEL');
+          }
+          const id = newId('cmp');
+          const caseRef = `CMP-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+          await tx
+            .prepare(
+              `INSERT INTO business_compliance_cases
+               (id, case_ref, business_id, ticket_id, flag_category, risk_level, status, summary, evidence_json,
+                opened_by_user_id, assigned_to_user_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'open', ?, '[]', ?, ?, ?, ?)`
+            )
+            .run(
+              id,
+              caseRef,
+              businessId,
+              input.ticketId ? String(input.ticketId) : null,
+              flagCategory,
+              riskLevel,
+              summary,
+              caller.userId,
+              input.assignedToUserId ? String(input.assignedToUserId) : caller.userId,
+              now,
+              now
+            );
+
+          await recordAuditLog(tx, {
+            businessId: null,
+            actorUserId: caller.userId,
+            actorName: caller.fullName,
+            action: 'compliance_case_opened',
+            entityType: 'business_compliance_case',
+            entityId: id,
+            newValue: { caseRef, businessId, flagCategory, riskLevel, summary },
+          });
+          return { ok: true, caseId: id, caseRef, status: 'open' };
+        }
+
+        const caseId = String(input.caseId || '').trim();
+        const status = String(input.status || 'investigating').trim();
+        const findings = String(input.findings || '').trim();
+        const decision = String(input.decision || '').trim();
+        if (!caseId) throw new AuthError('caseId is required', 400, 'INVALID_INPUT');
+        if (!['open', 'investigating', 'escalated_to_root', 'cleared', 'restricted', 'closed'].includes(status)) {
+          throw new AuthError('Invalid compliance status', 400, 'INVALID_STATE');
+        }
+        const isTerminal = ['cleared', 'restricted', 'closed'].includes(status);
+        await tx
+          .prepare(
+            `UPDATE business_compliance_cases
+             SET status = ?,
+                 findings = COALESCE(NULLIF(?, ''), findings),
+                 decision = COALESCE(NULLIF(?, ''), decision),
+                 decided_by_user_id = CASE WHEN ? = 1 THEN ? ELSE decided_by_user_id END,
+                 decided_at = CASE WHEN ? = 1 THEN ? ELSE decided_at END,
+                 updated_at = ?
+             WHERE id = ?`
+          )
+          .run(status, findings, decision, isTerminal ? 1 : 0, caller.userId, isTerminal ? 1 : 0, now, now, caseId);
+        await recordAuditLog(tx, {
+          businessId: null,
+          actorUserId: caller.userId,
+          actorName: caller.fullName,
+          action: 'compliance_case_updated',
+          entityType: 'business_compliance_case',
+          entityId: caseId,
+          newValue: { status, findings, decision },
+        });
+        return { ok: true, caseId, status };
+      }
+
+      if (action === 'grant_support_access' || action === 'revoke_support_access') {
+        if (!caller.isRootAdmin && !caller.permissionsSet.has(PLATFORM_PERMISSIONS.BUSINESS_SUPPORT_ACCESS)) {
+          throw new AuthError('Missing permission to manage temporary support access grants', 403, 'FORBIDDEN_PLATFORM_PERMISSION');
+        }
+        if (action === 'revoke_support_access') {
+          const grantId = String(input.grantId || '').trim();
+          if (!grantId) throw new AuthError('grantId is required', 400, 'INVALID_INPUT');
+          await tx
+            .prepare(
+              `UPDATE support_access_grants
+               SET status = 'revoked', revoked_at = ?, revoked_by_user_id = ?
+               WHERE id = ? AND status = 'active'`
+            )
+            .run(now, caller.userId, grantId);
+          await recordAuditLog(tx, {
+            businessId: null,
+            actorUserId: caller.userId,
+            actorName: caller.fullName,
+            action: 'support_access_grant_revoked',
+            entityType: 'support_access_grant',
+            entityId: grantId,
+          });
+          return { ok: true, grantId, status: 'revoked' };
+        }
+
+        const businessId = String(input.businessId || '').trim();
+        const ticketId = String(input.ticketId || '').trim();
+        const staffUserId = String(input.staffUserId || caller.userId).trim();
+        const accessScope = input.accessScope === 'config_support' ? 'config_support' : 'read_diagnostics';
+        const allowSensitiveDocs = Boolean(input.allowSensitiveDocs) && (caller.isRootAdmin || caller.isSuperAdmin) ? 1 : 0;
+        const reason = String(input.reason || '').trim();
+        const durationMinutes = Math.min(240, Math.max(15, Number(input.durationMinutes || 60)));
+        if (!businessId || !ticketId || reason.length < 5) {
+          throw new AuthError('businessId, ticketId and justification reason (min 5 chars) are required', 400, 'INVALID_INPUT');
+        }
+
+        const tkt = (await tx
+          .prepare(`SELECT id, business_id FROM support_tickets WHERE id = ? AND business_id = ?`)
+          .get(ticketId, businessId)) as { id: string } | undefined;
+        if (!tkt) throw new AuthError('Support ticket does not belong to target business', 400, 'TICKET_MISMATCH');
+
+        const grantId = newId('sag');
+        const expiresAt = new Date(Date.now() + durationMinutes * 60_000).toISOString();
+        await tx
+          .prepare(
+            `INSERT INTO support_access_grants
+             (id, business_id, ticket_id, staff_user_id, approved_by_user_id, access_scope, allow_sensitive_docs, reason, status, expires_at, owner_notified_at, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`
+          )
+          .run(grantId, businessId, ticketId, staffUserId, caller.userId, accessScope, allowSensitiveDocs, reason, expiresAt, now, now);
+
+        const biz = (await tx.prepare(`SELECT owner_user_id FROM businesses WHERE id = ?`).get(businessId)) as
+          | { owner_user_id?: string | null }
+          | undefined;
+        if (biz?.owner_user_id) {
+          await tx
+            .prepare(
+              `INSERT INTO notifications
+               (id, business_id, recipient_user_id, recipient_role, category, title, message, link_url, is_read, created_at)
+               VALUES (?, ?, ?, 'ceo', 'security', 'Temporary Support Access Granted', ?, '/ceo?tab=settings', 0, ?)`
+            )
+            .run(
+              newId('ntf'),
+              businessId,
+              biz.owner_user_id,
+              `GNV support (${accessScope}) granted time-limited ticket access until ${expiresAt}: ${reason}`,
+              now
+            );
+        }
+
+        await recordAuditLog(tx, {
+          businessId: null,
+          actorUserId: caller.userId,
+          actorName: caller.fullName,
+          action: 'support_access_grant_issued',
+          entityType: 'support_access_grant',
+          entityId: grantId,
+          newValue: { businessId, ticketId, staffUserId, accessScope, allowSensitiveDocs, expiresAt, reason },
+        });
+        return { ok: true, grantId, expiresAt, status: 'active' };
       }
 
       if (action === 'upsert_sla_policy') {

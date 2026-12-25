@@ -26,6 +26,10 @@ export async function POST(req: NextRequest) {
       restrict_business: PLATFORM_PERMISSIONS.BUSINESS_RESTRICT,
       lift_restriction: PLATFORM_PERMISSIONS.BUSINESS_ACTIVATE,
       request_business_deletion: PLATFORM_PERMISSIONS.BUSINESS_DELETE_REQUEST,
+      open_compliance_case: PLATFORM_PERMISSIONS.COMPLIANCE_MANAGE,
+      update_compliance_case: PLATFORM_PERMISSIONS.COMPLIANCE_MANAGE,
+      grant_support_access: PLATFORM_PERMISSIONS.BUSINESS_SUPPORT_ACCESS,
+      revoke_support_access: PLATFORM_PERMISSIONS.BUSINESS_SUPPORT_ACCESS,
       update_platform_settings: PLATFORM_PERMISSIONS.PLATFORM_SETTINGS_MANAGE,
       upsert_sla_policy: PLATFORM_PERMISSIONS.PLATFORM_SETTINGS_MANAGE,
     };

@@ -289,7 +289,7 @@ export function assertRecentPlatformAuth(
 
 export async function requirePlatformPermission(
   sessionOrReq: NextRequest | AuthSession,
-  permission: PlatformPermission,
+  permission: PlatformPermission | PlatformPermission[],
   options?: {
     db?: DbClient;
     inPlatformTx?: boolean;
@@ -325,8 +325,9 @@ export async function requirePlatformPermission(
   }
   assertRecentPlatformAuth(session, authority, options?.recentAuthMaxAgeMs ?? 60 * 60 * 1000);
 
-  if (!authority.isRootAdmin && !authority.permissionsSet.has(permission)) {
-    throw new AuthError(`Missing required platform permission: ${permission}`, 403, 'FORBIDDEN_PLATFORM_PERMISSION');
+  const requiredList = Array.isArray(permission) ? permission : [permission];
+  if (!authority.isRootAdmin && !requiredList.some((p) => authority.permissionsSet.has(p))) {
+    throw new AuthError(`Missing required platform permission: ${requiredList.join(' or ')}`, 403, 'FORBIDDEN_PLATFORM_PERMISSION');
   }
 
   if (
@@ -352,7 +353,7 @@ export async function requirePlatformPermission(
  */
 export async function runWithPlatformAdminContext<T>(
   sessionOrReq: NextRequest | AuthSession,
-  permission: PlatformPermission,
+  permission: PlatformPermission | PlatformPermission[],
   handler: (ctx: { session: AuthSession; authority: PlatformAuthority; tx: DbClient }) => Promise<T>,
   options?: {
     targetBusinessId?: string | null;

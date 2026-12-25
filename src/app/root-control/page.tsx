@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import {
+  Activity,
   AlertTriangle,
   BarChart3,
   Bell,
@@ -14,6 +15,7 @@ import {
   RefreshCw,
   Settings,
   ShieldCheck,
+  TrendingUp,
   Users,
 } from 'lucide-react';
 import { PortalShell, NavItem } from '@/components/ui/PortalShell';
@@ -26,6 +28,9 @@ import {
   PlatformEscalationsAndGovernancePanel,
   PlatformTicketWorkspace,
 } from '@/components/platform/PlatformGovernanceSubpanels';
+import { EnterpriseVerificationPanel } from '@/components/platform/EnterpriseVerificationPanel';
+import { GnvFinancialIntelligencePanel } from '@/components/platform/GnvFinancialIntelligencePanel';
+import { PlatformAnalyticsAndMonitoringPanel } from '@/components/platform/PlatformAnalyticsAndMonitoringPanel';
 
 export default function RootControlCentrePage() {
   const router = useRouter();
@@ -130,6 +135,10 @@ export default function RootControlCentrePage() {
 
   const navItems: NavItem[] = [
     { id: 'overview', label: 'Overview & Platform Stats', icon: <BarChart3 className="w-4 h-4" /> },
+    { id: 'finance', label: 'GNV Financial Intelligence', icon: <TrendingUp className="w-4 h-4" /> },
+    { id: 'analytics', label: 'Business Analytics', icon: <BarChart3 className="w-4 h-4" /> },
+    { id: 'businesses', label: 'Businesses & Verification', icon: <Building2 className="w-4 h-4" />, badge: stats.active_businesses },
+    { id: 'monitoring', label: 'Health & Incidents', icon: <Activity className="w-4 h-4" /> },
     { id: 'workforce', label: 'Admins, Staff & Roles', icon: <Users className="w-4 h-4" />, badge: staff.length },
     {
       id: 'escalations',
@@ -138,7 +147,6 @@ export default function RootControlCentrePage() {
       badge: Number(stats.pending_escalations || 0) + Number(stats.pending_deletions || 0),
     },
     { id: 'tickets', label: 'All Support Tickets', icon: <LifeBuoy className="w-4 h-4" />, badge: stats.open_tickets },
-    { id: 'businesses', label: 'Platform Businesses', icon: <Building2 className="w-4 h-4" />, badge: stats.active_businesses },
     { id: 'notifications', label: 'Security & Alerts', icon: <Bell className="w-4 h-4" />, badge: unreadNotifs || undefined },
     { id: 'audit', label: 'Audit History', icon: <FileText className="w-4 h-4" /> },
     { id: 'settings', label: 'Platform Settings & Sessions', icon: <Settings className="w-4 h-4" /> },
@@ -270,15 +278,35 @@ export default function RootControlCentrePage() {
           />
         )}
 
+        {activeTab === 'finance' && (
+          <GnvFinancialIntelligencePanel
+            canManageBilling
+            canManageSubscriptions
+            canReconcile
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'analytics' && (
+          <PlatformAnalyticsAndMonitoringPanel mode="analytics" onNotify={notify} />
+        )}
+
+        {activeTab === 'monitoring' && (
+          <PlatformAnalyticsAndMonitoringPanel mode="monitoring" canManageMonitoring onNotify={notify} />
+        )}
+
         {activeTab === 'escalations' && (
           <PlatformEscalationsAndGovernancePanel
             callerAuthority={authority}
             escalations={escalations}
             businesses={businesses}
             riskAssessments={riskAssessments}
+            complianceCases={(workspace.complianceCases as Array<Record<string, unknown>>) || []}
+            supportAccessGrants={(workspace.supportAccessGrants as Array<Record<string, unknown>>) || []}
             restrictions={restrictions}
             deletionRequests={deletionRequests}
             slaPolicies={(workspace.slaPolicies as Array<Record<string, unknown>>) || []}
+            staff={staff}
             onRefresh={loadWorkspace}
             onNotify={notify}
           />
@@ -305,31 +333,7 @@ export default function RootControlCentrePage() {
         )}
 
         {activeTab === 'businesses' && (
-          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 text-xs">
-            <h3 className="text-sm font-bold">All Platform Businesses ({businesses.length})</h3>
-            <div className="space-y-2">
-              {businesses.map((b) => (
-                <div key={String(b.id)} className="rounded-xl bg-[var(--bg-app)] p-3 flex flex-wrap justify-between gap-2">
-                  <div>
-                    <strong className="text-sm">{String(b.name)}</strong>{' '}
-                    <span className="font-mono text-[10px] text-[var(--text-secondary)]">({String(b.id)})</span>
-                    <div className="text-[11px] text-[var(--text-secondary)]">
-                      {String(b.category)} • /{String(b.slug || '')} • Branches: {String(b.branch_count ?? 1)} • Staff:{' '}
-                      {String(b.employee_count ?? 0)}
-                    </div>
-                  </div>
-                  <div className="text-right">
-                    <span className="rounded-full bg-white/10 px-2 py-0.5 text-[10px] font-bold uppercase">
-                      {String(b.status)} • {String(b.plan_code || 'essential')}
-                    </span>
-                    <div className="text-[10px] text-[var(--text-secondary)] mt-1">
-                      Verification: {String(b.verification_status || 'verified')}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
+          <EnterpriseVerificationPanel canVerify onNotify={notify} />
         )}
 
         {activeTab === 'notifications' && (

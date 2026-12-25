@@ -87,6 +87,12 @@ export interface SubscriptionPlanRecord {
   durationDays: number;
   maxStaff: number;
   maxBranches: number;
+  billingInterval: 'monthly' | 'quarterly' | 'annual';
+  trialDurationDays: number;
+  maxStorageMb: number;
+  restrictedModules: string[];
+  upgradePolicy: string;
+  downgradePolicy: string;
   features: SaasFeatureKey[];
   promoDiscountPct: number;
   promoLabel: string;
@@ -196,6 +202,14 @@ export function hydratePlanRow(row: Record<string, unknown>): SubscriptionPlanRe
     durationDays: Number(row.duration_days || 365),
     maxStaff: Number(row.max_staff || 3),
     maxBranches: Number(row.max_branches || 1),
+    billingInterval: (['monthly', 'quarterly', 'annual'].includes(String(row.billing_interval || ''))
+      ? String(row.billing_interval)
+      : 'annual') as 'monthly' | 'quarterly' | 'annual',
+    trialDurationDays: Number(row.trial_duration_days ?? 7),
+    maxStorageMb: Number(row.max_storage_mb ?? 2048),
+    restrictedModules: safeJsonParse<string[]>(row.restricted_modules_json, []),
+    upgradePolicy: String(row.upgrade_policy || 'immediate_prorated'),
+    downgradePolicy: String(row.downgrade_policy || 'end_of_cycle'),
     features: safeJsonParse<SaasFeatureKey[]>(row.features_json, []),
     promoDiscountPct,
     promoLabel: String(row.promo_label || ''),
@@ -298,6 +312,12 @@ export async function createOrUpdatePlan(
     durationDays?: number;
     maxStaff: number;
     maxBranches: number;
+    billingInterval?: 'monthly' | 'quarterly' | 'annual';
+    trialDurationDays?: number;
+    maxStorageMb?: number;
+    restrictedModules?: string[];
+    upgradePolicy?: string;
+    downgradePolicy?: string;
     features: string[];
     promoDiscountPct?: number;
     promoLabel?: string;
@@ -328,7 +348,9 @@ export async function createOrUpdatePlan(
       .prepare(
         `UPDATE subscription_plans
          SET name = ?, description = ?, annual_price = ?, currency = ?, duration_days = ?,
-             max_staff = ?, max_branches = ?, features_json = ?, promo_discount_pct = ?,
+             max_staff = ?, max_branches = ?, billing_interval = ?, trial_duration_days = ?,
+             max_storage_mb = ?, restricted_modules_json = ?, upgrade_policy = ?, downgrade_policy = ?,
+             features_json = ?, promo_discount_pct = ?,
              promo_label = ?, is_custom = ?, is_active = ?, is_archived = ?, sort_order = ?, updated_at = ?
          WHERE id = ?`
       )
@@ -340,6 +362,12 @@ export async function createOrUpdatePlan(
         Number(input.durationDays ?? existing.duration_days ?? 365),
         Number(input.maxStaff),
         Number(input.maxBranches),
+        String(input.billingInterval || existing.billing_interval || 'annual'),
+        Number(input.trialDurationDays ?? existing.trial_duration_days ?? 7),
+        Number(input.maxStorageMb ?? existing.max_storage_mb ?? 2048),
+        JSON.stringify(input.restrictedModules ?? safeJsonParse<string[]>(existing.restricted_modules_json, [])),
+        String(input.upgradePolicy || existing.upgrade_policy || 'immediate_prorated'),
+        String(input.downgradePolicy || existing.downgrade_policy || 'end_of_cycle'),
         JSON.stringify(input.features),
         Number(input.promoDiscountPct ?? existing.promo_discount_pct ?? 0),
         String(input.promoLabel ?? existing.promo_label ?? ''),
@@ -355,8 +383,9 @@ export async function createOrUpdatePlan(
       .prepare(
         `INSERT INTO subscription_plans
          (id, code, name, description, annual_price, currency, duration_days, max_staff, max_branches,
+          billing_interval, trial_duration_days, max_storage_mb, restricted_modules_json, upgrade_policy, downgrade_policy,
           features_json, promo_discount_pct, promo_label, is_custom, is_active, is_archived, sort_order, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         planId,
@@ -368,6 +397,12 @@ export async function createOrUpdatePlan(
         Number(input.durationDays || 365),
         Number(input.maxStaff),
         Number(input.maxBranches),
+        String(input.billingInterval || 'annual'),
+        Number(input.trialDurationDays ?? 7),
+        Number(input.maxStorageMb ?? 2048),
+        JSON.stringify(input.restrictedModules ?? []),
+        String(input.upgradePolicy || 'immediate_prorated'),
+        String(input.downgradePolicy || 'end_of_cycle'),
         JSON.stringify(input.features),
         Number(input.promoDiscountPct || 0),
         String(input.promoLabel || ''),

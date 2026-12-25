@@ -821,21 +821,9 @@ export function PaymentSettingsPanel({
               <div>
                 <h3 className="text-sm font-bold">Platform SaaS Subscription Ledger (Strictly Separated from Sales Revenue)</h3>
                 <p className="text-[var(--text-secondary)]">
-                  HOSPITALITY OS platform billing never mixes with your hotel room, restaurant, or bar customer proceeds.
+                  HOSPITALITY OS platform billing never mixes with your hotel room, restaurant, or bar customer proceeds. Verified subscription settlements appear automatically below.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() =>
-                  runAction(
-                    { action: 'record_platform_subscription', planName: 'Hospitality OS Pro', billingPeriod: 'monthly', amount: 25000, currency },
-                    'Platform subscription invoice recorded cleanly in isolated ledger.'
-                  )
-                }
-                className="px-3 py-1.5 rounded-xl bg-sky-600 text-white font-semibold shrink-0"
-              >
-                + Record SaaS Invoice
-              </button>
             </div>
             {data.platformSubscriptionLedger.length === 0 ? (
               <div className="text-[var(--text-secondary)]">No platform subscription invoices recorded yet.</div>

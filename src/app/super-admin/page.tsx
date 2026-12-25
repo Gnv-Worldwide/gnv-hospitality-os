@@ -42,6 +42,9 @@ const PlatformWorkforcePanel = dynamic(() => import('@/components/platform/Platf
 const PlatformTicketWorkspace = dynamic(() => import('@/components/platform/PlatformGovernanceSubpanels').then((m) => m.PlatformTicketWorkspace), { loading: () => <PanelSkeleton /> });
 const PlatformEscalationsAndGovernancePanel = dynamic(() => import('@/components/platform/PlatformGovernanceSubpanels').then((m) => m.PlatformEscalationsAndGovernancePanel), { loading: () => <PanelSkeleton /> });
 const PlatformAuditSecurityAndAccountPanel = dynamic(() => import('@/components/platform/PlatformGovernanceSubpanels').then((m) => m.PlatformAuditSecurityAndAccountPanel), { loading: () => <PanelSkeleton /> });
+const EnterpriseVerificationPanel = dynamic(() => import('@/components/platform/EnterpriseVerificationPanel').then((m) => m.EnterpriseVerificationPanel), { loading: () => <PanelSkeleton /> });
+const GnvFinancialIntelligencePanel = dynamic(() => import('@/components/platform/GnvFinancialIntelligencePanel').then((m) => m.GnvFinancialIntelligencePanel), { loading: () => <PanelSkeleton /> });
+const PlatformAnalyticsAndMonitoringPanel = dynamic(() => import('@/components/platform/PlatformAnalyticsAndMonitoringPanel').then((m) => m.PlatformAnalyticsAndMonitoringPanel), { loading: () => <PanelSkeleton /> });
 
 export default function GnvSuperAdminPage() {
   const router = useRouter();
@@ -420,7 +423,21 @@ export default function GnvSuperAdminPage() {
   }
 
   const kpis = data.kpis as Record<string, number>;
+  const saRevenueByCurrency = ((data.kpis as Record<string, unknown>)?.revenueByCurrency || []) as Array<{
+    currency: string;
+    grossRevenue: number;
+    refundedAmount: number;
+    netRevenue: number;
+  }>;
+  const nonNgnSubCurrencies = saRevenueByCurrency.filter((c) => c.currency !== 'NGN' && (c.grossRevenue > 0 || c.refundedAmount > 0));
   const businessOwnedVolume = (data.businessOwnedVolume || {}) as Record<string, number | string>;
+  const businessVolByCurrency = ((data.businessOwnedVolume as Record<string, unknown>)?.volumeByCurrency || []) as Array<{
+    currency: string;
+    totalSales: number;
+    totalRefunds: number;
+    txCount: number;
+  }>;
+  const nonNgnBizCurrencies = businessVolByCurrency.filter((c) => c.currency !== 'NGN' && c.totalSales > 0);
   const businesses = (data.businesses || []) as Array<Record<string, unknown>>;
   const payments = (data.payments || []) as Array<Record<string, unknown>>;
   const pendingTransfers = (data.pendingTransfers || []) as Array<Record<string, unknown>>;
@@ -453,6 +470,10 @@ export default function GnvSuperAdminPage() {
     { id: 'rider-pool', label: 'External Rider Pool', icon: <Bike className="w-4 h-4" /> },
     { id: 'enterprise-gov', label: 'KB & Marketplace Controls', icon: <FileText className="w-4 h-4" /> },
     { id: 'catalogue', label: 'Catalogue & QR Domain', icon: <UtensilsCrossed className="w-4 h-4" /> },
+    { id: 'verification', label: 'Business Verification', icon: <Award className="w-4 h-4" /> },
+    { id: 'finance', label: 'Financial Intelligence', icon: <BarChart3 className="w-4 h-4" /> },
+    { id: 'analytics', label: 'Performance Analytics', icon: <Building2 className="w-4 h-4" /> },
+    { id: 'monitoring', label: 'Platform Monitoring', icon: <Settings className="w-4 h-4" /> },
     { id: 'settings', label: 'GNV Settings & Audit', icon: <Settings className="w-4 h-4" /> },
     { id: 'my-account', label: 'My Account & Devices', icon: <ShieldAlert className="w-4 h-4" /> },
   ];
@@ -538,7 +559,16 @@ export default function GnvSuperAdminPage() {
                 ['Trial Conversion Rate', `${Number(kpis.trialConversionRatePct || 0)}%`, `${Number(kpis.convertedTrialsCount || 0)} converted • ${Number(kpis.flaggedTrialClaims || 0)} flagged`, 'text-amber-300'],
                 ['Awaiting Verification', kpis.pendingVerificationCount, `${kpis.pendingTransfersCount} bank transfer(s)`, 'text-sky-400'],
                 ['Expired / Suspended', `${kpis.expiredSubscriptions} / ${kpis.suspendedBusinesses}`, `${kpis.outstandingInvoicesCount} open invoice(s)`, 'text-rose-400'],
-                ['Net Subscription Revenue', formatMoney(kpis.netRevenue, 'NGN'), `Gross: ${formatMoney(kpis.grossRevenue, 'NGN')} • Refunds: ${formatMoney(kpis.refundedAmount, 'NGN')}`, 'text-emerald-400'],
+                [
+                  'Net Subscription Revenue (NGN)',
+                  formatMoney(kpis.netRevenue, 'NGN'),
+                  `Gross: ${formatMoney(kpis.grossRevenue, 'NGN')} • Refunds: ${formatMoney(kpis.refundedAmount, 'NGN')}${
+                    nonNgnSubCurrencies.length > 0
+                      ? ` • Other: ${nonNgnSubCurrencies.map((c) => `${formatMoney(c.netRevenue, c.currency)} (${c.currency})`).join(', ')}`
+                      : ''
+                  }`,
+                  'text-emerald-400',
+                ],
               ].map(([label, val, sub, cls]) => (
                 <div key={String(label)} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
                   <div className="text-[11px] text-[var(--text-secondary)]">{label}</div>
@@ -564,12 +594,15 @@ export default function GnvSuperAdminPage() {
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                 <div className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3">
-                  <div className="text-[11px] text-[var(--text-secondary)]">Total Business Customer Volume</div>
+                  <div className="text-[11px] text-[var(--text-secondary)]">Total Business Customer Volume (NGN)</div>
                   <div className="text-base font-bold tabular-nums mt-0.5">
                     {formatMoney(Number(businessOwnedVolume.totalBusinessCustomerSales || 0), 'NGN')}
                   </div>
                   <div className="text-[10px] text-[var(--text-secondary)]">
                     {Number(businessOwnedVolume.completedTransactionsCount || 0)} settled tx across {Number(businessOwnedVolume.transactingBusinessesCount || 0)} biz
+                    {nonNgnBizCurrencies.length > 0
+                      ? ` • Other: ${nonNgnBizCurrencies.map((c) => `${formatMoney(c.totalSales, c.currency)} (${c.currency})`).join(', ')}`
+                      : ''}
                   </div>
                 </div>
                 <div className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3">
@@ -1574,10 +1607,33 @@ export default function GnvSuperAdminPage() {
               restrictions={(govWorkspace.restrictions as Array<Record<string, unknown>>) || []}
               deletionRequests={(govWorkspace.deletionRequests as Array<Record<string, unknown>>) || []}
               slaPolicies={(govWorkspace.slaPolicies as Array<Record<string, unknown>>) || []}
+              complianceCases={(govWorkspace.complianceCases as Array<Record<string, unknown>>) || []}
+              supportAccessGrants={(govWorkspace.supportAccessGrants as Array<Record<string, unknown>>) || []}
+              staff={(govWorkspace.staff as Array<Record<string, unknown>>) || []}
               onRefresh={loadAll}
               onNotify={notifyGov}
             />
           </div>
+        )}
+
+        {/* STAGE 4A: BUSINESS VERIFICATION & KYC */}
+        {activeTab === 'verification' && (
+          <EnterpriseVerificationPanel canVerify onNotify={(m, isErr) => notifyGov(m, Boolean(isErr))} />
+        )}
+
+        {/* STAGE 4B/4C: GNV SAAS FINANCIAL INTELLIGENCE & RECONCILIATION */}
+        {activeTab === 'finance' && (
+          <GnvFinancialIntelligencePanel canManageBilling canManageSubscriptions canReconcile onNotify={(m, isErr) => notifyGov(m, Boolean(isErr))} />
+        )}
+
+        {/* STAGE 4D: PLATFORM & BRANCH PERFORMANCE ANALYTICS */}
+        {activeTab === 'analytics' && (
+          <PlatformAnalyticsAndMonitoringPanel mode="analytics" onNotify={(m, isErr) => notifyGov(m, Boolean(isErr))} />
+        )}
+
+        {/* STAGE 4E: PLATFORM MONITORING, CRONS & INCIDENTS */}
+        {activeTab === 'monitoring' && (
+          <PlatformAnalyticsAndMonitoringPanel mode="monitoring" canManageMonitoring onNotify={(m, isErr) => notifyGov(m, Boolean(isErr))} />
         )}
 
         {/* ACCOUNT & DEVICE SESSIONS */}

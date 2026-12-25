@@ -56,6 +56,7 @@ const PaymentSettingsPanel = dynamic(() => import('@/components/manager/PaymentS
 const ApprovalsManagerPanel = dynamic(() => import('@/components/manager/ApprovalsAndCashiersPanel').then((m) => m.ApprovalsManagerPanel), { loading: () => <PanelSkeleton /> });
 const CashiersAndStockAuditsPanel = dynamic(() => import('@/components/manager/ApprovalsAndCashiersPanel').then((m) => m.CashiersAndStockAuditsPanel), { loading: () => <PanelSkeleton /> });
 const SubscriptionManagementPanel = dynamic(() => import('@/components/manager/SubscriptionManagementPanel').then((m) => m.SubscriptionManagementPanel), { loading: () => <PanelSkeleton /> });
+const EnterpriseVerificationPanel = dynamic(() => import('@/components/platform/EnterpriseVerificationPanel').then((m) => m.EnterpriseVerificationPanel), { loading: () => <PanelSkeleton /> });
 const BusinessEmailPreferencesPanel = dynamic(() => import('@/components/manager/BusinessEmailPreferencesPanel').then((m) => m.BusinessEmailPreferencesPanel), { loading: () => <PanelSkeleton /> });
 const DeviceSessionsPanel = dynamic(() => import('@/components/ui/DeviceSessionsPanel').then((m) => m.DeviceSessionsPanel), { loading: () => <PanelSkeleton /> });
 const DeliveryControlCentrePanel = dynamic(() => import('@/components/manager/DeliveryControlCentrePanel').then((m) => m.DeliveryControlCentrePanel), { loading: () => <PanelSkeleton /> });
@@ -300,6 +301,7 @@ function CeoPortalContent() {
     { id: 'loss-prevention', label: 'Loss Prevention', icon: <ShieldAlert className="w-4 h-4" />, badge: openAlerts.length },
     { id: 'payment-settings', label: 'Payment Ownership', icon: <CreditCard className="w-4 h-4" /> },
     { id: 'subscription', label: 'Subscription & Seats', icon: <Award className="w-4 h-4" /> },
+    { id: 'verification', label: 'KYC & Verification', icon: <ShieldCheck className="w-4 h-4" /> },
     { id: 'onboarding', label: 'Onboarding Setup', icon: <Sparkles className="w-4 h-4" /> },
     { id: 'settings', label: 'Business Settings', icon: <Settings className="w-4 h-4" /> },
   ];
@@ -829,6 +831,9 @@ function CeoPortalContent() {
         {activeTab === 'payment-settings' && <PaymentSettingsPanel branches={branches} onChanged={loadAll} />}
         {activeTab === 'subscription' && (
           <SubscriptionManagementPanel initialSection="subscription" onNavigateTab={setActiveTab} onStatusUpdated={loadAll} />
+        )}
+        {activeTab === 'verification' && (
+          <EnterpriseVerificationPanel selfMode businessId={String(business?.id || '')} onNotify={(m, isErr) => showMsg(m, Boolean(isErr))} />
         )}
         {activeTab === 'onboarding' && (
           <SubscriptionManagementPanel initialSection="onboarding" onNavigateTab={setActiveTab} onStatusUpdated={loadAll} />

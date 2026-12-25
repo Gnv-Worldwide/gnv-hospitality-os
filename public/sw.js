@@ -1,5 +1,5 @@
-const CACHE_NAME = 'hospitality-os-shell-v3';
-const STATIC_CACHE = 'hospitality-os-static-v3';
+const CACHE_NAME = 'hospitality-os-shell-v4';
+const STATIC_CACHE = 'hospitality-os-static-v4';
 const APP_SHELL_URLS = [
   '/',
   '/offline',
@@ -67,6 +67,8 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
+  // Never cache unhashed Next.js dev chunks or local QA traffic on localhost
+  if (url.hostname === '127.0.0.1' || url.hostname === 'localhost') return;
 
   // Never cache API responses in the service worker (authorized IndexedDB cache stores scoped non-secret snapshots only)
   if (url.pathname.startsWith('/api/')) {

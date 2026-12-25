@@ -778,6 +778,235 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_business_deletion_requests_biz ON business_deletion_requests(business_id, status, created_at DESC);
   `);
 
+  // Stage 4 SQLite schema parity upgrades
+  ensureColumnSqlite(database, 'businesses', 'verification_submitted_at', 'TEXT');
+  ensureColumnSqlite(database, 'businesses', 'verification_reviewed_at', 'TEXT');
+  ensureColumnSqlite(database, 'businesses', 'verification_reviewed_by', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'businesses', 'verification_rejection_reason', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'businesses', 'verification_notes', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'businesses', 'verification_checklist_json', "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumnSqlite(database, 'business_profiles', 'registered_name', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'business_profiles', 'trading_name', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'business_profiles', 'registration_number', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'business_profiles', 'authorized_representatives_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumnSqlite(database, 'subscription_plans', 'billing_interval', "TEXT NOT NULL DEFAULT 'annual'");
+  ensureColumnSqlite(database, 'subscription_plans', 'trial_duration_days', 'INTEGER NOT NULL DEFAULT 7');
+  ensureColumnSqlite(database, 'subscription_plans', 'max_storage_mb', 'INTEGER NOT NULL DEFAULT 2048');
+  ensureColumnSqlite(database, 'subscription_plans', 'restricted_modules_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumnSqlite(database, 'subscription_plans', 'upgrade_policy', "TEXT NOT NULL DEFAULT 'immediate_prorated'");
+  ensureColumnSqlite(database, 'subscription_plans', 'downgrade_policy', "TEXT NOT NULL DEFAULT 'end_of_cycle'");
+  ensureColumnSqlite(database, 'subscriptions', 'billing_interval', "TEXT NOT NULL DEFAULT 'annual'");
+  ensureColumnSqlite(database, 'licences', 'revoked_at', 'TEXT');
+  ensureColumnSqlite(database, 'licences', 'revoked_by_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'licences', 'revocation_reason', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'licences', 'renewal_count', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'licences', 'last_validated_at', 'TEXT');
+  ensureColumnSqlite(database, 'platform_subscription_ledger', 'subscription_id', 'TEXT REFERENCES subscriptions(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'platform_subscription_ledger', 'invoice_id', 'TEXT REFERENCES subscription_invoices(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'platform_subscription_ledger', 'payment_id', 'TEXT REFERENCES subscription_payments(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'platform_subscription_ledger', 'provider', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'platform_subscription_ledger', 'entry_type', "TEXT NOT NULL DEFAULT 'charge'");
+  ensureColumnSqlite(database, 'platform_subscription_ledger', 'reconciliation_status', "TEXT NOT NULL DEFAULT 'unreconciled'");
+  ensureColumnSqlite(database, 'platform_subscription_ledger', 'reconciled_at', 'TEXT');
+  ensureColumnSqlite(database, 'platform_subscription_ledger', 'reconciled_by_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+  ensureColumnSqlite(database, 'platform_subscription_ledger', 'notes', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'platform_subscription_ledger', 'refund_ref', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'payment_webhook_events', 'event_type', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'payment_webhook_events', 'provider_event_id', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'payment_webhook_events', 'signature_valid', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumnSqlite(database, 'payment_webhook_events', 'error_message', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'payment_webhook_events', 'retry_count', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'payment_webhook_events', 'replayed_at', 'TEXT');
+  ensureColumnSqlite(database, 'payment_webhook_events', 'replayed_by_user_id', 'TEXT REFERENCES users(id) ON DELETE SET NULL');
+
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS business_verification_documents (
+      id TEXT PRIMARY KEY,
+      business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+      document_type TEXT NOT NULL CHECK(document_type IN ('cac_certificate', 'tin_certificate', 'director_id', 'address_proof', 'operating_licence', 'other')),
+      document_title TEXT NOT NULL,
+      original_filename TEXT NOT NULL,
+      mime_type TEXT NOT NULL DEFAULT '',
+      file_size_bytes INTEGER NOT NULL DEFAULT 0,
+      storage_provider TEXT NOT NULL DEFAULT 'local_encrypted',
+      storage_key TEXT NOT NULL,
+      sha256_digest TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'submitted' CHECK(status IN ('submitted', 'under_review', 'approved', 'rejected', 'info_requested')),
+      reviewer_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      reviewer_notes TEXT NOT NULL DEFAULT '',
+      uploaded_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      reviewed_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_biz_verif_docs_biz ON business_verification_documents(business_id, status, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS business_verification_history (
+      id TEXT PRIMARY KEY,
+      business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+      previous_status TEXT NOT NULL,
+      new_status TEXT NOT NULL,
+      action TEXT NOT NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      reason TEXT NOT NULL DEFAULT '',
+      checklist_json TEXT NOT NULL DEFAULT '{}',
+      actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      actor_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_biz_verif_hist_biz ON business_verification_history(business_id, created_at DESC);
+
+    CREATE TRIGGER IF NOT EXISTS trg_biz_verif_hist_no_update
+      BEFORE UPDATE ON business_verification_history
+    BEGIN
+      SELECT RAISE(ABORT, 'Business verification history is immutable');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_biz_verif_hist_no_delete
+      BEFORE DELETE ON business_verification_history
+    BEGIN
+      SELECT RAISE(ABORT, 'Business verification history is immutable');
+    END;
+
+    CREATE TABLE IF NOT EXISTS subscription_refund_requests (
+      id TEXT PRIMARY KEY,
+      refund_ref TEXT NOT NULL UNIQUE,
+      business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+      subscription_id TEXT REFERENCES subscriptions(id) ON DELETE SET NULL,
+      invoice_id TEXT NOT NULL REFERENCES subscription_invoices(id) ON DELETE CASCADE,
+      payment_id TEXT NOT NULL REFERENCES subscription_payments(id) ON DELETE CASCADE,
+      requested_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      requested_by_name TEXT NOT NULL DEFAULT '',
+      reviewed_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      reviewed_by_name TEXT NOT NULL DEFAULT '',
+      refund_amount REAL NOT NULL CHECK(refund_amount > 0),
+      currency TEXT NOT NULL DEFAULT 'NGN',
+      reason TEXT NOT NULL,
+      provider TEXT NOT NULL DEFAULT '',
+      provider_refund_ref TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending_review' CHECK(status IN ('pending_review', 'approved', 'processing', 'completed', 'rejected', 'failed')),
+      provider_response_json TEXT NOT NULL DEFAULT '{}',
+      revoke_licence INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      reviewed_at TEXT,
+      completed_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_sub_refund_requests_biz ON subscription_refund_requests(business_id, status, created_at DESC);
+
+    CREATE TRIGGER IF NOT EXISTS trg_platform_ledger_no_delete
+      BEFORE DELETE ON platform_subscription_ledger
+    BEGIN
+      SELECT RAISE(ABORT, 'Platform subscription ledger entries cannot be deleted');
+    END;
+
+    CREATE TABLE IF NOT EXISTS gnv_reconciliation_records (
+      id TEXT PRIMARY KEY,
+      reconciliation_ref TEXT NOT NULL UNIQUE,
+      scope TEXT NOT NULL DEFAULT 'platform_subscription',
+      business_id TEXT REFERENCES businesses(id) ON DELETE SET NULL,
+      invoice_id TEXT REFERENCES subscription_invoices(id) ON DELETE SET NULL,
+      payment_id TEXT REFERENCES subscription_payments(id) ON DELETE SET NULL,
+      webhook_event_id TEXT REFERENCES payment_webhook_events(id) ON DELETE SET NULL,
+      provider TEXT NOT NULL DEFAULT '',
+      provider_ref TEXT NOT NULL DEFAULT '',
+      expected_amount REAL NOT NULL DEFAULT 0,
+      confirmed_amount REAL NOT NULL DEFAULT 0,
+      currency TEXT NOT NULL DEFAULT 'NGN',
+      discrepancy_type TEXT NOT NULL CHECK(discrepancy_type IN ('matched', 'missing_internal', 'missing_provider', 'amount_mismatch', 'duplicate_webhook', 'status_mismatch', 'manual_adjustment')),
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'resolved', 'ignored')),
+      resolution_notes TEXT NOT NULL DEFAULT '',
+      reconciled_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      reconciled_by_name TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      resolved_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_gnv_recon_status ON gnv_reconciliation_records(status, discrepancy_type, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS platform_health_snapshots (
+      id TEXT PRIMARY KEY,
+      verdict TEXT NOT NULL CHECK(verdict IN ('healthy', 'degraded', 'critical')),
+      db_latency_ms INTEGER NOT NULL DEFAULT 0,
+      db_ok INTEGER NOT NULL DEFAULT 1,
+      storage_ok INTEGER NOT NULL DEFAULT 1,
+      email_queue_failed INTEGER NOT NULL DEFAULT 0,
+      webhook_failed_24h INTEGER NOT NULL DEFAULT 0,
+      cron_overdue INTEGER NOT NULL DEFAULT 0,
+      details_json TEXT NOT NULL DEFAULT '{}',
+      recorded_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_platform_health_snap_created ON platform_health_snapshots(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS platform_incidents (
+      id TEXT PRIMARY KEY,
+      incident_ref TEXT NOT NULL UNIQUE,
+      category TEXT NOT NULL CHECK(category IN ('database', 'storage', 'email', 'webhook', 'cron', 'security', 'auth', 'api', 'billing')),
+      severity TEXT NOT NULL DEFAULT 'sev3_medium' CHECK(severity IN ('sev4_low', 'sev3_medium', 'sev2_high', 'sev1_critical')),
+      title TEXT NOT NULL,
+      description TEXT NOT NULL,
+      affected_subsystems_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'investigating', 'identified', 'monitoring', 'resolved')),
+      assigned_team TEXT NOT NULL DEFAULT 'technical_support',
+      assigned_to_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      opened_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      resolved_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      resolution_summary TEXT NOT NULL DEFAULT '',
+      detected_at TEXT NOT NULL DEFAULT (datetime('now')),
+      resolved_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_platform_incidents_status ON platform_incidents(status, severity, detected_at DESC);
+
+    CREATE TABLE IF NOT EXISTS platform_incident_events (
+      id TEXT PRIMARY KEY,
+      incident_id TEXT NOT NULL REFERENCES platform_incidents(id) ON DELETE RESTRICT,
+      event_type TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      actor_name TEXT NOT NULL DEFAULT '',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_platform_incident_events_inc ON platform_incident_events(incident_id, created_at ASC);
+
+    CREATE TRIGGER IF NOT EXISTS trg_platform_incident_events_no_update
+      BEFORE UPDATE ON platform_incident_events
+    BEGIN
+      SELECT RAISE(ABORT, 'Platform incident timeline is immutable');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_platform_incident_events_no_delete
+      BEFORE DELETE ON platform_incident_events
+    BEGIN
+      SELECT RAISE(ABORT, 'Platform incident timeline is immutable');
+    END;
+
+    CREATE TABLE IF NOT EXISTS platform_alerts (
+      id TEXT PRIMARY KEY,
+      alert_ref TEXT NOT NULL UNIQUE,
+      alert_domain TEXT NOT NULL CHECK(alert_domain IN ('security', 'operational')),
+      alert_type TEXT NOT NULL,
+      severity TEXT NOT NULL DEFAULT 'medium' CHECK(severity IN ('low', 'medium', 'high', 'critical')),
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      source_entity_type TEXT NOT NULL DEFAULT '',
+      source_entity_id TEXT NOT NULL DEFAULT '',
+      business_id TEXT REFERENCES businesses(id) ON DELETE SET NULL,
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'acknowledged', 'resolved', 'dismissed')),
+      acknowledged_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      resolved_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      resolution_notes TEXT NOT NULL DEFAULT '',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      detected_at TEXT NOT NULL DEFAULT (datetime('now')),
+      resolved_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_platform_alerts_status ON platform_alerts(alert_domain, status, severity, detected_at DESC);
+
+    UPDATE platform_roles SET permissions_json = '["business.view","business.verify","business.restrict","business.suspend","business.activate","business.archive","business.delete.request","business.delete.approve","business.support_access","subscription.view","subscription.manage","billing.view","billing.manage","support.ticket.view","support.ticket.assign","support.ticket.resolve","support.ticket.escalate","support.kb.manage","staff.view","staff.invite","staff.manage","staff.transfer","staff.sessions.revoke","admin.create","admin.manage","roles.manage","audit.view","fraud.flag","fraud.investigate","platform.settings.manage","platform.health.view","platform.emails.view","platform.emails.manage","analytics.view","finance.reconcile","monitoring.manage","compliance.manage","root.override"]', updated_at = datetime('now') WHERE id = 'role_root_admin' AND is_system = 1;
+    UPDATE platform_roles SET permissions_json = '["business.view","business.verify","business.restrict","business.suspend","business.activate","business.archive","business.delete.request","business.support_access","subscription.view","subscription.manage","billing.view","billing.manage","support.ticket.view","support.ticket.assign","support.ticket.resolve","support.ticket.escalate","support.kb.manage","staff.view","staff.invite","staff.manage","staff.sessions.revoke","roles.manage","audit.view","fraud.flag","fraud.investigate","platform.settings.manage","platform.health.view","platform.emails.view","platform.emails.manage","analytics.view","finance.reconcile","monitoring.manage","compliance.manage"]', updated_at = datetime('now') WHERE id = 'role_super_admin' AND is_system = 1;
+    UPDATE platform_roles SET permissions_json = '["business.view","business.verify","business.support_access","compliance.manage","analytics.view","support.ticket.view","support.ticket.assign","support.ticket.resolve","support.ticket.escalate"]', updated_at = datetime('now') WHERE id = 'role_operations_admin' AND is_system = 1;
+    UPDATE platform_roles SET permissions_json = '["business.view","subscription.view","billing.view","finance.reconcile","analytics.view","support.ticket.view","support.ticket.resolve","support.ticket.escalate"]', updated_at = datetime('now') WHERE id = 'role_billing_admin' AND is_system = 1;
+    UPDATE platform_roles SET permissions_json = '["business.view","business.support_access","support.ticket.view","support.ticket.assign","support.ticket.resolve","support.ticket.escalate","platform.health.view","monitoring.manage"]', updated_at = datetime('now') WHERE id = 'role_technical_support' AND is_system = 1;
+  `);
+
   database.exec(`
     INSERT OR IGNORE INTO platform_staff_profiles (
       id, user_id, role_id, department, job_title,

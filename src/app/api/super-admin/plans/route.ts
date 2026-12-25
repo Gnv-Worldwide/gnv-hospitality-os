@@ -67,6 +67,14 @@ export async function POST(req: NextRequest) {
         durationDays: body.durationDays ? Number(body.durationDays) : 365,
         maxStaff: Number(body.maxStaff ?? 3),
         maxBranches: Number(body.maxBranches ?? 1),
+        billingInterval: ['monthly', 'quarterly', 'annual'].includes(String(body.billingInterval || ''))
+          ? (String(body.billingInterval) as 'monthly' | 'quarterly' | 'annual')
+          : undefined,
+        trialDurationDays: body.trialDurationDays !== undefined ? Number(body.trialDurationDays) : undefined,
+        maxStorageMb: body.maxStorageMb !== undefined ? Number(body.maxStorageMb) : undefined,
+        restrictedModules: Array.isArray(body.restrictedModules) ? body.restrictedModules.map(String) : undefined,
+        upgradePolicy: body.upgradePolicy ? String(body.upgradePolicy) : undefined,
+        downgradePolicy: body.downgradePolicy ? String(body.downgradePolicy) : undefined,
         features: Array.isArray(body.features) ? body.features.map(String) : [],
         promoDiscountPct: body.promoDiscountPct !== undefined ? Number(body.promoDiscountPct) : 0,
         promoLabel: body.promoLabel !== undefined ? String(body.promoLabel) : '',

@@ -5,6 +5,7 @@ function runAdminTx<T>(db: DbClient, actorUserId: string, fn: (tx: DbClient) => 
   return db.dialect === 'postgres' ? withPlatformAdminTransaction(actorUserId, fn) : withTransaction(fn);
 }
 import { recordAuditLog } from '@/lib/domain/audit';
+import { createOrExecuteSubscriptionRefund } from '@/lib/domain/gnv-finance';
 import { evaluateProductionReadiness } from '@/lib/config/production-readiness';
 import { DomainError, generateRef, safeJsonParse } from '@/lib/utils/format';
 import { issueOrUpdateLicenceForSubscription, LicenceStatus } from './licensing';
@@ -165,50 +166,110 @@ export async function getSuperAdminOverview(
     paymentArgs.push(filters.paymentMethod);
   }
 
-  const allSubPayments = (await db
+  const [aggRows, currencyRows, planRows, monthRows, annualRows, allSubPayments] = await Promise.all([
+    db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN sp.status = 'paid' THEN sp.amount ELSE 0 END), 0) AS gross_revenue,
+           COALESCE(SUM(CASE WHEN sp.status = 'refunded' THEN sp.amount ELSE 0 END), 0) AS refunded_amount,
+           SUM(CASE WHEN sp.status = 'failed' THEN 1 ELSE 0 END) AS failed_payments_count,
+           SUM(CASE WHEN sp.status = 'pending_verification' THEN 1 ELSE 0 END) AS pending_transfers_count,
+           COALESCE(SUM(CASE WHEN sp.status = 'paid' AND si.billing_action = 'renewal' THEN sp.amount ELSE 0 END), 0) AS renewal_revenue,
+           COALESCE(SUM(CASE WHEN sp.status = 'paid' AND COALESCE(si.billing_action, 'initial') != 'renewal' THEN sp.amount ELSE 0 END), 0) AS new_sub_revenue
+         FROM subscription_payments sp
+         JOIN subscription_invoices si ON si.id = sp.invoice_id
+         WHERE COALESCE(NULLIF(UPPER(sp.currency), ''), 'NGN') = 'NGN' AND ${paymentWhere.join(' AND ')}`
+      )
+      .get(...paymentArgs) as Promise<Record<string, unknown> | undefined>,
+    db
+      .prepare(
+        `SELECT
+           COALESCE(NULLIF(UPPER(sp.currency), ''), 'NGN') AS currency,
+           COALESCE(SUM(CASE WHEN sp.status = 'paid' THEN sp.amount ELSE 0 END), 0) AS gross_revenue,
+           COALESCE(SUM(CASE WHEN sp.status = 'refunded' THEN sp.amount ELSE 0 END), 0) AS refunded_amount,
+           COALESCE(SUM(CASE WHEN sp.status = 'paid' AND si.billing_action = 'renewal' THEN sp.amount ELSE 0 END), 0) AS renewal_revenue,
+           COALESCE(SUM(CASE WHEN sp.status = 'paid' AND COALESCE(si.billing_action, 'initial') != 'renewal' THEN sp.amount ELSE 0 END), 0) AS new_sub_revenue
+         FROM subscription_payments sp
+         JOIN subscription_invoices si ON si.id = sp.invoice_id
+         WHERE ${paymentWhere.join(' AND ')}
+         GROUP BY COALESCE(NULLIF(UPPER(sp.currency), ''), 'NGN')
+         ORDER BY currency ASC`
+      )
+      .all(...paymentArgs) as Promise<Array<Record<string, unknown>>>,
+    db
+      .prepare(
+        `SELECT si.plan_name AS label, COALESCE(SUM(sp.amount), 0) AS amount
+         FROM subscription_payments sp
+         JOIN subscription_invoices si ON si.id = sp.invoice_id
+         WHERE sp.status = 'paid' AND COALESCE(NULLIF(UPPER(sp.currency), ''), 'NGN') = 'NGN' AND ${paymentWhere.join(' AND ')}
+         GROUP BY si.plan_name
+         ORDER BY amount DESC`
+      )
+      .all(...paymentArgs) as Promise<Array<{ label: string; amount: number }>>,
+    db
+      .prepare(
+        `SELECT SUBSTR(CAST(sp.created_at AS TEXT), 1, 7) AS label, COALESCE(SUM(sp.amount), 0) AS amount
+         FROM subscription_payments sp
+         JOIN subscription_invoices si ON si.id = sp.invoice_id
+         WHERE sp.status = 'paid' AND COALESCE(NULLIF(UPPER(sp.currency), ''), 'NGN') = 'NGN' AND ${paymentWhere.join(' AND ')}
+         GROUP BY SUBSTR(CAST(sp.created_at AS TEXT), 1, 7)
+         ORDER BY label ASC`
+      )
+      .all(...paymentArgs) as Promise<Array<{ label: string; amount: number }>>,
+    db
+      .prepare(
+        `SELECT SUBSTR(CAST(sp.created_at AS TEXT), 1, 4) AS label, COALESCE(SUM(sp.amount), 0) AS amount
+         FROM subscription_payments sp
+         JOIN subscription_invoices si ON si.id = sp.invoice_id
+         WHERE sp.status = 'paid' AND COALESCE(NULLIF(UPPER(sp.currency), ''), 'NGN') = 'NGN' AND ${paymentWhere.join(' AND ')}
+         GROUP BY SUBSTR(CAST(sp.created_at AS TEXT), 1, 4)
+         ORDER BY label ASC`
+      )
+      .all(...paymentArgs) as Promise<Array<{ label: string; amount: number }>>,
+    db
+      .prepare(
+        `SELECT sp.*, b.name AS business_name, si.invoice_number, si.plan_name, si.billing_action
+         FROM subscription_payments sp
+         JOIN businesses b ON b.id = sp.business_id
+         JOIN subscription_invoices si ON si.id = sp.invoice_id
+         WHERE ${paymentWhere.join(' AND ')}
+         ORDER BY sp.created_at DESC LIMIT 200`
+      )
+      .all(...paymentArgs) as Promise<Array<Record<string, unknown>>>,
+  ]);
+
+  const failedCountRows = (await db
     .prepare(
-      `SELECT sp.*, b.name AS business_name, si.invoice_number, si.plan_name, si.billing_action
+      `SELECT
+         SUM(CASE WHEN sp.status = 'failed' THEN 1 ELSE 0 END) AS failed_payments_count,
+         SUM(CASE WHEN sp.status = 'pending_verification' THEN 1 ELSE 0 END) AS pending_transfers_count
        FROM subscription_payments sp
-       JOIN businesses b ON b.id = sp.business_id
        JOIN subscription_invoices si ON si.id = sp.invoice_id
-       WHERE ${paymentWhere.join(' AND ')}
-       ORDER BY sp.created_at DESC LIMIT 200`
+       WHERE ${paymentWhere.join(' AND ')}`
     )
-    .all(...paymentArgs)) as Array<Record<string, unknown>>;
+    .get(...paymentArgs)) as Record<string, unknown> | undefined;
 
-  let grossRevenue = 0;
-  let refundedAmount = 0;
-  let failedPaymentsCount = 0;
-  let pendingTransfersCount = 0;
-  let newSubscriptionRevenue = 0;
-  let renewalRevenue = 0;
-  const revenueByPlanMap = new Map<string, number>();
-  const monthlyRevenueMap = new Map<string, number>();
-  const annualRevenueMap = new Map<string, number>();
-
-  for (const p of allSubPayments) {
-    const st = String(p.status);
-    const amt = Number(p.amount || 0);
-    const planName = String(p.plan_name || 'Unknown');
-    const dt = String(p.created_at || '');
-    const ym = dt.slice(0, 7);
-    const yr = dt.slice(0, 4);
-
-    if (st === 'paid') {
-      grossRevenue += amt;
-      revenueByPlanMap.set(planName, (revenueByPlanMap.get(planName) || 0) + amt);
-      if (ym) monthlyRevenueMap.set(ym, (monthlyRevenueMap.get(ym) || 0) + amt);
-      if (yr) annualRevenueMap.set(yr, (annualRevenueMap.get(yr) || 0) + amt);
-      if (String(p.billing_action) === 'renewal') renewalRevenue += amt;
-      else newSubscriptionRevenue += amt;
-    } else if (st === 'refunded') {
-      refundedAmount += amt;
-    } else if (st === 'failed') {
-      failedPaymentsCount += 1;
-    } else if (st === 'pending_verification') {
-      pendingTransfersCount += 1;
-    }
-  }
+  const grossRevenue = Number(aggRows?.gross_revenue || 0);
+  const refundedAmount = Number(aggRows?.refunded_amount || 0);
+  const failedPaymentsCount = Number(failedCountRows?.failed_payments_count || 0);
+  const pendingTransfersCount = Number(failedCountRows?.pending_transfers_count || 0);
+  const newSubscriptionRevenue = Number(aggRows?.new_sub_revenue || 0);
+  const renewalRevenue = Number(aggRows?.renewal_revenue || 0);
+  const revenueByCurrency = currencyRows.map((c) => {
+    const gross = Number(c.gross_revenue || 0);
+    const refunded = Number(c.refunded_amount || 0);
+    return {
+      currency: String(c.currency || 'NGN'),
+      grossRevenue: gross,
+      refundedAmount: refunded,
+      netRevenue: Math.max(0, gross - refunded),
+      newSubscriptionRevenue: Number(c.new_sub_revenue || 0),
+      renewalRevenue: Number(c.renewal_revenue || 0),
+    };
+  });
+  const revenueByPlanMap = new Map<string, number>(planRows.map((r) => [String(r.label || 'Unknown'), Number(r.amount || 0)]));
+  const monthlyRevenueMap = new Map<string, number>(monthRows.map((r) => [String(r.label || ''), Number(r.amount || 0)]));
+  const annualRevenueMap = new Map<string, number>(annualRows.map((r) => [String(r.label || ''), Number(r.amount || 0)]));
 
   const outstandingInvoices = (await db
     .prepare(
@@ -282,24 +343,41 @@ export async function getSuperAdminOverview(
   // Aggregate business customer transaction statistics for platform visibility ONLY.
   // CRITICAL OWNERSHIP RULE: Business sales belong 100% to the respective hotels/restaurants,
   // settle directly into their own accounts, and are NEVER combined into GNV subscription revenue.
-  const aggBizVol = (await db
-    .prepare(
-      `SELECT
-         COALESCE(SUM(CASE WHEN payment_type IN ('payment','deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS total_business_customer_sales,
-         COALESCE(SUM(CASE WHEN payment_type IN ('refund','reversal') AND status = 'completed' THEN amount ELSE 0 END), 0) AS total_business_refunds,
-         COALESCE(SUM(CASE WHEN payment_type IN ('payment','deposit') AND status = 'completed' AND reservation_id IS NOT NULL THEN amount ELSE 0 END), 0) AS accommodation_volume,
-         COALESCE(SUM(CASE WHEN payment_type IN ('payment','deposit') AND status = 'completed' AND reservation_id IS NULL THEN amount ELSE 0 END), 0) AS orders_and_services_volume,
-         COALESCE(SUM(CASE WHEN payment_type IN ('payment','deposit') AND status = 'completed' AND payment_method = 'paystack' THEN amount ELSE 0 END), 0) AS paystack_business_volume,
-         COALESCE(SUM(CASE WHEN payment_type IN ('payment','deposit') AND status = 'completed' AND payment_method IN ('bank_transfer','virtual_account','pos_card','cash') THEN amount ELSE 0 END), 0) AS direct_bank_pos_cash_volume,
-         COUNT(DISTINCT CASE WHEN payment_type IN ('payment','deposit') AND status = 'completed' THEN business_id END) AS transacting_businesses_count,
-         COUNT(CASE WHEN payment_type IN ('payment','deposit') AND status = 'completed' THEN 1 END) AS completed_transactions_count
-       FROM payments`
-    )
-    .get()) as Record<string, number>;
+  const [aggBizVol, aggBizVolByCurrency] = await Promise.all([
+    db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN p.payment_type IN ('payment','deposit') AND p.status = 'completed' THEN p.amount ELSE 0 END), 0) AS total_business_customer_sales,
+           COALESCE(SUM(CASE WHEN p.payment_type IN ('refund','reversal') AND p.status = 'completed' THEN p.amount ELSE 0 END), 0) AS total_business_refunds,
+           COALESCE(SUM(CASE WHEN p.payment_type IN ('payment','deposit') AND p.status = 'completed' AND p.reservation_id IS NOT NULL THEN p.amount ELSE 0 END), 0) AS accommodation_volume,
+           COALESCE(SUM(CASE WHEN p.payment_type IN ('payment','deposit') AND p.status = 'completed' AND p.reservation_id IS NULL THEN p.amount ELSE 0 END), 0) AS orders_and_services_volume,
+           COALESCE(SUM(CASE WHEN p.payment_type IN ('payment','deposit') AND p.status = 'completed' AND p.payment_method = 'paystack' THEN p.amount ELSE 0 END), 0) AS paystack_business_volume,
+           COALESCE(SUM(CASE WHEN p.payment_type IN ('payment','deposit') AND p.status = 'completed' AND p.payment_method IN ('bank_transfer','virtual_account','pos_card','cash') THEN p.amount ELSE 0 END), 0) AS direct_bank_pos_cash_volume,
+           COUNT(DISTINCT CASE WHEN p.payment_type IN ('payment','deposit') AND p.status = 'completed' THEN p.business_id END) AS transacting_businesses_count,
+           COUNT(CASE WHEN p.payment_type IN ('payment','deposit') AND p.status = 'completed' THEN 1 END) AS completed_transactions_count
+         FROM payments p
+         JOIN businesses b ON b.id = p.business_id
+         WHERE COALESCE(NULLIF(UPPER(b.currency), ''), 'NGN') = 'NGN'`
+      )
+      .get() as Promise<Record<string, number>>,
+    db
+      .prepare(
+        `SELECT
+           COALESCE(NULLIF(UPPER(b.currency), ''), 'NGN') AS currency,
+           COALESCE(SUM(CASE WHEN p.payment_type IN ('payment','deposit') AND p.status = 'completed' THEN p.amount ELSE 0 END), 0) AS total_sales,
+           COALESCE(SUM(CASE WHEN p.payment_type IN ('refund','reversal') AND p.status = 'completed' THEN p.amount ELSE 0 END), 0) AS total_refunds,
+           COUNT(CASE WHEN p.payment_type IN ('payment','deposit') AND p.status = 'completed' THEN 1 END) AS tx_count
+         FROM payments p
+         JOIN businesses b ON b.id = p.business_id
+         GROUP BY COALESCE(NULLIF(UPPER(b.currency), ''), 'NGN')`
+      )
+      .all() as Promise<Array<Record<string, unknown>>>,
+  ]);
 
   const businessOwnedVolume = {
     ownership: 'BUSINESS_OWNED_DIRECT_SETTLEMENT' as const,
     gnvRevenueShare: 0,
+    primaryCurrency: 'NGN',
     totalBusinessCustomerSales: Number(aggBizVol.total_business_customer_sales || 0),
     totalBusinessRefunds: Number(aggBizVol.total_business_refunds || 0),
     accommodationVolume: Number(aggBizVol.accommodation_volume || 0),
@@ -308,6 +386,12 @@ export async function getSuperAdminOverview(
     directBankPosCashVolume: Number(aggBizVol.direct_bank_pos_cash_volume || 0),
     transactingBusinessesCount: Number(aggBizVol.transacting_businesses_count || 0),
     completedTransactionsCount: Number(aggBizVol.completed_transactions_count || 0),
+    volumeByCurrency: aggBizVolByCurrency.map((r) => ({
+      currency: String(r.currency || 'NGN'),
+      totalSales: Number(r.total_sales || 0),
+      totalRefunds: Number(r.total_refunds || 0),
+      txCount: Number(r.tx_count || 0),
+    })),
   };
 
   return {
@@ -319,11 +403,13 @@ export async function getSuperAdminOverview(
       suspendedBusinesses,
       pendingVerificationCount,
       approachingExpiryCount,
+      primaryCurrency: 'NGN',
       grossRevenue,
       refundedAmount,
       netRevenue: Math.max(0, grossRevenue - refundedAmount),
       newSubscriptionRevenue,
       renewalRevenue,
+      revenueByCurrency,
       pendingTransfersCount,
       failedPaymentsCount,
       outstandingInvoicesCount: outstandingInvoices.length,
@@ -784,40 +870,24 @@ export async function adminRefundSubscriptionPayment(
   params: {
     paymentId: string;
     reason: string;
+    refundAmount?: number;
+    revokeLicence?: boolean;
     actorUserId: string;
     actorName: string;
   }
 ) {
   if (!params.reason.trim()) throw new DomainError('Refund reason is required.', 400);
-  return runAdminTx(db, params.actorUserId, async (tx) => {
-    const pay = (await tx
-      .prepare(`SELECT * FROM subscription_payments WHERE id = ?`)
-      .get(params.paymentId)) as Record<string, unknown> | undefined;
-    if (!pay) throw new DomainError('Subscription payment not found.', 404);
-    if (String(pay.status) !== 'paid') throw new DomainError('Only paid transactions can be refunded.', 400);
-
-    await tx
-      .prepare(`UPDATE subscription_payments SET status = 'refunded', rejection_reason = ? WHERE id = ?`)
-      .run(params.reason, params.paymentId);
-    await tx
-      .prepare(`UPDATE subscription_invoices SET status = 'refunded' WHERE id = ?`)
-      .run(String(pay.invoice_id));
-    await tx
-      .prepare(`UPDATE platform_subscription_ledger SET status = 'failed' WHERE payment_ref = ?`)
-      .run(String(pay.payment_ref));
-
-    await recordAuditLog(tx, {
-      businessId: String(pay.business_id),
+  return runAdminTx(db, params.actorUserId, (tx) =>
+    createOrExecuteSubscriptionRefund(tx, {
+      paymentId: params.paymentId,
+      refundAmount: params.refundAmount,
+      reason: params.reason,
+      revokeLicence: params.revokeLicence,
+      executeImmediately: true,
       actorUserId: params.actorUserId,
       actorName: params.actorName,
-      action: 'platform_subscription_refunded',
-      entityType: 'subscription_payment',
-      entityId: params.paymentId,
-      newValue: { amount: pay.amount, paymentRef: pay.payment_ref, reason: params.reason },
-    });
-
-    return { ok: true };
-  });
+    })
+  );
 }
 
 export async function createPromoOffer(

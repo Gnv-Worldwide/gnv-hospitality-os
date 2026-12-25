@@ -1523,16 +1523,16 @@ export async function activateOrRenewSubscriptionFromVerifiedPayment(
       );
   }
 
-  // Preserve any intentional Root/Admin lock, suspension, deactivation, or archival — billing payments must never auto-reactivate them
+  // Preserve any intentional Root/Admin lock, restriction, suspension, deactivation, or archival — billing payments must never auto-reactivate them
   await tx
     .prepare(
       `UPDATE businesses
        SET status = CASE
-             WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('suspended', 'deactivated', 'archived') THEN 'active'
+             WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('restricted', 'suspended', 'deactivated', 'archived') THEN 'active'
              ELSE status
            END,
            suspension_reason = CASE
-             WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('suspended', 'deactivated', 'archived') THEN ''
+             WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('restricted', 'suspended', 'deactivated', 'archived') THEN ''
              ELSE suspension_reason
            END,
            trial_converted_at = CASE WHEN ? = 1 THEN COALESCE(trial_converted_at, ?) ELSE trial_converted_at END,
@@ -1585,17 +1585,23 @@ export async function activateOrRenewSubscriptionFromVerifiedPayment(
   await tx
     .prepare(
       `INSERT INTO platform_subscription_ledger
-       (id, invoice_ref, business_id, plan_name, billing_period, amount, currency, status, payment_ref, created_at)
-       VALUES (?, ?, ?, ?, 'annual', ?, ?, 'paid', ?, ?)`
+       (id, invoice_ref, business_id, subscription_id, invoice_id, payment_id, plan_name, billing_period, entry_type, amount, currency, status, provider, payment_ref, reconciliation_status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'charge', ?, ?, 'paid', ?, ?, ?, ?)`
     )
     .run(
       newId('psl'),
       String(invoice.invoice_number),
       businessId,
+      subscriptionId,
+      params.invoiceId,
+      params.paymentId,
       plan.name,
+      String(plan.billingInterval || 'annual'),
       params.paidAmount,
       String(invoice.currency || plan.currency),
+      params.provider,
       params.paymentRef,
+      params.provider === 'bank_transfer' || params.provider === 'manual_comp' ? 'manual_reconciled' : 'matched',
       nowStr
     );
 

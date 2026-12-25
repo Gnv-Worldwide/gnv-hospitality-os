@@ -740,9 +740,12 @@ export function PlatformEscalationsAndGovernancePanel({
   escalations,
   businesses,
   riskAssessments,
+  complianceCases = [],
+  supportAccessGrants = [],
   restrictions,
   deletionRequests,
   slaPolicies = [],
+  staff = [],
   onRefresh,
   onNotify,
 }: {
@@ -750,15 +753,20 @@ export function PlatformEscalationsAndGovernancePanel({
   escalations: Array<Record<string, unknown>>;
   businesses: Array<Record<string, unknown>>;
   riskAssessments: Array<Record<string, unknown>>;
+  complianceCases?: Array<Record<string, unknown>>;
+  supportAccessGrants?: Array<Record<string, unknown>>;
   restrictions: Array<Record<string, unknown>>;
   deletionRequests: Array<Record<string, unknown>>;
   slaPolicies?: Array<Record<string, unknown>>;
+  staff?: Array<Record<string, unknown>>;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, isErr?: boolean) => void;
 }) {
   const perms = useMemo(() => new Set(callerAuthority.permissions), [callerAuthority.permissions]);
   const [riskForm, setRiskForm] = useState({ businessId: '', riskLevel: 'elevated_risk', summary: '' });
-  const [restrictForm, setRestrictForm] = useState({ businessId: '', restrictionState: 'under_review', reason: '' });
+  const [compForm, setCompForm] = useState({ businessId: '', flagCategory: 'kyc_verification', riskLevel: 'under_review', summary: '' });
+  const [grantForm, setGrantForm] = useState({ businessId: '', ticketId: '', staffUserId: '', accessScope: 'read_diagnostics', reason: '' });
+  const [restrictForm, setRestrictForm] = useState({ businessId: '', restrictionState: 'under_review', reason: '', restrictedModulesText: '', restrictedBranchIdsText: '' });
   const [delForm, setDelForm] = useState({ businessId: '', reason: '' });
   const [slaForm, setSlaForm] = useState({
     category: 'default',
@@ -974,9 +982,28 @@ export function PlatformEscalationsAndGovernancePanel({
                   <option value="restricted_orders">Restrict Orders</option>
                   <option value="payouts_frozen">Freeze Payouts</option>
                   <option value="module_restricted">Module Restricted</option>
+                  <option value="branch_locked">Branch Locked</option>
                   <option value="suspended">Suspend Access</option>
                 </select>
               </div>
+              {restrictForm.restrictionState === 'module_restricted' && (
+                <input
+                  type="text"
+                  value={restrictForm.restrictedModulesText}
+                  onChange={(e) => setRestrictForm((f) => ({ ...f, restrictedModulesText: e.target.value }))}
+                  placeholder="Restricted modules (comma-separated, e.g. pos,delivery)"
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                />
+              )}
+              {restrictForm.restrictionState === 'branch_locked' && (
+                <input
+                  type="text"
+                  value={restrictForm.restrictedBranchIdsText}
+                  onChange={(e) => setRestrictForm((f) => ({ ...f, restrictedBranchIdsText: e.target.value }))}
+                  placeholder="Locked branch IDs (comma-separated)"
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                />
+              )}
               <input
                 type="text"
                 value={restrictForm.reason}
@@ -991,8 +1018,18 @@ export function PlatformEscalationsAndGovernancePanel({
                   runGov(
                     {
                       action: 'restrict_business',
-                      ...restrictForm,
+                      businessId: restrictForm.businessId,
+                      restrictionState: restrictForm.restrictionState,
+                      reason: restrictForm.reason,
                       disableMarketplace: restrictForm.restrictionState === 'suspended',
+                      restrictedModules: restrictForm.restrictedModulesText
+                        .split(',')
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                      restrictedBranchIds: restrictForm.restrictedBranchIdsText
+                        .split(',')
+                        .map((s) => s.trim())
+                        .filter(Boolean),
                     },
                     'Business restriction applied.'
                   )
@@ -1035,6 +1072,171 @@ export function PlatformEscalationsAndGovernancePanel({
                   })}
                 </div>
               )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Compliance Cases & Temporary Support Access Grants */}
+      {(callerAuthority.isRootAdmin || perms.has('compliance.manage') || perms.has('fraud.flag') || perms.has('business.support_access')) && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {(callerAuthority.isRootAdmin || perms.has('compliance.manage') || perms.has('fraud.flag')) && (
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2.5">
+              <h4 className="font-bold text-sm">Compliance Cases ({complianceCases.length})</h4>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  await runGov({ action: 'open_compliance_case', ...compForm }, 'Compliance case opened.');
+                  setCompForm((f) => ({ ...f, summary: '' }));
+                }}
+                className="space-y-2"
+              >
+                <div className="grid grid-cols-2 gap-2">
+                  <select
+                    required
+                    value={compForm.businessId}
+                    onChange={(e) => setCompForm((f) => ({ ...f, businessId: e.target.value }))}
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-2"
+                  >
+                    <option value="">Select business...</option>
+                    {businesses.map((b) => (
+                      <option key={String(b.id)} value={String(b.id)}>
+                        {String(b.name)}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={compForm.flagCategory}
+                    onChange={(e) => setCompForm((f) => ({ ...f, flagCategory: e.target.value }))}
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-2"
+                  >
+                    <option value="kyc_verification">KYC / Registration</option>
+                    <option value="payment_abuse">Payment / Trial Abuse</option>
+                    <option value="operational_safety">Operational Safety</option>
+                    <option value="regulatory">Regulatory Review</option>
+                  </select>
+                </div>
+                <input
+                  required
+                  value={compForm.summary}
+                  onChange={(e) => setCompForm((f) => ({ ...f, summary: e.target.value }))}
+                  placeholder="Compliance review summary..."
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                />
+                <button type="submit" disabled={busy} className="rounded-xl bg-amber-600 text-white px-3 py-1.5 font-semibold">
+                  Open Compliance Case
+                </button>
+              </form>
+              <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                {complianceCases.map((cc) => (
+                  <div key={String(cc.id)} className="rounded-lg bg-[var(--bg-app)] p-2 flex justify-between items-center gap-2">
+                    <div>
+                      <strong className="font-mono text-amber-300">{String(cc.case_ref)}</strong> — {String(cc.business_name)}: {String(cc.summary)}
+                    </div>
+                    {String(cc.status) !== 'cleared' && String(cc.status) !== 'closed' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          runGov(
+                            { action: 'update_compliance_case', caseId: String(cc.id), status: 'cleared', decision: 'Cleared on review' },
+                            'Compliance case cleared.'
+                          )
+                        }
+                        className="rounded border border-emerald-500/40 text-emerald-300 px-2 py-0.5 text-[10px]"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {(callerAuthority.isRootAdmin || perms.has('business.support_access')) && (
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2.5">
+              <h4 className="font-bold text-sm">Ticket-Scoped Support Access Grants ({supportAccessGrants.length})</h4>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  await runGov({ action: 'grant_support_access', ...grantForm }, 'Time-limited support access grant issued.');
+                  setGrantForm((f) => ({ ...f, ticketId: '', reason: '' }));
+                }}
+                className="space-y-2"
+              >
+                <div className="grid grid-cols-2 gap-2">
+                  <select
+                    required
+                    value={grantForm.businessId}
+                    onChange={(e) => setGrantForm((f) => ({ ...f, businessId: e.target.value }))}
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-2"
+                  >
+                    <option value="">Select business...</option>
+                    {businesses.map((b) => (
+                      <option key={String(b.id)} value={String(b.id)}>
+                        {String(b.name)}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    required
+                    value={grantForm.ticketId}
+                    onChange={(e) => setGrantForm((f) => ({ ...f, ticketId: e.target.value }))}
+                    placeholder="Ticket ID (tkt_...)"
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-2"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <select
+                    value={grantForm.staffUserId}
+                    onChange={(e) => setGrantForm((f) => ({ ...f, staffUserId: e.target.value }))}
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-2"
+                  >
+                    <option value="">Self (Current Admin)</option>
+                    {staff.map((st) => (
+                      <option key={String(st.user_id)} value={String(st.user_id)}>
+                        {String(st.full_name)} ({String(st.role_slug)})
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={grantForm.accessScope}
+                    onChange={(e) => setGrantForm((f) => ({ ...f, accessScope: e.target.value }))}
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-2"
+                  >
+                    <option value="read_diagnostics">Read Diagnostics (60m)</option>
+                    <option value="config_support">Config Support (60m)</option>
+                  </select>
+                </div>
+                <input
+                  required
+                  value={grantForm.reason}
+                  onChange={(e) => setGrantForm((f) => ({ ...f, reason: e.target.value }))}
+                  placeholder="Justification (min 5 chars; CEO notified automatically)..."
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                />
+                <button type="submit" disabled={busy} className="rounded-xl bg-sky-600 text-white px-3 py-1.5 font-semibold">
+                  Grant Scoped Access
+                </button>
+              </form>
+              <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                {supportAccessGrants.map((g) => (
+                  <div key={String(g.id)} className="rounded-lg bg-[var(--bg-app)] p-2 flex justify-between items-center gap-2">
+                    <div>
+                      <strong>{String(g.business_name)}</strong> • {String(g.staff_name)} ({String(g.access_scope)}) — <strong>{String(g.status)}</strong>
+                    </div>
+                    {String(g.status) === 'active' && (
+                      <button
+                        type="button"
+                        onClick={() => runGov({ action: 'revoke_support_access', grantId: String(g.id) }, 'Support access revoked.')}
+                        className="rounded border border-rose-500/40 text-rose-300 px-2 py-0.5 text-[10px]"
+                      >
+                        Revoke
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
             </div>
           )}
         </div>

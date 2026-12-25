@@ -3,6 +3,7 @@ import { getDb, newId, nowIso, withPlatformAdminTransaction } from '@/lib/db/cli
 import { PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
 import { requireSession } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
+import { reviewBusinessVerification, type BusinessVerificationStatus } from '@/lib/domain/business-verification';
 import { executePlatformTicketAction } from '@/lib/domain/platform-governance';
 import { canPlatformCallerAccessTicket } from '@/lib/domain/support';
 import { handleApiError } from '@/lib/utils/format';
@@ -147,23 +148,18 @@ export async function PATCH(req: NextRequest) {
           PLATFORM_PERMISSIONS.BUSINESS_VERIFY,
           { db: exec, targetBusinessId: businessId }
         );
-        const verificationStatus = String(body.verificationStatus || 'verified');
-        const isPublished = body.isMarketplacePublished !== undefined ? (body.isMarketplacePublished ? 1 : 0) : 1;
-        await exec
-          .prepare(
-            `UPDATE businesses SET verification_status = ?, is_marketplace_published = ?, updated_at = ? WHERE id = ?`
-          )
-          .run(verificationStatus, isPublished, now, businessId);
-        await recordAuditLog(exec, {
+        const verificationStatus = String(body.verificationStatus || 'verified') as BusinessVerificationStatus;
+        const result = await reviewBusinessVerification(exec, {
           businessId,
-          actorUserId: admin.userId,
-          actorName: admin.fullName,
-          action: 'business_marketplace_verification_updated',
-          entityType: 'business',
-          entityId: businessId,
-          newValue: { verificationStatus, isPublished },
+          verificationStatus,
+          isMarketplacePublished:
+            body.isMarketplacePublished !== undefined ? Boolean(body.isMarketplacePublished) : undefined,
+          reason: body.reason ? String(body.reason) : undefined,
+          notes: body.notes ? String(body.notes) : undefined,
+          reviewerUserId: admin.userId,
+          reviewerName: admin.fullName,
         });
-        return NextResponse.json({ ok: true, verificationStatus, isMarketplacePublished: Boolean(isPublished) });
+        return NextResponse.json(result);
       }
 
       return NextResponse.json({ error: 'Unknown admin patch kind' }, { status: 400 });

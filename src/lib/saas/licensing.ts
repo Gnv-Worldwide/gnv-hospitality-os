@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { DbClient } from '@/lib/db/client';
 import { newId, nowIso } from '@/lib/db/client';
 import { getAuthSecret, isWeakOrPlaceholderSecret } from '@/lib/auth/crypto';
+import { recordAuditLog } from '@/lib/domain/audit';
 import { DomainError, safeJsonParse } from '@/lib/utils/format';
 
 function isBuildPhase(): boolean {
@@ -376,4 +377,131 @@ export async function generateLicenceCertificateData(db: DbClient, businessId: s
     features: safeJsonParse<string[]>(licence.features_json, []),
     verificationDigestShort: String(licence.verification_hash || '').slice(0, 16).toUpperCase(),
   };
+}
+
+export async function listPlatformLicences(
+  db: DbClient,
+  filters?: { q?: string; status?: string; limit?: number }
+) {
+  const where: string[] = [];
+  const args: unknown[] = [];
+  if (filters?.status && filters.status !== 'all') {
+    where.push(`l.status = ?`);
+    args.push(filters.status);
+  }
+  if (filters?.q?.trim()) {
+    const pat = `%${filters.q.trim().toLowerCase()}%`;
+    where.push(`(LOWER(l.licence_number) LIKE ? OR LOWER(b.name) LIKE ? OR LOWER(l.plan_name) LIKE ?)`);
+    args.push(pat, pat, pat);
+  }
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const limit = Math.min(200, Math.max(10, Number(filters?.limit || 100)));
+
+  const rows = (await db
+    .prepare(
+      `SELECT l.*, b.name AS business_name, b.slug AS business_slug, b.status AS business_status,
+              s.status AS subscription_status, s.is_trial, s.billing_interval,
+              rev.full_name AS revoked_by_name
+       FROM licences l
+       JOIN businesses b ON b.id = l.business_id
+       LEFT JOIN subscriptions s ON s.id = l.subscription_id
+       LEFT JOIN users rev ON rev.id = l.revoked_by_user_id
+       ${whereSql}
+       ORDER BY l.updated_at DESC
+       LIMIT ?`
+    )
+    .all(...args, limit)) as Array<Record<string, unknown>>;
+
+  return rows.map((r) => ({
+    ...r,
+    features: safeJsonParse<string[]>(r.features_json, []),
+  }));
+}
+
+export async function performLicenceAdminAction(
+  db: DbClient,
+  params: {
+    licenceId: string;
+    action: 'validate' | 'revoke' | 'reissue_hash';
+    reason?: string;
+    actorUserId: string;
+    actorName: string;
+  }
+) {
+  const licence = (await db
+    .prepare(`SELECT * FROM licences WHERE id = ? OR licence_number = ? LIMIT 1`)
+    .get(params.licenceId, params.licenceId)) as Record<string, unknown> | undefined;
+  if (!licence) throw new DomainError('Licence not found.', 404, 'LICENCE_NOT_FOUND');
+
+  const licId = String(licence.id);
+  const businessId = String(licence.business_id);
+  const now = nowIso();
+
+  if (params.action === 'validate') {
+    const check = await verifyBusinessLicenceServerSide(db, businessId, String(licence.licence_number));
+    await db.prepare(`UPDATE licences SET last_validated_at = ?, updated_at = ? WHERE id = ?`).run(now, now, licId);
+    await recordAuditLog(db, {
+      businessId,
+      actorUserId: params.actorUserId,
+      actorName: params.actorName,
+      action: 'platform_licence_validated',
+      entityType: 'licence',
+      entityId: licId,
+      newValue: { licenceNumber: licence.licence_number, valid: check.valid, reason: check.reason || 'Signature verified' },
+    });
+    return { ok: true, action: 'validate', ...check };
+  }
+
+  const reason = String(params.reason || '').trim();
+  if (reason.length < 5) {
+    throw new DomainError('A clear justification reason (min 5 characters) is required.', 400, 'REASON_REQUIRED');
+  }
+
+  if (params.action === 'revoke') {
+    await db
+      .prepare(
+        `UPDATE licences
+         SET status = 'cancelled', revoked_at = ?, revoked_by_user_id = ?, revocation_reason = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(now, params.actorUserId, reason, now, licId);
+    await recordAuditLog(db, {
+      businessId,
+      actorUserId: params.actorUserId,
+      actorName: params.actorName,
+      action: 'platform_licence_revoked',
+      entityType: 'licence',
+      entityId: licId,
+      newValue: { licenceNumber: licence.licence_number, reason },
+    });
+    return { ok: true, action: 'revoke', licenceId: licId, status: 'cancelled' };
+  }
+
+  const nextHash = computeLicenceVerificationHash({
+    businessId,
+    subscriptionId: String(licence.subscription_id),
+    licenceNumber: String(licence.licence_number),
+    expiresAt: licence.expires_at ? String(licence.expires_at) : null,
+    authorizedStaff: Number(licence.authorized_staff || 3),
+    authorizedBranches: Number(licence.authorized_branches || 1),
+  });
+  await db
+    .prepare(
+      `UPDATE licences
+       SET verification_hash = ?, renewal_count = COALESCE(renewal_count, 0) + 1,
+           notes = ?, last_validated_at = ?, updated_at = ?
+       WHERE id = ?`
+    )
+    .run(nextHash, `Signature reissued: ${reason}`, now, now, licId);
+
+  await recordAuditLog(db, {
+    businessId,
+    actorUserId: params.actorUserId,
+    actorName: params.actorName,
+    action: 'platform_licence_hash_reissued',
+    entityType: 'licence',
+    entityId: licId,
+    newValue: { licenceNumber: licence.licence_number, reason, verificationDigestShort: nextHash.slice(0, 16).toUpperCase() },
+  });
+  return { ok: true, action: 'reissue_hash', licenceId: licId, verificationDigestShort: nextHash.slice(0, 16).toUpperCase() };
 }
