@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTenantTransaction } from '@/lib/db/client';
+import { withTenantTransaction } from '@/lib/db/client';
 import {
   AuthError,
   assertBranchAccessOrAlert,
@@ -34,13 +34,6 @@ export async function GET(req: NextRequest) {
     const branchId = searchParams.get('branchId') || null;
     const customerSearch = (searchParams.get('customerSearch') || '').trim().toLowerCase();
 
-    const db = await getDb();
-    const scope = await resolveScopedBranchFilter(session, branchId, 'view reception desk and reservations', {
-      tx: db,
-    });
-    const fRoom = buildSqlBranchFilter('r.branch_id', scope);
-    const fPay = buildSqlBranchFilter('branch_id', scope);
-
     const {
       guestRegistrationConfig,
       kpis,
@@ -48,6 +41,11 @@ export async function GET(req: NextRequest) {
       reservationsSanitized,
       customers,
     } = await withTenantTransaction(session.businessId, async (tx) => {
+      const scope = await resolveScopedBranchFilter(session, branchId, 'view reception desk and reservations', {
+        tx,
+      });
+      const fRoom = buildSqlBranchFilter('r.branch_id', scope);
+      const fPay = buildSqlBranchFilter('branch_id', scope);
       const cfg = await getBusinessGuestRegistrationConfig(tx, session.businessId);
 
       const roomsRaw = (await tx

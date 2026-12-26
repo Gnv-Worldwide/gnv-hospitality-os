@@ -58,6 +58,7 @@ export async function GET(req: NextRequest) {
         [PLATFORM_PERMISSIONS.BUSINESS_VIEW, PLATFORM_PERMISSIONS.BUSINESS_VERIFY],
         {
           db: exec,
+          inPlatformTx: db.dialect === 'postgres',
           targetBusinessId: requestedBizId || undefined,
         }
       );
@@ -123,7 +124,7 @@ export async function POST(req: NextRequest) {
               const { session: admin } = await requirePlatformPermission(
                 rawSession,
                 PLATFORM_PERMISSIONS.BUSINESS_VERIFY,
-                { db: tx, targetBusinessId: targetBizId }
+                { db: tx, inPlatformTx: true, targetBusinessId: targetBizId }
               );
               return uploadBusinessVerificationDocument(tx, {
                 businessId: targetBizId,
@@ -227,7 +228,7 @@ export async function POST(req: NextRequest) {
         const { session: admin } = await requirePlatformPermission(
           rawSession,
           PLATFORM_PERMISSIONS.BUSINESS_VERIFY,
-          { db: exec, targetBusinessId: targetBizId }
+          { db: exec, inPlatformTx: db.dialect === 'postgres', targetBusinessId: targetBizId }
         );
         return updateBusinessProfileKyc(exec, {
           ...body,
@@ -302,7 +303,7 @@ export async function PATCH(req: NextRequest) {
       const { session: admin } = await requirePlatformPermission(
         rawSession,
         PLATFORM_PERMISSIONS.BUSINESS_VERIFY,
-        { db: exec, targetBusinessId: body.businessId }
+        { db: exec, inPlatformTx: db.dialect === 'postgres', targetBusinessId: body.businessId }
       );
       return reviewBusinessVerification(exec, {
         businessId: body.businessId,

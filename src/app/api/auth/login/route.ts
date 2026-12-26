@@ -149,6 +149,33 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Your rider account is suspended or pending approval.' }, { status: 403 });
     }
 
+    const isTenantPortalUser =
+      user.portal_type === 'staff' ||
+      user.portal_type === 'ceo' ||
+      Boolean(user.employee_id) ||
+      (Boolean(user.rider_id) && Boolean(user.rider_business_id));
+
+    if (isTenantPortalUser) {
+      if (String(user.business_status || '').toLowerCase() === 'archived') {
+        return NextResponse.json(
+          {
+            error: 'This business account has been archived and portal sign-in is disabled. Contact GNV Support.',
+            code: 'BUSINESS_ARCHIVED',
+          },
+          { status: 403 }
+        );
+      }
+      if (Number(user.disable_staff_login ?? 0) === 1 || Number(user.full_lockdown ?? 0) === 1) {
+        return NextResponse.json(
+          {
+            error: 'Staff and administrative login is currently disabled for this business. Contact GNV Support.',
+            code: 'STAFF_LOGIN_DISABLED',
+          },
+          { status: 403 }
+        );
+      }
+    }
+
     if (expectedPortal === 'staff' && user.portal_type === 'customer') {
       return NextResponse.json(
         { error: 'Customer accounts cannot sign in via the Staff Portal. Use Customer Login.' },

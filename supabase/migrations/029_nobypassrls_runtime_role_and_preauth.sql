@@ -840,6 +840,7 @@ GRANT EXECUTE ON FUNCTION public.auth_check_email_exists(TEXT)
   TO hos_app_pool, hospitality_rls_enforced;
 
 -- 4.2 Lookup account credentials and active role metadata strictly for exact email at login/recovery
+DROP FUNCTION IF EXISTS public.auth_lookup_login_user_by_email(TEXT);
 CREATE OR REPLACE FUNCTION public.auth_lookup_login_user_by_email(p_email TEXT)
 RETURNS TABLE (
   id TEXT,
@@ -866,7 +867,10 @@ RETURNS TABLE (
   rider_type TEXT,
   rider_business_id TEXT,
   rider_branch_id TEXT,
-  rider_status TEXT
+  rider_status TEXT,
+  business_status TEXT,
+  disable_staff_login INTEGER,
+  full_lockdown INTEGER
 )
 LANGUAGE sql
 STABLE
@@ -898,12 +902,17 @@ AS $$
     rd.rider_type,
     rd.business_id AS rider_business_id,
     rd.branch_id AS rider_branch_id,
-    rd.account_status AS rider_status
+    rd.account_status AS rider_status,
+    b.status AS business_status,
+    COALESCE(br.disable_staff_login, 0) AS disable_staff_login,
+    COALESCE(br.full_lockdown, 0) AS full_lockdown
   FROM public.users u
   LEFT JOIN public.employees e ON e.user_id = u.id
   LEFT JOIN public.departments d ON d.id = e.department_id
   LEFT JOIN public.customers c ON c.user_id = u.id
   LEFT JOIN public.riders rd ON rd.user_id = u.id
+  LEFT JOIN public.businesses b ON b.id = COALESCE(e.business_id, rd.business_id)
+  LEFT JOIN public.business_restrictions br ON br.business_id = b.id
   WHERE LOWER(u.email) = LOWER(BTRIM(p_email))
   LIMIT 1;
 $$;
@@ -1137,6 +1146,7 @@ GRANT EXECUTE ON FUNCTION public.auth_consume_or_increment_otp(TEXT, TEXT)
   TO hos_app_pool;
 
 -- 4.7 Resolve authenticated session strictly by hashed bearer/cookie token
+DROP FUNCTION IF EXISTS public.auth_resolve_session_by_token_hash(TEXT);
 CREATE OR REPLACE FUNCTION public.auth_resolve_session_by_token_hash(p_token_hash TEXT)
 RETURNS TABLE (
   session_id TEXT,
@@ -1171,7 +1181,10 @@ RETURNS TABLE (
   rider_type TEXT,
   rider_business_id TEXT,
   rider_branch_id TEXT,
-  rider_status TEXT
+  rider_status TEXT,
+  business_status TEXT,
+  disable_staff_login INTEGER,
+  full_lockdown INTEGER
 )
 LANGUAGE sql
 STABLE
@@ -1211,13 +1224,18 @@ AS $$
     rd.rider_type,
     rd.business_id AS rider_business_id,
     rd.branch_id AS rider_branch_id,
-    rd.account_status AS rider_status
+    rd.account_status AS rider_status,
+    b.status AS business_status,
+    COALESCE(br.disable_staff_login, 0) AS disable_staff_login,
+    COALESCE(br.full_lockdown, 0) AS full_lockdown
   FROM public.sessions s
   JOIN public.users u ON u.id = s.user_id
   LEFT JOIN public.employees e ON e.user_id = u.id
   LEFT JOIN public.departments d ON d.id = e.department_id
   LEFT JOIN public.customers c ON c.user_id = u.id
   LEFT JOIN public.riders rd ON rd.user_id = u.id
+  LEFT JOIN public.businesses b ON b.id = COALESCE(e.business_id, rd.business_id, s.business_id)
+  LEFT JOIN public.business_restrictions br ON br.business_id = b.id
   WHERE s.token_hash = p_token_hash
   LIMIT 1;
 $$;
@@ -1860,5 +1878,37 @@ BEGIN
     GRANT EXECUTE ON FUNCTION public.lookup_employee_invitation_by_token_hash(TEXT) TO hos_app_pool;
   END IF;
 END $$;
+
+-- 4.23 Strict RLS on staff_notification_preferences (tenant isolation or external rider/platform self)
+ALTER TABLE public.staff_notification_preferences ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.staff_notification_preferences FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation_staff_notification_preferences ON public.staff_notification_preferences;
+CREATE POLICY tenant_isolation_staff_notification_preferences
+  ON public.staff_notification_preferences
+  FOR ALL TO hospitality_rls_enforced
+  USING (
+    (
+      NULLIF(current_setting('app.current_business_id', true), '') IS NOT NULL
+      AND business_id = NULLIF(current_setting('app.current_business_id', true), '')
+    )
+    OR (
+      NULLIF(current_setting('app.current_user_id', true), '') IS NOT NULL
+      AND business_id IS NULL
+      AND user_id = NULLIF(current_setting('app.current_user_id', true), '')
+    )
+    OR NULLIF(current_setting('app.is_platform_admin', true), '') = 'true'
+  )
+  WITH CHECK (
+    (
+      NULLIF(current_setting('app.current_business_id', true), '') IS NOT NULL
+      AND business_id = NULLIF(current_setting('app.current_business_id', true), '')
+    )
+    OR (
+      NULLIF(current_setting('app.current_user_id', true), '') IS NOT NULL
+      AND business_id IS NULL
+      AND user_id = NULLIF(current_setting('app.current_user_id', true), '')
+    )
+    OR NULLIF(current_setting('app.is_platform_admin', true), '') = 'true'
+  );
 
 COMMIT;

@@ -973,9 +973,16 @@ export async function verifyPaymentWithProvider(
   const config = await loadBusinessGatewayConfig(db, req.businessId, 'paystack');
   const res = await PAYSTACK_ADAPTER.verifyTransaction(config, req);
   if (res.verified && config) {
-    await db
-      .prepare(`UPDATE payment_provider_configs SET last_transaction_at = datetime('now') WHERE id = ?`)
-      .run(config.id);
+    const updateLastTx = (exec: DbClient) =>
+      exec
+        .prepare(`UPDATE payment_provider_configs SET last_transaction_at = datetime('now') WHERE id = ? AND business_id = ?`)
+        .run(config.id, req.businessId);
+    if (db.dialect === 'postgres' && !db.rlsContext) {
+      const { withTenantTransaction } = await import('@/lib/db/client');
+      await withTenantTransaction(req.businessId, updateLastTx);
+    } else {
+      await updateLastTx(db);
+    }
   }
   return res;
 }

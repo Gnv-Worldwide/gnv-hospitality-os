@@ -1578,6 +1578,20 @@ export async function executePlatformGovernanceAction(
             restrictedBranchIds: Array.isArray(input.restrictedBranchIds) ? input.restrictedBranchIds.map(String) : undefined,
             now,
           });
+          if (Boolean(input.disableStaffLogin) || Boolean(input.fullLockdown) || state === 'suspended' || state === 'archived') {
+            await tx
+              .prepare(
+                `UPDATE sessions
+                 SET revoked_at = ?
+                 WHERE revoked_at IS NULL
+                   AND (
+                     business_id = ?
+                     OR user_id IN (SELECT user_id FROM employees WHERE business_id = ?)
+                     OR user_id IN (SELECT user_id FROM riders WHERE business_id = ?)
+                   )`
+              )
+              .run(now, businessId, businessId, businessId);
+          }
         }
 
         await recordAuditLog(tx, {
@@ -1655,6 +1669,18 @@ export async function executePlatformGovernanceAction(
           await tx
             .prepare(`UPDATE businesses SET status = 'archived', is_marketplace_published = 0, admin_status_locked = 1, updated_at = ? WHERE id = ?`)
             .run(now, String(reqRow.business_id));
+          await tx
+            .prepare(
+              `UPDATE sessions
+               SET revoked_at = ?
+               WHERE revoked_at IS NULL
+                 AND (
+                   business_id = ?
+                   OR user_id IN (SELECT user_id FROM employees WHERE business_id = ?)
+                   OR user_id IN (SELECT user_id FROM riders WHERE business_id = ?)
+                 )`
+            )
+            .run(now, String(reqRow.business_id), String(reqRow.business_id), String(reqRow.business_id));
         }
 
         await recordAuditLog(tx, {

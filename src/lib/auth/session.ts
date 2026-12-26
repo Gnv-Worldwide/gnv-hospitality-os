@@ -218,13 +218,16 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
                   e.delegated_branches_json, e.department_id, e.role, e.permissions_json, e.permission_overrides_json, e.status AS emp_status,
                   d.type AS department_type, d.name AS department_name,
                   c.id AS customer_id,
-                  rd.id AS rider_id, rd.rider_type, rd.business_id AS rider_business_id, rd.branch_id AS rider_branch_id, rd.account_status AS rider_status
+                  rd.id AS rider_id, rd.rider_type, rd.business_id AS rider_business_id, rd.branch_id AS rider_branch_id, rd.account_status AS rider_status,
+                  b.status AS business_status, COALESCE(br.disable_staff_login, 0) AS disable_staff_login, COALESCE(br.full_lockdown, 0) AS full_lockdown
            FROM sessions s
            JOIN users u ON u.id = s.user_id
            LEFT JOIN employees e ON e.user_id = u.id
            LEFT JOIN departments d ON d.id = e.department_id
            LEFT JOIN customers c ON c.user_id = u.id
            LEFT JOIN riders rd ON rd.user_id = u.id
+           LEFT JOIN businesses b ON b.id = COALESCE(e.business_id, rd.business_id, s.business_id)
+           LEFT JOIN business_restrictions br ON br.business_id = b.id
            WHERE s.token_hash = ?`
         )
         .get(tokenHash)) as Record<string, unknown> | undefined;
@@ -275,6 +278,24 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
   }
   if (row.rider_id && row.rider_status !== 'active') {
     return null;
+  }
+
+  const isTenantScopedSession =
+    row.portal_type === 'staff' ||
+    row.portal_type === 'ceo' ||
+    Boolean(row.emp_business_id) ||
+    Boolean(row.rider_business_id) ||
+    Boolean(row.session_business_id);
+
+  if (isTenantScopedSession) {
+    if (
+      String(row.business_status || '').toLowerCase() === 'archived' ||
+      Number(row.disable_staff_login ?? 0) === 1 ||
+      Number(row.full_lockdown ?? 0) === 1
+    ) {
+      await revokeSessionById(String(row.session_id)).catch(() => {});
+      return null;
+    }
   }
 
   let permissions: string[] = [];

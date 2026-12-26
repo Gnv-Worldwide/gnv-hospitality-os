@@ -26,6 +26,8 @@ export async function GET(req: NextRequest) {
            JOIN business_profiles bp ON bp.business_id = b.id
            LEFT JOIN branches br ON br.business_id = b.id AND br.is_primary = 1
            WHERE b.status = 'active'
+             AND COALESCE(b.is_marketplace_published, 1) = 1
+             AND COALESCE(b.verification_status, 'verified') = 'verified'
            ORDER BY bp.rating_avg DESC, b.created_at DESC`
         )
         .all() as Promise<Array<Record<string, unknown>>>,
@@ -37,7 +39,10 @@ export async function GET(req: NextRequest) {
                   br.name AS branch_name, br.city, br.state
            FROM rooms r
            JOIN room_categories rc ON rc.id = r.category_id
-           JOIN businesses b ON b.id = r.business_id AND b.status = 'active'
+           JOIN businesses b ON b.id = r.business_id
+             AND b.status = 'active'
+             AND COALESCE(b.is_marketplace_published, 1) = 1
+             AND COALESCE(b.verification_status, 'verified') = 'verified'
            JOIN branches br ON br.id = r.branch_id AND br.is_active = 1 AND br.status = 'active'
            WHERE r.is_active = 1 AND r.status IN ('available', 'reserved')
            ORDER BY r.price_per_night ASC
@@ -56,7 +61,10 @@ export async function GET(req: NextRequest) {
                   br.name AS branch_name, br.city, br.state
            FROM products p
            JOIN departments d ON d.id = p.department_id
-           JOIN businesses b ON b.id = p.business_id AND b.status = 'active'
+           JOIN businesses b ON b.id = p.business_id
+             AND b.status = 'active'
+             AND COALESCE(b.is_marketplace_published, 1) = 1
+             AND COALESCE(b.verification_status, 'verified') = 'verified'
            JOIN branches br ON br.id = p.branch_id AND br.is_active = 1 AND br.status = 'active'
            LEFT JOIN product_categories pc ON pc.id = p.category_id
            WHERE p.is_active = 1 AND p.is_available = 1 AND p.product_type != 'ingredient' AND p.selling_price > 0

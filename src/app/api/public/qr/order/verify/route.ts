@@ -154,15 +154,82 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const canonicalSyncKey = `gw-verify:paystack:${submittedRef}`;
-    const settlementEventKey = `gw-paystack-${submittedRef}`;
+    const canonicalSyncKey = `gw-paystack-${submittedRef}`;
+    const settlementEventKey = `bus_cust:paystack:${submittedRef}`;
 
     const settled = await withTenantTransaction(businessId, async (tx) => {
+      const existingEvent = (await tx
+        .prepare(`SELECT business_id, payload_json FROM payment_webhook_events WHERE event_key = ? LIMIT 1`)
+        .get(settlementEventKey)) as { business_id: string | null; payload_json: string } | undefined;
+      if (existingEvent) {
+        if (existingEvent.business_id && existingEvent.business_id !== businessId) {
+          return {
+            collisionError: 'Idempotency collision: gateway reference already belongs to another business.',
+            status: 409 as const,
+          };
+        }
+        const evMeta = safeJsonParse<Record<string, unknown>>(existingEvent.payload_json, {});
+        const evData = (evMeta.data || evMeta) as Record<string, unknown>;
+        const evSubMeta = (evData.metadata || evMeta) as Record<string, unknown>;
+        const evFolioId = String(evSubMeta.folioId || evMeta.folioId || '');
+        if (evFolioId && evFolioId !== orderMeta.folioId) {
+          return {
+            collisionError: 'Idempotency collision: gateway reference already settled a different folio.',
+            status: 409 as const,
+          };
+        }
+        const existingSyncFromEvent = (await tx
+          .prepare(`SELECT server_entity_id, response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`)
+          .get(businessId, canonicalSyncKey)) as { server_entity_id: string; response_json: string } | undefined;
+        if (existingSyncFromEvent) {
+          if (existingSyncFromEvent.server_entity_id !== orderMeta.folioId) {
+            return {
+              collisionError: 'Idempotency collision: gateway reference already settled a different folio.',
+              status: 409 as const,
+            };
+          }
+          return {
+            verified: true,
+            deduplicated: true as const,
+            entityRef: orderMeta.orderRef,
+            ...safeJsonParse<Record<string, unknown>>(existingSyncFromEvent.response_json, {}),
+          };
+        }
+        return {
+          verified: true,
+          deduplicated: true as const,
+          entityRef: orderMeta.orderRef,
+          receiptNumber: String(evMeta.receiptNumber || ''),
+        };
+      }
+
       const existingSync = (await tx
         .prepare(`SELECT server_entity_id, response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`)
         .get(businessId, canonicalSyncKey)) as { server_entity_id: string; response_json: string } | undefined;
       if (existingSync) {
-        return { ...safeJsonParse<Record<string, unknown>>(existingSync.response_json, {}), deduplicated: true as const };
+        if (existingSync.server_entity_id !== orderMeta.folioId) {
+          return {
+            collisionError: 'Idempotency collision: gateway reference already settled a different folio.',
+            status: 409 as const,
+          };
+        }
+        return {
+          verified: true,
+          deduplicated: true as const,
+          entityRef: orderMeta.orderRef,
+          ...safeJsonParse<Record<string, unknown>>(existingSync.response_json, {}),
+        };
+      }
+
+      const currentOrd = (await tx
+        .prepare(`SELECT payment_status FROM orders WHERE id = ? AND business_id = ? LIMIT 1`)
+        .get(orderId, businessId)) as { payment_status: string } | undefined;
+      if (currentOrd && String(currentOrd.payment_status) === 'paid') {
+        return {
+          verified: true,
+          deduplicated: true as const,
+          entityRef: orderMeta.orderRef,
+        };
       }
 
       const applied = await applyPaymentToFolio(tx, {
@@ -175,32 +242,27 @@ export async function POST(req: NextRequest) {
         clientTxId: canonicalSyncKey,
       });
 
-      const dupEv = await tx
-        .prepare(`SELECT id FROM payment_webhook_events WHERE event_key = ? LIMIT 1`)
-        .get(settlementEventKey);
-      if (!dupEv) {
-        await tx
-          .prepare(
-            `INSERT INTO payment_webhook_events (id, scope, provider, event_key, business_id, status, payload_json, processed_at)
-             VALUES (?, 'business_customer', 'paystack', ?, ?, 'processed', ?, ?)`
-          )
-          .run(
-            newId('whe'),
-            settlementEventKey,
+      await tx
+        .prepare(
+          `INSERT INTO payment_webhook_events (id, scope, provider, event_key, business_id, status, payload_json, processed_at)
+           VALUES (?, 'business_customer', 'paystack', ?, ?, 'processed', ?, ?)`
+        )
+        .run(
+          newId('whe'),
+          settlementEventKey,
+          businessId,
+          JSON.stringify({
+            source: 'public_qr_verify',
             businessId,
-            JSON.stringify({
-              source: 'public_qr_verify',
-              businessId,
-              folioId: orderMeta.folioId,
-              orderId,
-              gatewayRef: submittedRef,
-              providerRef: verification.providerRef,
-              amount: applied.amountCollected,
-              receiptNumber: applied.receiptNumber,
-            }),
-            nowIso()
-          );
-      }
+            folioId: orderMeta.folioId,
+            orderId,
+            gatewayRef: submittedRef,
+            providerRef: verification.providerRef,
+            amount: applied.amountCollected,
+            receiptNumber: applied.receiptNumber,
+          }),
+          nowIso()
+        );
 
       await notifyManagement(tx, businessId, {
         category: 'qr_order_paid',
@@ -226,6 +288,10 @@ export async function POST(req: NextRequest) {
         amountCollected: applied.amountCollected,
       };
     });
+
+    if (settled && 'collisionError' in settled && settled.collisionError) {
+      return NextResponse.json({ error: settled.collisionError }, { status: settled.status });
+    }
 
     return NextResponse.json(settled);
   } catch (err) {

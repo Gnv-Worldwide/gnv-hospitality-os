@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTenantTransaction } from '@/lib/db/client';
+import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   buildSqlBranchFilter,
@@ -120,8 +120,7 @@ export async function POST(req: NextRequest) {
     const session = requireManagementSession(rawSession);
     assertManagerMaintenanceAccess(session);
 
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
+    await withTenantTransaction(session.businessId, (tx) => assertSubscriptionAccess(tx, session.businessId));
 
     const contentType = (req.headers.get('content-type') || '').toLowerCase();
     let payload: Record<string, unknown> = {};
@@ -263,7 +262,9 @@ export async function POST(req: NextRequest) {
     }
 
     const branchId = String(payload.branchId || session.branchId || '').trim();
-    await assertBranchAccessOrAlert(session, branchId, 'create maintenance request', { tx: db });
+    await withTenantTransaction(session.businessId, (tx) =>
+      assertBranchAccessOrAlert(session, branchId, 'create maintenance request', { tx })
+    );
 
     const preStored = await Promise.all(
       uploadedEntries.map(async (item) => {
@@ -331,8 +332,7 @@ export async function PATCH(req: NextRequest) {
     const session = requireManagementSession(rawSession);
     assertManagerMaintenanceAccess(session);
 
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
+    await withTenantTransaction(session.businessId, (tx) => assertSubscriptionAccess(tx, session.businessId));
 
     const contentType = (req.headers.get('content-type') || '').toLowerCase();
     let payload: Record<string, unknown> = {};
