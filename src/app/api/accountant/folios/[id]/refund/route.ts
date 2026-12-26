@@ -19,7 +19,7 @@ import {
 } from '@/lib/domain/refund-recovery';
 import { reconcileRefundWithProvider, refundPaymentWithProvider } from '@/lib/payments/providers';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { DomainError, generateRef, handleApiError, roundMoney, safeJsonParse } from '@/lib/utils/format';
+import { DomainError, generateRef, handleApiError, parseBoundedJson, roundMoney, safeJsonParse } from '@/lib/utils/format';
 
 interface RefundSyncState {
   operationKey: string;
@@ -48,101 +48,134 @@ export async function POST(
     requirePermission(session, PERMISSIONS.POS_REFUND_ISSUE);
 
     const { id } = await context.params;
-    const body = await req.json();
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
-
-    const folioPre = (await db
-      .prepare(`SELECT id, business_id, branch_id, folio_type, total_paid FROM customer_folios WHERE id = ?`)
-      .get(id)) as { id: string; business_id: string; branch_id: string; folio_type: string; total_paid: number } | undefined;
-    if (!folioPre) {
-      return NextResponse.json({ error: 'Folio not found' }, { status: 404 });
-    }
-    await assertSameBusinessOrAlert(session, folioPre.business_id, 'issue folio refund');
-    await assertBranchAccessOrAlert(session, String(folioPre.branch_id), 'issue folio refund', {
-      allowCentralAccounting: true,
-      tx: db,
-    });
-
+    const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
     const centralAccess = isCentralAccountingAuthority(session) || isManagementRole(session.role);
-
     const folioChargeId = body.folioChargeId ? String(body.folioChargeId).trim() : null;
-    if (folioChargeId) {
-      const chg = (await db
-        .prepare(`SELECT id, business_id, branch_id, folio_id, department_id FROM folio_charges WHERE id = ?`)
-        .get(folioChargeId)) as
-        | { id: string; business_id: string; branch_id: string; folio_id: string; department_id: string }
-        | undefined;
-      if (!chg) {
-        return NextResponse.json({ error: 'Folio charge not found' }, { status: 404 });
+
+    const precheckResult = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+
+      const folioPre = (await tx
+        .prepare(`SELECT id, business_id, branch_id, folio_type, total_paid FROM customer_folios WHERE id = ?`)
+        .get(id)) as { id: string; business_id: string; branch_id: string; folio_type: string; total_paid: number } | undefined;
+      if (!folioPre) {
+        return { errorResponse: NextResponse.json({ error: 'Folio not found' }, { status: 404 }) };
       }
-      await assertSameBusinessOrAlert(session, String(chg.business_id), 'refund folio charge');
-      if (String(chg.folio_id) !== id) {
-        return NextResponse.json({ error: 'Folio charge does not belong to this folio.' }, { status: 400 });
-      }
-      await assertBranchAccessOrAlert(session, String(chg.branch_id), 'refund folio charge', {
+      await assertSameBusinessOrAlert(session, folioPre.business_id, 'issue folio refund');
+      await assertBranchAccessOrAlert(session, String(folioPre.branch_id), 'issue folio refund', {
         allowCentralAccounting: true,
-        tx: db,
+        tx,
       });
-      if (
+
+      if (folioChargeId) {
+        const chg = (await tx
+          .prepare(`SELECT id, business_id, branch_id, folio_id, department_id FROM folio_charges WHERE id = ?`)
+          .get(folioChargeId)) as
+          | { id: string; business_id: string; branch_id: string; folio_id: string; department_id: string }
+          | undefined;
+        if (!chg) {
+          return { errorResponse: NextResponse.json({ error: 'Folio charge not found' }, { status: 404 }) };
+        }
+        await assertSameBusinessOrAlert(session, String(chg.business_id), 'refund folio charge');
+        if (String(chg.folio_id) !== id) {
+          return { errorResponse: NextResponse.json({ error: 'Folio charge does not belong to this folio.' }, { status: 400 }) };
+        }
+        await assertBranchAccessOrAlert(session, String(chg.branch_id), 'refund folio charge', {
+          allowCentralAccounting: true,
+          tx,
+        });
+        if (
+          !centralAccess &&
+          session.role !== 'branch_manager' &&
+          session.role !== 'accountant' &&
+          session.departmentId
+        ) {
+          await assertDepartmentAccessOrAlert(session, String(chg.department_id), 'refund folio charge');
+        }
+      } else if (
         !centralAccess &&
         session.role !== 'branch_manager' &&
         session.role !== 'accountant' &&
         session.departmentId
       ) {
-        await assertDepartmentAccessOrAlert(session, String(chg.department_id), 'refund folio charge');
-      }
-    } else if (
-      !centralAccess &&
-      session.role !== 'branch_manager' &&
-      session.role !== 'accountant' &&
-      session.departmentId
-    ) {
-      const deptCharge = (await db
-        .prepare(
-          `SELECT id FROM folio_charges
-           WHERE folio_id = ? AND business_id = ? AND department_id = ? AND amount_paid > 0
-           LIMIT 1`
-        )
-        .get(id, session.businessId, session.departmentId)) as { id: string } | undefined;
-      if (!deptCharge) {
-        return NextResponse.json(
-          { error: 'Department-scoped staff can only refund folios containing paid charges from their own department.' },
-          { status: 403 }
-        );
-      }
+        const deptCharge = (await tx
+          .prepare(
+            `SELECT id FROM folio_charges
+             WHERE folio_id = ? AND business_id = ? AND department_id = ? AND amount_paid > 0
+             LIMIT 1`
+          )
+          .get(id, session.businessId, session.departmentId)) as { id: string } | undefined;
+        if (!deptCharge) {
+          return {
+            errorResponse: NextResponse.json(
+              { error: 'Department-scoped staff can only refund folios containing paid charges from their own department.' },
+              { status: 403 }
+            ),
+          };
+        }
 
-      // Reject unscoped refunds without a folioChargeId when the folio contains
-      // room charges or charges belonging to other/unassigned departments.
-      if (folioPre.folio_type === 'room_folio') {
-        return NextResponse.json(
-          { error: 'Department-scoped staff must specify folioChargeId when refunding a room folio.' },
-          { status: 403 }
-        );
+        // Reject unscoped refunds without a folioChargeId when the folio contains
+        // room charges or charges belonging to other/unassigned departments.
+        if (folioPre.folio_type === 'room_folio') {
+          return {
+            errorResponse: NextResponse.json(
+              { error: 'Department-scoped staff must specify folioChargeId when refunding a room folio.' },
+              { status: 403 }
+            ),
+          };
+        }
+        const foreignCharge = (await tx
+          .prepare(
+            `SELECT id FROM folio_charges
+             WHERE folio_id = ? AND business_id = ? AND (department_id IS NULL OR department_id != ?)
+             LIMIT 1`
+          )
+          .get(id, session.businessId, session.departmentId)) as { id: string } | undefined;
+        if (foreignCharge) {
+          return {
+            errorResponse: NextResponse.json(
+              { error: 'Specify folioChargeId belonging to your department when refunding a multi-department folio.' },
+              { status: 403 }
+            ),
+          };
+        }
       }
-      const foreignCharge = (await db
-        .prepare(
-          `SELECT id FROM folio_charges
-           WHERE folio_id = ? AND business_id = ? AND (department_id IS NULL OR department_id != ?)
-           LIMIT 1`
-        )
-        .get(id, session.businessId, session.departmentId)) as { id: string } | undefined;
-      if (foreignCharge) {
-        return NextResponse.json(
-          { error: 'Specify folioChargeId belonging to your department when refunding a multi-department folio.' },
-          { status: 403 }
-        );
-      }
+      return { folioPre };
+    });
+    if ('errorResponse' in precheckResult && precheckResult.errorResponse) {
+      return precheckResult.errorResponse;
     }
+    const folioPre = precheckResult.folioPre;
+    void folioPre;
 
-    const origPay = (await db
-      .prepare(
-        `SELECT payment_method, provider_ref
-         FROM payments
-         WHERE folio_id = ? AND business_id = ? AND payment_type IN ('payment', 'deposit') AND status = 'completed'
-         ORDER BY created_at DESC LIMIT 1`
-      )
-      .get(id, session.businessId)) as { payment_method: string; provider_ref: string } | undefined;
+    const { origPay, activeLocks, biz } = await withTenantTransaction(session.businessId, async (tx) => {
+      const orig = (await tx
+        .prepare(
+          `SELECT payment_method, provider_ref
+           FROM payments
+           WHERE folio_id = ? AND business_id = ? AND payment_type IN ('payment', 'deposit') AND status = 'completed'
+           ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(id, session.businessId)) as { payment_method: string; provider_ref: string } | undefined;
+
+      const locks = (await tx
+        .prepare(
+          `SELECT id, status, response_json, created_at FROM sync_receipts
+           WHERE business_id = ? AND entity_type = 'folio_refund' AND server_entity_id = ? AND status IN ('processing', 'recovering')`
+        )
+        .all(session.businessId, id)) as Array<{
+        id: string;
+        status: string;
+        response_json: string;
+        created_at: string;
+      }>;
+
+      const businessRow = (await tx
+        .prepare(`SELECT currency FROM businesses WHERE id = ?`)
+        .get(session.businessId)) as { currency?: string } | undefined;
+
+      return { origPay: orig, activeLocks: locks, biz: businessRow };
+    });
 
     const method = (body.paymentMethod || origPay?.payment_method || 'cash') as
       | 'cash'
@@ -175,21 +208,11 @@ export async function POST(
       );
     }
 
+    const db = await getDb();
     const allowSandboxFlags = process.env.NODE_ENV !== 'production';
     const confirmSandbox = allowSandboxFlags && body.confirmSandbox === true;
 
     // Opportunistically recover any stale (>10m) 'processing'/'recovering' refund locks on this folio before claiming
-    const activeLocks = (await db
-      .prepare(
-        `SELECT id, status, response_json, created_at FROM sync_receipts
-         WHERE business_id = ? AND entity_type = 'folio_refund' AND server_entity_id = ? AND status IN ('processing', 'recovering')`
-      )
-      .all(session.businessId, id)) as Array<{
-      id: string;
-      status: string;
-      response_json: string;
-      created_at: string;
-    }>;
     for (const lockRow of activeLocks) {
       const lockMeta = safeJsonParse<RefundSyncRecordPayload>(lockRow.response_json, {});
       if (isRefundLockStale(lockRow.status, lockMeta, lockRow.created_at)) {
@@ -390,9 +413,6 @@ export async function POST(
 
     const opState = claim.state;
     const syncId = claim.syncId;
-    const biz = (await db.prepare(`SELECT currency FROM businesses WHERE id = ?`).get(session.businessId)) as
-      | { currency?: string }
-      | undefined;
 
     // Phase 2A: Reconcile existing pending refund rather than launching a duplicate POST /refund
     if (claim.kind === 'reconcile_pending') {

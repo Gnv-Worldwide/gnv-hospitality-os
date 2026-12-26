@@ -127,6 +127,10 @@ export function PlatformTicketWorkspace({
 
   const uploadAttachment = async () => {
     if (!activeTicket || !attachFile) return;
+    if (attachFile.size > 4 * 1024 * 1024) {
+      onNotify('Support attachment exceeds the 4 MB maximum limit.', true);
+      return;
+    }
     setBusy(true);
     try {
       const fd = new FormData();

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
+import { getDb, withTenantTransaction } from '@/lib/db/client';
 import { normalizeGuestRegistrationConfig } from '@/lib/domain/guest-registration';
 import { evaluateMenuForBusiness } from '@/lib/menu/scheduler';
 import { handleApiError, safeJsonParse } from '@/lib/utils/format';
@@ -36,48 +36,62 @@ export async function GET(
     }
 
     const businessId = String(biz.id);
-    const branches = (await db
-      .prepare(
-        `SELECT id, name, code, address, city, state, country, phone, email, description, operating_hours,
-                status, settings_json, is_primary
-         FROM branches
-         WHERE business_id = ? AND is_active = 1 AND COALESCE(status, 'active') = 'active'
-         ORDER BY is_primary DESC, name ASC`
-      )
-      .all(businessId)) as Array<Record<string, unknown>>;
+    const {
+      branches,
+      requestedBranchUnavailable,
+      requestedBranchStatus,
+      requestedBranchClosedReason,
+      activeBranchId,
+      isBranchUnavailable,
+      departments,
+      roomsRaw,
+      conflictedRoomRows,
+      productCategoriesRaw,
+      evaluatedMenu,
+      tables,
+      reviews,
+    } = await withTenantTransaction(businessId, async (tx) => {
+      const branchRows = (await tx
+        .prepare(
+          `SELECT id, name, code, address, city, state, country, phone, email, description, operating_hours,
+                  status, settings_json, is_primary
+           FROM branches
+           WHERE business_id = ? AND is_active = 1 AND COALESCE(status, 'active') = 'active'
+           ORDER BY is_primary DESC, name ASC`
+        )
+        .all(businessId)) as Array<Record<string, unknown>>;
 
-    const requestedBranchUnavailable = branchFilter
-      ? !branches.some((b) => String(b.id) === branchFilter)
-      : false;
-    let requestedBranchStatus: string | null = null;
-    let requestedBranchClosedReason: string | null = null;
-    if (branchFilter && requestedBranchUnavailable) {
-      const closedRow = (await db
-        .prepare(`SELECT status, closed_reason FROM branches WHERE id = ? AND business_id = ?`)
-        .get(branchFilter, businessId)) as { status: string; closed_reason: string | null } | undefined;
-      requestedBranchStatus = closedRow?.status || 'not_found';
-      requestedBranchClosedReason = closedRow?.closed_reason || null;
-    }
+      const branchUnavailableReq = branchFilter
+        ? !branchRows.some((b) => String(b.id) === branchFilter)
+        : false;
+      let reqStatus: string | null = null;
+      let reqClosedReason: string | null = null;
+      if (branchFilter && branchUnavailableReq) {
+        const closedRow = (await tx
+          .prepare(`SELECT status, closed_reason FROM branches WHERE id = ? AND business_id = ?`)
+          .get(branchFilter, businessId)) as { status: string; closed_reason: string | null } | undefined;
+        reqStatus = closedRow?.status || 'not_found';
+        reqClosedReason = closedRow?.closed_reason || null;
+      }
 
-    const activeBranchId = requestedBranchUnavailable
-      ? ''
-      : branchFilter || String(branches.find((b) => b.is_primary === 1)?.id || branches[0]?.id || '');
+      const activeId = branchUnavailableReq
+        ? ''
+        : branchFilter || String(branchRows.find((b) => b.is_primary === 1)?.id || branchRows[0]?.id || '');
 
-    const isBranchUnavailable = requestedBranchUnavailable || branches.length === 0 || !activeBranchId;
-    const activeBranchIds = branches.map((b) => String(b.id));
-    const isSharedMenuMode = String(biz.menu_mode || 'shared') === 'shared' && activeBranchIds.length > 1;
-    const sharedBranchPlaceholders = activeBranchIds.map(() => '?').join(', ');
+      const unavailable = branchUnavailableReq || branchRows.length === 0 || !activeId;
+      const activeIds = branchRows.map((b) => String(b.id));
+      const isShared = String(biz.menu_mode || 'shared') === 'shared' && activeIds.length > 1;
+      const sharedPlaceholders = activeIds.map(() => '?').join(', ');
 
-    const [departments, roomsRaw, conflictedRoomRows, productCategoriesRaw, evaluatedMenu, tables, reviews] =
-      await Promise.all([
-        isBranchUnavailable
+      const [depts, rms, conflicts, catRaw, menuEval, tblRows, revRows] = await Promise.all([
+        unavailable
           ? Promise.resolve([])
-          : db
+          : tx
               .prepare(`SELECT id, name, type, description FROM departments WHERE business_id = ? AND branch_id = ? AND is_active = 1`)
-              .all(businessId, activeBranchId),
-        isBranchUnavailable
+              .all(businessId, activeId),
+        unavailable
           ? Promise.resolve([] as Array<Record<string, unknown>>)
-          : (db
+          : (tx
               .prepare(
                 `SELECT r.id, r.branch_id, r.room_number, r.floor, r.price_per_night, r.description, r.images_json, r.status,
                         rc.name AS category_name, rc.max_occupancy, rc.amenities_json
@@ -86,30 +100,30 @@ export async function GET(
                  WHERE r.business_id = ? AND r.branch_id = ? AND r.is_active = 1
                  ORDER BY r.room_number ASC`
               )
-              .all(businessId, activeBranchId) as Promise<Array<Record<string, unknown>>>),
-        !isBranchUnavailable && checkIn && checkOut
-          ? (db
+              .all(businessId, activeId) as Promise<Array<Record<string, unknown>>>),
+        !unavailable && checkIn && checkOut
+          ? (tx
               .prepare(
                 `SELECT DISTINCT room_id FROM reservations
                  WHERE business_id = ? AND branch_id = ?
                    AND status IN ('pending', 'confirmed', 'checked_in')
                    AND check_in_date < ? AND check_out_date > ?`
               )
-              .all(businessId, activeBranchId, checkOut.slice(0, 10), checkIn.slice(0, 10)) as Promise<Array<{ room_id: string }>>)
+              .all(businessId, activeId, checkOut.slice(0, 10), checkIn.slice(0, 10)) as Promise<Array<{ room_id: string }>>)
           : Promise.resolve([] as Array<{ room_id: string }>),
-        isBranchUnavailable
+        unavailable
           ? Promise.resolve([])
-          : isSharedMenuMode
-          ? db
+          : isShared
+          ? tx
               .prepare(
                 `SELECT pc.id, pc.name, pc.department_id, d.name AS department_name, d.type AS department_type, d.branch_id
                  FROM product_categories pc
                  JOIN departments d ON d.id = pc.department_id
-                 WHERE pc.business_id = ? AND d.branch_id IN (${sharedBranchPlaceholders}) AND d.is_active = 1
+                 WHERE pc.business_id = ? AND d.branch_id IN (${sharedPlaceholders}) AND d.is_active = 1
                  ORDER BY CASE WHEN d.branch_id = ? THEN 0 ELSE 1 END, pc.name ASC`
               )
-              .all(businessId, ...activeBranchIds, activeBranchId)
-          : db
+              .all(businessId, ...activeIds, activeId)
+          : tx
               .prepare(
                 `SELECT pc.id, pc.name, pc.department_id, d.name AS department_name, d.type AS department_type
                  FROM product_categories pc
@@ -117,8 +131,8 @@ export async function GET(
                  WHERE pc.business_id = ? AND d.branch_id = ? AND d.is_active = 1
                  ORDER BY pc.name ASC`
               )
-              .all(businessId, activeBranchId),
-        isBranchUnavailable
+              .all(businessId, activeId),
+        unavailable
           ? Promise.resolve({
               localClock: null,
               mealPeriods: [],
@@ -126,25 +140,25 @@ export async function GET(
               items: [],
               allEvaluatedItems: [],
             })
-          : isSharedMenuMode
-          ? evaluateMenuForBusiness(db, {
+          : isShared
+          ? evaluateMenuForBusiness(tx, {
               businessId,
-              branchIds: activeBranchIds,
-              preferredBranchId: activeBranchId,
+              branchIds: activeIds,
+              preferredBranchId: activeId,
               includeAllActiveBranches: true,
               includeUnavailable: true,
             })
-          : evaluateMenuForBusiness(db, {
+          : evaluateMenuForBusiness(tx, {
               businessId,
-              branchId: activeBranchId,
+              branchId: activeId,
               includeUnavailable: true,
             }),
-        isBranchUnavailable
+        unavailable
           ? Promise.resolve([])
-          : db
+          : tx
               .prepare(`SELECT id, table_number, zone, capacity, status FROM tables WHERE business_id = ? AND branch_id = ?`)
-              .all(businessId, activeBranchId),
-        db
+              .all(businessId, activeId),
+        tx
           .prepare(
             `SELECT cr.id, cr.rating, cr.comment, cr.created_at, c.full_name AS customer_name
              FROM customer_reviews cr
@@ -154,6 +168,23 @@ export async function GET(
           )
           .all(businessId),
       ]);
+
+      return {
+        branches: branchRows,
+        requestedBranchUnavailable: branchUnavailableReq,
+        requestedBranchStatus: reqStatus,
+        requestedBranchClosedReason: reqClosedReason,
+        activeBranchId: activeId,
+        isBranchUnavailable: unavailable,
+        departments: depts,
+        roomsRaw: rms,
+        conflictedRoomRows: conflicts,
+        productCategoriesRaw: catRaw,
+        evaluatedMenu: menuEval,
+        tables: tblRows,
+        reviews: revRows,
+      };
+    });
 
     const conflictedRoomIds = new Set(conflictedRoomRows.map((c) => String(c.room_id)));
     const rooms = roomsRaw.map((rm) => {

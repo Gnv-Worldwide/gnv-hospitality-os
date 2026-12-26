@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withPlatformAdminTransaction, type DbClient } from '@/lib/db/client';
+import { getDb, withPlatformAdminTransaction, withTenantTransaction, type DbClient } from '@/lib/db/client';
 import { resolvePlatformAuthority, type PlatformAuthority } from '@/lib/auth/platform-rbac';
 import { getCurrentSession } from '@/lib/auth/session';
 import {
@@ -18,25 +18,28 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ user: null }, { status: 200 });
     }
 
-    const db = await getDb();
     let business = null;
     let branch = null;
 
     if (!session.mustChangePassword && session.businessId) {
-      business = await db
-        .prepare(
-          `SELECT b.id, b.slug, b.name, b.category, b.currency, b.tax_rate, b.service_charge_rate, b.default_closing_time, b.timezone, bp.logo_url
-           FROM businesses b
-           LEFT JOIN business_profiles bp ON bp.business_id = b.id
-           WHERE b.id = ?`
-        )
-        .get(session.businessId);
-    }
-
-    if (!session.mustChangePassword && session.branchId) {
-      branch = await db
-        .prepare(`SELECT id, name, code, city, state, country, closing_time, timezone FROM branches WHERE id = ?`)
-        .get(session.branchId);
+      const scopedMeta = await withTenantTransaction(session.businessId, async (tx) => {
+        const bizRow = await tx
+          .prepare(
+            `SELECT b.id, b.slug, b.name, b.category, b.currency, b.tax_rate, b.service_charge_rate, b.default_closing_time, b.timezone, bp.logo_url
+             FROM businesses b
+             LEFT JOIN business_profiles bp ON bp.business_id = b.id
+             WHERE b.id = ?`
+          )
+          .get(session.businessId);
+        const brRow = session.branchId
+          ? await tx
+              .prepare(`SELECT id, name, code, city, state, country, closing_time, timezone FROM branches WHERE id = ?`)
+              .get(session.branchId)
+          : null;
+        return { bizRow, brRow };
+      });
+      business = scopedMeta.bizRow || null;
+      branch = scopedMeta.brRow || null;
     }
 
     const inactivityTimeoutMs = getSessionInactivityTimeoutMs();
@@ -72,6 +75,7 @@ export async function GET(req: NextRequest) {
       isSuperAdmin: boolean;
     } | null = null;
     if (session.portalType === 'platform_admin') {
+      const db = await getDb();
       const readPlatformMeta = async (exec: DbClient) => {
         const [mfaRow, auth] = await Promise.all([
           exec

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withPlatformAdminTransaction } from '@/lib/db/client';
-import { PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
+import { getSpecialistScopedBusinessIds, PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
 import { requireSession } from '@/lib/auth/session';
 import { getSuperAdminOverview } from '@/lib/saas/super-admin';
 import { handleApiError } from '@/lib/utils/format';
@@ -22,10 +22,13 @@ export async function GET(req: NextRequest) {
       includeArchived: searchParams.get('includeArchived') === '1' || searchParams.get('includeArchived') === 'true',
     };
 
+    const allowedBusinessIds = getSpecialistScopedBusinessIds(authority);
     const data =
       db.dialect === 'postgres'
-        ? await withPlatformAdminTransaction(authority.userId, (tx) => getSuperAdminOverview(tx, filters))
-        : await getSuperAdminOverview(db, filters);
+        ? await withPlatformAdminTransaction(authority.userId, (tx) =>
+            getSuperAdminOverview(tx, filters, allowedBusinessIds)
+          )
+        : await getSuperAdminOverview(db, filters, allowedBusinessIds);
 
     if (searchParams.get('format') === 'csv') {
       const lines = [

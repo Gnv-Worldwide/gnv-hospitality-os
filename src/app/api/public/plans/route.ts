@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
 import { evaluatePromoCode, getSubscriptionPlanByCodeOrId, listSubscriptionPlans } from '@/lib/saas/plans';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function GET() {
   try {
@@ -15,7 +15,7 @@ export async function GET() {
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 8 * 1024);
     const planCode = String(body.planCode || '').trim();
     const promoCode = String(body.promoCode || '').trim();
     const db = await getDb();

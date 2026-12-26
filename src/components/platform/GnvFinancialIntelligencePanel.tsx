@@ -47,7 +47,13 @@ export function GnvFinancialIntelligencePanel({
   const [busy, setBusy] = useState(false);
 
   // Forms
-  const [refundForm, setRefundForm] = useState({ paymentId: '', refundAmount: '', reason: '', revokeLicence: true });
+  const [refundForm, setRefundForm] = useState({
+    paymentId: '',
+    refundAmount: '',
+    reason: '',
+    revokeLicence: true,
+    executionMode: 'gateway' as 'gateway' | 'manual_adjustment',
+  });
   const [invoiceForm, setInvoiceForm] = useState({ businessId: '', planCodeOrId: 'professional', billingAction: 'custom', customPrice: '' });
   const [reconNotes, setReconNotes] = useState<Record<string, string>>({});
   const [licenceReason, setLicenceReason] = useState<Record<string, string>>({});
@@ -597,10 +603,20 @@ export function GnvFinancialIntelligencePanel({
                           refundAmount: refundForm.refundAmount ? Number(refundForm.refundAmount) : undefined,
                           reason: refundForm.reason,
                           revokeLicence: refundForm.revokeLicence,
+                          executionMode: refundForm.executionMode,
                         },
-                        'Refund request submitted cleanly for audit & execution.'
+                        refundForm.executionMode === 'manual_adjustment'
+                          ? 'Manual Accounting Adjustment refund request submitted for dual approval.'
+                          : 'Paystack Gateway refund request submitted for dual approval.'
                       );
-                      if (ok) setRefundForm({ paymentId: '', refundAmount: '', reason: '', revokeLicence: true });
+                      if (ok)
+                        setRefundForm({
+                          paymentId: '',
+                          refundAmount: '',
+                          reason: '',
+                          revokeLicence: true,
+                          executionMode: 'gateway',
+                        });
                     }}
                     className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2.5"
                   >
@@ -630,6 +646,16 @@ export function GnvFinancialIntelligencePanel({
                       placeholder="Refund reason (min 5 chars)..."
                       className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
                     />
+                    <select
+                      value={refundForm.executionMode}
+                      onChange={(e) =>
+                        setRefundForm((f) => ({ ...f, executionMode: e.target.value as 'gateway' | 'manual_adjustment' }))
+                      }
+                      className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                    >
+                      <option value="gateway">Paystack Refund API (Gateway Execution)</option>
+                      <option value="manual_adjustment">Manual Accounting Adjustment (Off-Gateway Ledger Only)</option>
+                    </select>
                     <label className="inline-flex items-center gap-2 text-[11px]">
                       <input
                         type="checkbox"
@@ -657,22 +683,50 @@ export function GnvFinancialIntelligencePanel({
                             <span>{formatMoney(Number(rr.refund_amount || 0), String(rr.currency || 'NGN'))}</span>
                           </div>
                           <div className="text-[11px] text-[var(--text-secondary)]">
-                            {String(rr.business_name)} • {String(rr.reason)} • Status: <strong>{String(rr.status)}</strong>
+                            {String(rr.business_name)} • {String(rr.reason)} • Mode:{' '}
+                            <strong>
+                              {String(rr.executionMode || '') === 'manual_accounting_adjustment'
+                                ? 'Manual Accounting Adjustment'
+                                : 'Paystack Refund API'}
+                            </strong>{' '}
+                            • Status: <strong>{String(rr.lifecycleLabel || rr.status)}</strong>
                           </div>
                           {canManageBilling && String(rr.status) === 'pending_review' && (
-                            <div className="flex gap-2 pt-1">
+                            <div className="flex flex-wrap gap-2 pt-1">
                               <button
                                 type="button"
                                 disabled={busy}
                                 onClick={() =>
                                   postFinanceAction(
                                     { action: 'decide_refund', requestId: String(rr.id), decision: 'approve' },
-                                    'Refund approved and recorded in ledger.'
+                                    String(rr.executionMode || '') === 'manual_accounting_adjustment'
+                                      ? 'Manual Accounting Adjustment approved and recorded.'
+                                      : 'Refund approved and submitted to Paystack.'
                                   )
                                 }
                                 className="rounded-lg bg-emerald-600 text-white px-2.5 py-1 text-[10px] font-semibold"
                               >
-                                Approve &amp; Credit Ledger
+                                {String(rr.executionMode || '') === 'manual_accounting_adjustment'
+                                  ? 'Approve Manual Accounting Adjustment'
+                                  : 'Approve & Execute via Paystack'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  postFinanceAction(
+                                    {
+                                      action: 'decide_refund',
+                                      requestId: String(rr.id),
+                                      decision: 'approve',
+                                      executionMode: 'manual_adjustment',
+                                    },
+                                    'Manual Accounting Adjustment recorded cleanly (off-gateway).'
+                                  )
+                                }
+                                className="rounded-lg border border-amber-500/40 text-amber-300 px-2.5 py-1 text-[10px] font-semibold"
+                              >
+                                Record Manual Adjustment Only
                               </button>
                               <button
                                 type="button"
@@ -686,6 +740,23 @@ export function GnvFinancialIntelligencePanel({
                                 className="rounded-lg border border-rose-500/40 text-rose-300 px-2.5 py-1 text-[10px] font-semibold"
                               >
                                 Reject
+                              </button>
+                            </div>
+                          )}
+                          {(canManageBilling || canReconcile) && String(rr.status) === 'processing' && (
+                            <div className="flex gap-2 pt-1">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  postFinanceAction(
+                                    { action: 'reconcile_refund', requestId: String(rr.id) },
+                                    'Paystack refund status checked & reconciled.'
+                                  )
+                                }
+                                className="rounded-lg bg-sky-600 text-white px-2.5 py-1 text-[10px] font-semibold"
+                              >
+                                Reconcile Paystack Refund Status
                               </button>
                             </div>
                           )}

@@ -114,6 +114,15 @@ export interface PaymentGatewayAdapter {
       confirmSandbox?: boolean;
     }
   ): Promise<GatewayRefundResult>;
+  reconcileRefundTransaction(
+    config: GatewayConfigRow | undefined,
+    req: {
+      originalReference: string;
+      refundRef?: string;
+      amount: number;
+      confirmSandbox?: boolean;
+    }
+  ): Promise<GatewayRefundReconcileResult>;
   createVirtualAccount(params: {
     businessId: string;
     businessName: string;
@@ -165,7 +174,7 @@ function isSandboxSimulationPermitted(config: GatewayConfigRow | undefined, secr
   return process.env.NODE_ENV === 'test' || process.env.ALLOW_PAYMENT_SANDBOX_SIMULATION === 'true';
 }
 
-function canExecuteRemoteGatewayApi(secret: string): boolean {
+export function canExecuteRemoteGatewayApi(secret: string): boolean {
   if (isDemoPlaceholderSecret(secret)) return false;
   if (process.env.NODE_ENV === 'test' && process.env.ENABLE_GATEWAY_FETCH_IN_TESTS !== 'true') {
     return false;
@@ -291,6 +300,9 @@ class PaystackAdapter implements PaymentGatewayAdapter {
   }
 
   async initializeTransaction(config: GatewayConfigRow | undefined, req: PaymentInitRequest): Promise<PaymentInitResult> {
+    if (!Number.isFinite(req.amount) || req.amount <= 0) {
+      throw new DomainError('Payment amount must be greater than zero.', 400, 'INVALID_PAYMENT_AMOUNT');
+    }
     const mode = (config?.mode as 'test' | 'live') || 'test';
     if (req.requestedMode === 'live' && mode === 'test') {
       throw new DomainError('Test-mode Paystack configuration cannot process live transactions.', 400, 'TEST_MODE_LIVE_BLOCKED');
@@ -313,7 +325,7 @@ class PaystackAdapter implements PaymentGatewayAdapter {
         },
         body: JSON.stringify({
           email: req.customerEmail,
-          amount: Math.max(100, Math.round(req.amount * 100)),
+          amount: Math.round(req.amount * 100),
           currency: req.currency || 'NGN',
           reference: req.reference,
           callback_url: req.callbackUrl,
@@ -348,10 +360,22 @@ class PaystackAdapter implements PaymentGatewayAdapter {
       };
     }
 
+    if (
+      isProductionGatewayEnvironment() ||
+      req.requestedMode === 'live' ||
+      (mode === 'live' && (!hasConfiguredSecret || process.env.NODE_ENV !== 'test'))
+    ) {
+      throw new DomainError(
+        'Paystack credentials are not configured or verified for hosted checkout.',
+        400,
+        'GATEWAY_NOT_CONFIGURED'
+      );
+    }
+
     return {
       provider: 'paystack',
       reference: req.reference,
-      mode: mode === 'live' && hasConfiguredSecret ? 'live' : 'test',
+      mode: 'test',
       requiresExternalRedirect: false,
       instructions: hasConfiguredSecret
         ? `Paystack (${mode.toUpperCase()}) initialized for business merchant ${config?.merchant_id || 'account'}.`
@@ -551,7 +575,7 @@ class PaystackAdapter implements PaymentGatewayAdapter {
       Number.isFinite(paidKobo) &&
       paidKobo > 0 &&
       expectedKobo > 0 &&
-      paidKobo + 1 >= expectedKobo
+      paidKobo >= expectedKobo
     ) {
       return {
         verified: true,
@@ -908,6 +932,10 @@ async function loadBusinessGatewayConfig(
   businessId: string,
   provider: GatewayProviderId
 ): Promise<GatewayConfigRow | undefined> {
+  if (db.dialect === 'postgres' && !db.rlsContext) {
+    const { withTenantTransaction } = await import('@/lib/db/client');
+    return withTenantTransaction(businessId, (tx) => loadBusinessGatewayConfig(tx, businessId, provider));
+  }
   return (await db
     .prepare(`SELECT * FROM payment_provider_configs WHERE business_id = ? AND provider = ?`)
     .get(businessId, provider)) as GatewayConfigRow | undefined;

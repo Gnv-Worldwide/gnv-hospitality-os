@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
+import { getDb, withPlatformAdminTransaction } from '@/lib/db/client';
 import { authorizeCronOrSuperAdmin } from '@/lib/auth/cron';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { runMenuPublishingSweep } from '@/lib/menu/scheduler';
@@ -15,15 +15,21 @@ export async function GET(req: NextRequest) {
     const db = await getDb();
     const summary = await runMenuPublishingSweep(db);
     const escalatedDeptOrdersCount = await runDepartmentOrderEscalationSweep(db);
-    await recordAuditLog(db, {
-      businessId: null,
-      actorUserId: null,
-      actorName: `Menu Cron (${auth.mode})`,
-      action: 'cron_menu_publish_executed',
-      entityType: 'scheduler',
-      entityId: 'menus',
-      newValue: { ...summary, escalatedDeptOrdersCount },
-    });
+    const writeMenuAudit = (exec: typeof db) =>
+      recordAuditLog(exec, {
+        businessId: null,
+        actorUserId: null,
+        actorName: `Menu Cron (${auth.mode})`,
+        action: 'cron_menu_publish_executed',
+        entityType: 'scheduler',
+        entityId: 'menus',
+        newValue: { ...summary, escalatedDeptOrdersCount },
+      });
+    if (db.dialect === 'postgres') {
+      await withPlatformAdminTransaction('gnv_cron_menus', writeMenuAudit);
+    } else {
+      await writeMenuAudit(db);
+    }
     return NextResponse.json({ ok: true, executedBy: auth.mode, ...summary, escalatedDeptOrdersCount });
   } catch (err) {
     return handleApiError(err);
@@ -40,15 +46,21 @@ export async function POST(req: NextRequest) {
     const db = await getDb();
     const summary = await runMenuPublishingSweep(db);
     const escalatedDeptOrdersCount = await runDepartmentOrderEscalationSweep(db);
-    await recordAuditLog(db, {
-      businessId: null,
-      actorUserId: null,
-      actorName: `Menu Cron (${auth.mode})`,
-      action: 'cron_menu_publish_executed',
-      entityType: 'scheduler',
-      entityId: 'menus',
-      newValue: { ...summary, escalatedDeptOrdersCount },
-    });
+    const writeMenuAudit = (exec: typeof db) =>
+      recordAuditLog(exec, {
+        businessId: null,
+        actorUserId: null,
+        actorName: `Menu Cron (${auth.mode})`,
+        action: 'cron_menu_publish_executed',
+        entityType: 'scheduler',
+        entityId: 'menus',
+        newValue: { ...summary, escalatedDeptOrdersCount },
+      });
+    if (db.dialect === 'postgres') {
+      await withPlatformAdminTransaction('gnv_cron_menus', writeMenuAudit);
+    } else {
+      await writeMenuAudit(db);
+    }
     return NextResponse.json({ ok: true, executedBy: auth.mode, ...summary, escalatedDeptOrdersCount });
   } catch (err) {
     return handleApiError(err);

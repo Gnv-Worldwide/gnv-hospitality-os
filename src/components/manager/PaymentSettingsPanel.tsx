@@ -132,6 +132,13 @@ export function PaymentSettingsPanel({
           supportsVirtualAccounts: ps.supportsVirtualAccounts,
         }));
       }
+      if (json.notificationPrefs) {
+        setNotifConfig((n) => ({
+          ...n,
+          notifyPendingTransfer: json.notificationPrefs.bankTransferSubmittedAlert !== false,
+          notifyFailedWebhook: json.notificationPrefs.failedWebhookAlert !== false,
+        }));
+      }
     } catch {
       setLoadError('Network error while connecting to Payment Settings. Please retry.');
     } finally {
@@ -790,7 +797,17 @@ export function PaymentSettingsPanel({
           </label>
           <button
             type="button"
-            onClick={() => setFeedback({ ok: true, text: 'Payment alert preferences updated.' })}
+            onClick={() =>
+              runAction(
+                {
+                  action: 'update_notification_preferences',
+                  instantPaidAlert: true,
+                  bankTransferSubmittedAlert: notifConfig.notifyPendingTransfer,
+                  failedWebhookAlert: notifConfig.notifyFailedWebhook,
+                },
+                'Payment alert preferences saved.'
+              )
+            }
             className="px-4 py-2 rounded-xl bg-sky-600 text-white font-semibold"
           >
             Save Notification Preferences

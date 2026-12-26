@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, newId, withTransaction } from '@/lib/db/client';
+import { getDb, newId, withTenantTransaction } from '@/lib/db/client';
 import { requireSession } from '@/lib/auth/session';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function POST(
   req: NextRequest,
@@ -13,7 +13,7 @@ export async function POST(
       return NextResponse.json({ error: 'Customer account required to post a review' }, { status: 403 });
     }
     const { slug } = await context.params;
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
     const rating = Math.min(5, Math.max(1, Math.round(Number(body.rating || 5))));
     const comment = String(body.comment || '').trim();
 
@@ -25,7 +25,7 @@ export async function POST(
       return NextResponse.json({ error: 'Business not found' }, { status: 404 });
     }
 
-    await withTransaction(async (tx) => {
+    await withTenantTransaction(biz.id, async (tx) => {
       await tx
         .prepare(`INSERT INTO customer_reviews (id, business_id, customer_id, rating, comment) VALUES (?, ?, ?, ?, ?)`)
         .run(newId('rev'), biz.id, session.customerId, rating, comment);

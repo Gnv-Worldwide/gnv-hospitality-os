@@ -98,62 +98,66 @@ export async function GET(req: NextRequest) {
       extraArgs.push(pat, pat, pat, pat);
     }
 
-    const employees = (await db
-      .prepare(
-        `SELECT e.*, u.email, u.phone, u.full_name, u.portal_type, u.is_active AS user_active,
-                u.must_change_password, u.password_changed_at,
-                cu.full_name AS created_by_name, cu.email AS created_by_email,
-                b.name AS branch_name, b.code AS branch_code, b.status AS branch_status,
-                d.name AS department_name, d.type AS department_type
-         FROM employees e
-         JOIN users u ON u.id = e.user_id
-         LEFT JOIN users cu ON cu.id = e.created_by_user_id
-         JOIN branches b ON b.id = e.branch_id
-         LEFT JOIN departments d ON d.id = e.department_id
-         WHERE e.business_id = ? ${branchWhere.clause} ${extraClauses.join(' ')}
-         ORDER BY e.hired_at DESC`
-      )
-      .all(session.businessId, ...branchWhere.args, ...extraArgs)) as Array<Record<string, unknown>>;
+    const responsePayload = await withTenantTransaction(session.businessId, async (tx) => {
+      const employees = (await tx
+        .prepare(
+          `SELECT e.*, u.email, u.phone, u.full_name, u.portal_type, u.is_active AS user_active,
+                  u.must_change_password, u.password_changed_at,
+                  cu.full_name AS created_by_name, cu.email AS created_by_email,
+                  b.name AS branch_name, b.code AS branch_code, b.status AS branch_status,
+                  d.name AS department_name, d.type AS department_type
+           FROM employees e
+           JOIN users u ON u.id = e.user_id
+           LEFT JOIN users cu ON cu.id = e.created_by_user_id
+           JOIN branches b ON b.id = e.branch_id
+           LEFT JOIN departments d ON d.id = e.department_id
+           WHERE e.business_id = ? ${branchWhere.clause} ${extraClauses.join(' ')}
+           ORDER BY e.hired_at DESC`
+        )
+        .all(session.businessId, ...branchWhere.args, ...extraArgs)) as Array<Record<string, unknown>>;
 
-    const mapped = employees.map((e) => {
-      const overrides = parsePermissionOverrides(e.permission_overrides_json);
-      const basePerms = safeJsonParse<string[]>(e.permissions_json, []);
+      const mapped = employees.map((e) => {
+        const overrides = parsePermissionOverrides(e.permission_overrides_json);
+        const basePerms = safeJsonParse<string[]>(e.permissions_json, []);
+        return {
+          ...e,
+          permissions: basePerms,
+          permissionOverrides: overrides,
+          effectivePermissions:
+            String(e.portal_type) === 'ceo' && String(e.role) === 'ceo'
+              ? basePerms
+              : applyPermissionOverrides(basePerms, overrides),
+          delegatedBranchIds: safeJsonParse<string[]>(e.delegated_branches_json, []),
+          mustChangePassword: Number(e.must_change_password ?? 0) === 1,
+          passwordChangedAt: e.password_changed_at || null,
+          activatedAt: e.activated_at || null,
+          createdByUserId: e.created_by_user_id || null,
+          createdByName: e.created_by_name || null,
+          createdByEmail: e.created_by_email || null,
+        };
+      });
+
+      const total = mapped.length;
+      const usePagination = limitRaw > 0 && pageRaw > 0;
+      const safeLimit = usePagination ? Math.min(100, Math.max(1, limitRaw)) : total || 1;
+      const safePage = usePagination ? Math.max(1, pageRaw) : 1;
+      const paginated = usePagination
+        ? mapped.slice((safePage - 1) * safeLimit, safePage * safeLimit)
+        : mapped;
+
+      const workforceSummary = await getBusinessWorkforceSummary(tx, session.businessId);
+
       return {
-        ...e,
-        permissions: basePerms,
-        permissionOverrides: overrides,
-        effectivePermissions:
-          String(e.portal_type) === 'ceo' && String(e.role) === 'ceo'
-            ? basePerms
-            : applyPermissionOverrides(basePerms, overrides),
-        delegatedBranchIds: safeJsonParse<string[]>(e.delegated_branches_json, []),
-        mustChangePassword: Number(e.must_change_password ?? 0) === 1,
-        passwordChangedAt: e.password_changed_at || null,
-        activatedAt: e.activated_at || null,
-        createdByUserId: e.created_by_user_id || null,
-        createdByName: e.created_by_name || null,
-        createdByEmail: e.created_by_email || null,
+        employees: paginated,
+        total,
+        page: safePage,
+        limit: safeLimit,
+        totalPages: Math.max(1, Math.ceil(total / safeLimit)),
+        workforceSummary,
       };
     });
 
-    const total = mapped.length;
-    const usePagination = limitRaw > 0 && pageRaw > 0;
-    const safeLimit = usePagination ? Math.min(100, Math.max(1, limitRaw)) : total || 1;
-    const safePage = usePagination ? Math.max(1, pageRaw) : 1;
-    const paginated = usePagination
-      ? mapped.slice((safePage - 1) * safeLimit, safePage * safeLimit)
-      : mapped;
-
-    const workforceSummary = await getBusinessWorkforceSummary(db, session.businessId);
-
-    return NextResponse.json({
-      employees: paginated,
-      total,
-      page: safePage,
-      limit: safeLimit,
-      totalPages: Math.max(1, Math.ceil(total / safeLimit)),
-      workforceSummary,
-    });
+    return NextResponse.json(responsePayload);
   } catch (err) {
     return handleApiError(err);
   }
@@ -198,17 +202,20 @@ export async function POST(req: NextRequest) {
       assertTrustedPermission(caller, PERMISSIONS.ASSIGN_EMPLOYEE_DEPARTMENT);
     }
 
-    await resolveScopedBranchAndDepartment(db, session, caller, branchId, departmentId);
-    const delegatedBranchIds = await validateDelegatedBranchIds(
-      db,
-      session.businessId,
-      caller,
-      body.delegatedBranchIds,
-      branchId
-    );
-    if ((caller.branchId && branchId !== caller.branchId) || delegatedBranchIds.length > 0) {
-      assertTrustedPermission(caller, PERMISSIONS.ASSIGN_EMPLOYEE_BRANCH);
-    }
+    const delegatedBranchIds = await withTenantTransaction(session.businessId, async (tx) => {
+      await resolveScopedBranchAndDepartment(tx, session, caller, branchId, departmentId);
+      const delegated = await validateDelegatedBranchIds(
+        tx,
+        session.businessId,
+        caller,
+        body.delegatedBranchIds,
+        branchId
+      );
+      if ((caller.branchId && branchId !== caller.branchId) || delegated.length > 0) {
+        assertTrustedPermission(caller, PERMISSIONS.ASSIGN_EMPLOYEE_BRANCH);
+      }
+      return delegated;
+    });
     const delegatedBranchesJson = JSON.stringify(delegatedBranchIds);
 
     const portalType = 'staff';
@@ -326,14 +333,16 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json({ error: 'Employee ID is required' }, { status: 400 });
     }
 
-    const existing = (await db
-      .prepare(
-        `SELECT e.*, u.portal_type AS target_portal_type, u.full_name AS target_full_name, u.phone AS target_phone
-         FROM employees e
-         JOIN users u ON u.id = e.user_id
-         WHERE e.id = ?`
-      )
-      .get(employeeId)) as Record<string, unknown> | undefined;
+    const existing = (await withTenantTransaction(session.businessId, (tx) =>
+      tx
+        .prepare(
+          `SELECT e.*, u.portal_type AS target_portal_type, u.full_name AS target_full_name, u.phone AS target_phone
+           FROM employees e
+           JOIN users u ON u.id = e.user_id
+           WHERE e.id = ?`
+        )
+        .get(employeeId)
+    )) as Record<string, unknown> | undefined;
 
     if (!existing) {
       return NextResponse.json({ error: 'Employee not found' }, { status: 404 });

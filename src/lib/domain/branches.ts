@@ -167,13 +167,15 @@ async function resolveValidBranchManagerUserId(
 }
 
 export async function listBranchesWithSummary(
-  db: DbClient,
+  client: DbClient,
   session: AuthSession,
   query?: { status?: string | null; search?: string | null }
 ) {
-  const filter = await resolveScopedBranchFilter(session, null, 'list business branches', {
-    allowCentralAccounting: false,
-  });
+  const run = async (db: DbClient) => {
+    const filter = await resolveScopedBranchFilter(session, null, 'list business branches', {
+      allowCentralAccounting: false,
+      tx: db,
+    });
   const branchClause = buildSqlBranchFilter('b.id', filter);
 
   const sub = await assertSubscriptionAccess(db, session.businessId!, { allowDuringRestricted: true });
@@ -262,6 +264,11 @@ export async function listBranchesWithSummary(
       planName: sub.planName,
     },
   };
+  };
+  if (client.dialect === 'postgres' && !client.rlsContext && session.businessId) {
+    return withTenantTransaction(session.businessId, run);
+  }
+  return run(client);
 }
 
 export async function inspectBranchDeletionBlockers(
@@ -327,11 +334,12 @@ export async function inspectBranchDeletionBlockers(
 }
 
 export async function getBranchDetail(
-  db: DbClient,
+  client: DbClient,
   session: AuthSession,
   branchId: string
 ) {
-  const businessId = session.businessId!;
+  const run = async (db: DbClient) => {
+    const businessId = session.businessId!;
   const branch = (await db
     .prepare(
       `SELECT b.*, mgr.full_name AS manager_name, mgr.email AS manager_email,
@@ -451,6 +459,11 @@ export async function getBranchDetail(
       deleteBlockers: delCheck.blockers,
     },
   };
+  };
+  if (client.dialect === 'postgres' && !client.rlsContext && session.businessId) {
+    return withTenantTransaction(session.businessId, run);
+  }
+  return run(client);
 }
 
 export async function createBranchForBusiness(

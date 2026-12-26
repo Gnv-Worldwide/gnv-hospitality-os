@@ -64,8 +64,8 @@ export function GuestRegistrationFormSection({
       onChange((p) => ({ ...p, idDocumentDataUrl: '' }));
       return;
     }
-    if (file.size > 5 * 1024 * 1024) {
-      setFileError('Document image/PDF must be 5 MB or smaller.');
+    if (file.size > 3 * 1024 * 1024) {
+      setFileError('Document image/PDF must be 3 MB or smaller.');
       return;
     }
     const reader = new FileReader();
@@ -447,7 +447,7 @@ export function GuestRegistrationFormSection({
               {cfg.collectIdDocumentImage && value.idType && (
                 <div className="space-y-2">
                   <label className="block text-xs text-[var(--text-secondary)]">
-                    Upload Identification Document Image / Scan (Private Encrypted Storage, max 5 MB)
+                    Upload Identification Document Image / Scan (Private Encrypted Storage, max 3 MB)
                   </label>
                   <input
                     type="file"

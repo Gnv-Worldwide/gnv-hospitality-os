@@ -1,18 +1,27 @@
 import ExcelJS from 'exceljs';
+import { buildSqlBusinessScopeFilter } from '@/lib/auth/platform-rbac';
 import type { DbClient } from '@/lib/db/client';
 
 export async function getPlatformBusinessAnalytics(
   db: DbClient,
   options?: {
     scopedBusinessId?: string | null;
+    scopedBusinessIds?: string[] | null;
     category?: string;
     fromDate?: string;
     toDate?: string;
   }
 ) {
-  const bizFilterSql = options?.scopedBusinessId ? `WHERE b.id = ?` : '';
-  const bizFilterAndSql = options?.scopedBusinessId ? `AND b.id = ?` : '';
-  const scopedArgs = options?.scopedBusinessId ? [options.scopedBusinessId] : [];
+  const effectiveIds =
+    options?.scopedBusinessId
+      ? [options.scopedBusinessId]
+      : options?.scopedBusinessIds && options.scopedBusinessIds.length > 0
+      ? Array.from(new Set(options.scopedBusinessIds.filter(Boolean)))
+      : null;
+  const fBiz = buildSqlBusinessScopeFilter('b.id', effectiveIds);
+  const bizFilterSql = fBiz.clause ? `WHERE ${fBiz.clause.replace(/^\s*AND\s+/, '')}` : '';
+  const bizFilterAndSql = fBiz.clause;
+  const scopedArgs = fBiz.args;
   const thirtyDaysAgoIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
 
   const [
@@ -170,7 +179,7 @@ export async function getPlatformBusinessAnalytics(
   });
 
   return {
-    scope: options?.scopedBusinessId ? 'business_self' : 'platform_aggregated',
+    scope: effectiveIds ? 'business_self' : 'platform_aggregated',
     availabilityNote:
       'Rates with zero eligible denominators and branches without configured hotel rooms report null instead of synthetic zero percentages. Currency aggregates remain separated by currency.',
     overview: {
@@ -208,9 +217,14 @@ export async function getPlatformBusinessAnalytics(
 export async function exportPlatformAnalytics(
   db: DbClient,
   format: 'csv' | 'xlsx',
-  scopedBusinessId?: string | null
+  scopedBusinessIdOrIds?: string | string[] | null
 ): Promise<{ body: Uint8Array | string; mimeType: string; filename: string }> {
-  const data = await getPlatformBusinessAnalytics(db, { scopedBusinessId });
+  const scopedBusinessIds = Array.isArray(scopedBusinessIdOrIds)
+    ? scopedBusinessIdOrIds
+    : scopedBusinessIdOrIds
+    ? [scopedBusinessIdOrIds]
+    : null;
+  const data = await getPlatformBusinessAnalytics(db, { scopedBusinessIds });
   const stamp = new Date().toISOString().slice(0, 10);
 
   if (format === 'xlsx') {

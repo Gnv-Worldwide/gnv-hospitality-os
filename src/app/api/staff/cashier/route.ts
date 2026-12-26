@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTenantTransaction } from '@/lib/db/client';
+import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
@@ -14,7 +14,7 @@ import {
   recordCashierDrawerExpense,
 } from '@/lib/domain/cashier';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
@@ -27,21 +27,20 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: 'Department ID required' }, { status: 400 });
     }
 
-    const db = await getDb();
-    const dept = (await db
-      .prepare(`SELECT id, business_id, branch_id FROM departments WHERE id = ?`)
-      .get(departmentId)) as { id: string; business_id: string; branch_id: string } | undefined;
-    if (!dept) {
-      return NextResponse.json({ error: 'Department not found' }, { status: 404 });
-    }
-    await assertSameBusinessOrAlert(session, String(dept.business_id), 'view cashier drawer');
-    await assertBranchAccessOrAlert(session, String(dept.branch_id), 'view cashier drawer', {
-      allowCentralAccounting: true,
-      tx: db,
-    });
-    await assertDepartmentAccessOrAlert(session, departmentId, 'view cashier drawer');
-
     const result = await withTenantTransaction(session.businessId, async (tx) => {
+      const dept = (await tx
+        .prepare(`SELECT id, business_id, branch_id FROM departments WHERE id = ?`)
+        .get(departmentId)) as { id: string; business_id: string; branch_id: string } | undefined;
+      if (!dept) {
+        return { status: 404 as const, body: { error: 'Department not found' } };
+      }
+      await assertSameBusinessOrAlert(session, String(dept.business_id), 'view cashier drawer');
+      await assertBranchAccessOrAlert(session, String(dept.branch_id), 'view cashier drawer', {
+        allowCentralAccounting: true,
+        tx,
+      });
+      await assertDepartmentAccessOrAlert(session, departmentId, 'view cashier drawer');
+
       const openRow = (await tx
         .prepare(
           `SELECT * FROM cashier_sessions
@@ -59,12 +58,15 @@ export async function GET(req: NextRequest) {
         .all(session.businessId, departmentId, session.userId)) as Array<Record<string, unknown>>;
 
       return {
-        activeDrawer: openRow ? await computeCashierDrawerMetrics(tx, openRow) : null,
-        history: await Promise.all(historyRows.map((r) => computeCashierDrawerMetrics(tx, r))),
+        status: 200 as const,
+        body: {
+          activeDrawer: openRow ? await computeCashierDrawerMetrics(tx, openRow) : null,
+          history: await Promise.all(historyRows.map((r) => computeCashierDrawerMetrics(tx, r))),
+        },
       };
     });
 
-    return NextResponse.json(result);
+    return NextResponse.json(result.body, { status: result.status });
   } catch (err) {
     return handleApiError(err);
   }
@@ -74,7 +76,7 @@ export async function POST(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
     const session = requireTenantStaffSession(rawSession);
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
     const action = String(body.action || 'open');
     const departmentId = String(body.departmentId || session.departmentId || '');
 
@@ -82,38 +84,35 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Department ID required' }, { status: 400 });
     }
 
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
-    const dept = (await db
-      .prepare(`SELECT id, business_id, branch_id FROM departments WHERE id = ?`)
-      .get(departmentId)) as { id: string; business_id: string; branch_id: string } | undefined;
-    if (!dept) {
-      return NextResponse.json({ error: 'Department not found' }, { status: 404 });
-    }
-    await assertSameBusinessOrAlert(session, String(dept.business_id), `cashier drawer ${action}`);
-    await assertBranchAccessOrAlert(session, String(dept.branch_id), `cashier drawer ${action}`, {
-      allowCentralAccounting: true,
-      tx: db,
-    });
-    await assertDepartmentAccessOrAlert(session, departmentId, `cashier drawer ${action}`);
+    const result = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+      const dept = (await tx
+        .prepare(`SELECT id, business_id, branch_id FROM departments WHERE id = ?`)
+        .get(departmentId)) as { id: string; business_id: string; branch_id: string } | undefined;
+      if (!dept) {
+        return { status: 404 as const, body: { error: 'Department not found' } };
+      }
+      await assertSameBusinessOrAlert(session, String(dept.business_id), `cashier drawer ${action}`);
+      await assertBranchAccessOrAlert(session, String(dept.branch_id), `cashier drawer ${action}`, {
+        allowCentralAccounting: true,
+        tx,
+      });
+      await assertDepartmentAccessOrAlert(session, departmentId, `cashier drawer ${action}`);
 
-    if (action === 'open') {
-      const result = await withTenantTransaction(session.businessId, (tx) =>
-        openCashierSession(tx, {
+      if (action === 'open') {
+        const opened = await openCashierSession(tx, {
           businessId: session.businessId,
           branchId: dept.branch_id,
           departmentId: dept.id,
           cashierUserId: session.userId,
           cashierName: session.fullName,
           openingCash: Number(body.openingCash || 0),
-        })
-      );
-      return NextResponse.json({ drawer: result }, { status: 201 });
-    }
+        });
+        return { status: 201 as const, body: { drawer: opened } };
+      }
 
-    if (action === 'expense') {
-      const expId = await withTenantTransaction(session.businessId, (tx) =>
-        recordCashierDrawerExpense(tx, {
+      if (action === 'expense') {
+        const expId = await recordCashierDrawerExpense(tx, {
           businessId: session.businessId,
           branchId: dept.branch_id,
           departmentId: dept.id,
@@ -123,14 +122,12 @@ export async function POST(req: NextRequest) {
           category: String(body.category || 'Drawer Payout'),
           description: String(body.description || ''),
           amount: Number(body.amount || 0),
-        })
-      );
-      return NextResponse.json({ expenseId: expId }, { status: 201 });
-    }
+        });
+        return { status: 201 as const, body: { expenseId: expId } };
+      }
 
-    if (action === 'close') {
-      const closed = await withTenantTransaction(session.businessId, (tx) =>
-        closeCashierSession(tx, {
+      if (action === 'close') {
+        const closed = await closeCashierSession(tx, {
           businessId: session.businessId,
           cashierSessionId: String(body.cashierSessionId || ''),
           branchId: dept.branch_id,
@@ -139,12 +136,14 @@ export async function POST(req: NextRequest) {
           closedByName: session.fullName,
           actualCash: Number(body.actualCash ?? 0),
           notes: String(body.notes || ''),
-        })
-      );
-      return NextResponse.json({ drawer: closed });
-    }
+        });
+        return { status: 200 as const, body: { drawer: closed } };
+      }
 
-    return NextResponse.json({ error: 'Invalid cashier action' }, { status: 400 });
+      return { status: 400 as const, body: { error: 'Invalid cashier action' } };
+    });
+
+    return NextResponse.json(result.body, { status: result.status });
   } catch (err) {
     return handleApiError(err);
   }

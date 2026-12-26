@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, newId, nowIso, withPlatformAdminTransaction } from '@/lib/db/client';
-import { PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
+import { getDb, newId, nowIso, withPlatformAdminTransaction, withTransaction } from '@/lib/db/client';
+import {
+  assertBusinessInSpecialistScope,
+  getSpecialistScopedBusinessIds,
+  PLATFORM_PERMISSIONS,
+  requirePlatformPermission,
+} from '@/lib/auth/platform-rbac';
 import { requireSession } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
 import {
@@ -8,6 +13,7 @@ import {
   decideSubscriptionRefundRequest,
   exportGnvFinanceReport,
   getGnvFinancialIntelligence,
+  reconcileSubscriptionRefundRequest,
   resolveReconciliationDiscrepancy,
   runGnvPaymentReconciliation,
 } from '@/lib/domain/gnv-finance';
@@ -30,15 +36,24 @@ export async function GET(req: NextRequest) {
     };
 
     const load = async (exec: typeof db) => {
-      await requirePlatformPermission(
+      const { authority } = await requirePlatformPermission(
         rawSession,
         [PLATFORM_PERMISSIONS.BILLING_VIEW, PLATFORM_PERMISSIONS.FINANCE_RECONCILE],
         { db: exec }
       );
+      const includeInternalNotes =
+        authority.isRootAdmin ||
+        authority.permissionsSet.has(PLATFORM_PERMISSIONS.FINANCE_RECONCILE) ||
+        authority.permissionsSet.has(PLATFORM_PERMISSIONS.BILLING_MANAGE);
+      const scopedFilters = {
+        ...filters,
+        allowedBusinessIds: getSpecialistScopedBusinessIds(authority),
+        includeInternalNotes,
+      };
       if (format === 'csv' || format === 'xlsx' || format === 'pdf') {
-        return exportGnvFinanceReport(exec, format, filters);
+        return exportGnvFinanceReport(exec, format, scopedFilters);
       }
-      return getGnvFinancialIntelligence(exec, filters);
+      return getGnvFinancialIntelligence(exec, scopedFilters);
     };
 
     const res =
@@ -71,20 +86,30 @@ export async function POST(req: NextRequest) {
 
     const run = async (exec: typeof db) => {
       if (action === 'run_reconciliation') {
-        const { session: admin } = await requirePlatformPermission(
+        const { session: admin, authority } = await requirePlatformPermission(
           rawSession,
           [PLATFORM_PERMISSIONS.FINANCE_RECONCILE, PLATFORM_PERMISSIONS.BILLING_MANAGE],
           { db: exec }
         );
-        return runGnvPaymentReconciliation(exec, { actorUserId: admin.userId, actorName: admin.fullName });
+        return runGnvPaymentReconciliation(exec, {
+          actorUserId: admin.userId,
+          actorName: admin.fullName,
+          allowedBusinessIds: getSpecialistScopedBusinessIds(authority),
+        });
       }
 
       if (action === 'resolve_discrepancy') {
-        const { session: admin } = await requirePlatformPermission(
+        const { session: admin, authority } = await requirePlatformPermission(
           rawSession,
           [PLATFORM_PERMISSIONS.FINANCE_RECONCILE, PLATFORM_PERMISSIONS.BILLING_MANAGE],
           { db: exec }
         );
+        const recRow = (await exec
+          .prepare(`SELECT business_id FROM gnv_reconciliation_records WHERE id = ? LIMIT 1`)
+          .get(String(body.reconciliationId || ''))) as { business_id: string | null } | undefined;
+        if (recRow?.business_id) {
+          assertBusinessInSpecialistScope(authority, recRow.business_id, 'resolve reconciliation discrepancies for this business');
+        }
         return resolveReconciliationDiscrepancy(exec, {
           reconciliationId: String(body.reconciliationId || ''),
           decision: body.decision === 'ignored' ? 'ignored' : 'resolved',
@@ -96,32 +121,77 @@ export async function POST(req: NextRequest) {
       }
 
       if (action === 'request_refund') {
-        const { session: admin } = await requirePlatformPermission(
+        const { session: admin, authority } = await requirePlatformPermission(
           rawSession,
           [PLATFORM_PERMISSIONS.FINANCE_RECONCILE, PLATFORM_PERMISSIONS.BILLING_MANAGE],
           { db: exec }
         );
+        const payRow = (await exec
+          .prepare(`SELECT business_id FROM subscription_payments WHERE id = ? LIMIT 1`)
+          .get(String(body.paymentId || ''))) as { business_id: string } | undefined;
+        if (payRow) {
+          assertBusinessInSpecialistScope(authority, payRow.business_id, 'request refunds for this business');
+        }
         return createOrExecuteSubscriptionRefund(exec, {
           paymentId: String(body.paymentId || ''),
           refundAmount: body.refundAmount !== undefined ? Number(body.refundAmount) : undefined,
           reason: String(body.reason || ''),
           revokeLicence: body.revokeLicence !== false,
           executeImmediately: false,
+          executionMode:
+            body.executionMode === 'manual_adjustment'
+              ? 'manual_adjustment'
+              : body.executionMode === 'gateway'
+              ? 'gateway'
+              : undefined,
           actorUserId: admin.userId,
           actorName: admin.fullName,
         });
       }
 
       if (action === 'decide_refund') {
-        const { session: admin } = await requirePlatformPermission(
+        const { session: admin, authority } = await requirePlatformPermission(
           rawSession,
           PLATFORM_PERMISSIONS.BILLING_MANAGE,
           { db: exec }
         );
+        const reqRow = (await exec
+          .prepare(`SELECT business_id FROM subscription_refund_requests WHERE id = ? LIMIT 1`)
+          .get(String(body.requestId || ''))) as { business_id: string } | undefined;
+        if (reqRow) {
+          assertBusinessInSpecialistScope(authority, reqRow.business_id, 'decide refunds for this business');
+        }
         return decideSubscriptionRefundRequest(exec, {
           requestId: String(body.requestId || ''),
           decision: body.decision === 'reject' ? 'reject' : 'approve',
           reason: body.reason ? String(body.reason) : undefined,
+          executionMode:
+            body.executionMode === 'manual_adjustment'
+              ? 'manual_adjustment'
+              : body.executionMode === 'gateway'
+              ? 'gateway'
+              : undefined,
+          confirmSandbox: process.env.NODE_ENV !== 'production' && body.confirmSandbox === true,
+          actorUserId: admin.userId,
+          actorName: admin.fullName,
+        });
+      }
+
+      if (action === 'reconcile_refund') {
+        const { session: admin, authority } = await requirePlatformPermission(
+          rawSession,
+          [PLATFORM_PERMISSIONS.BILLING_MANAGE, PLATFORM_PERMISSIONS.FINANCE_RECONCILE],
+          { db: exec }
+        );
+        const reqRow = (await exec
+          .prepare(`SELECT business_id FROM subscription_refund_requests WHERE id = ? LIMIT 1`)
+          .get(String(body.requestId || ''))) as { business_id: string } | undefined;
+        if (reqRow) {
+          assertBusinessInSpecialistScope(authority, reqRow.business_id, 'reconcile refunds for this business');
+        }
+        return reconcileSubscriptionRefundRequest(exec, {
+          requestId: String(body.requestId || ''),
+          confirmSandbox: process.env.NODE_ENV !== 'production' && body.confirmSandbox === true,
           actorUserId: admin.userId,
           actorName: admin.fullName,
         });
@@ -170,7 +240,9 @@ export async function POST(req: NextRequest) {
     };
 
     const result =
-      db.dialect === 'postgres' ? await withPlatformAdminTransaction(rawSession.userId, run) : await run(db);
+      db.dialect === 'postgres'
+        ? await withPlatformAdminTransaction(rawSession.userId, run)
+        : await withTransaction((tx) => run(tx));
     if (result && typeof result === 'object' && 'errorStatus' in result) {
       return NextResponse.json({ error: (result as { error: string }).error }, { status: Number((result as { errorStatus: number }).errorStatus) });
     }

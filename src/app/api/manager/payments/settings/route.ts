@@ -21,7 +21,7 @@ import {
 import { GatewayProviderId } from '@/lib/payments/providers';
 import { SAAS_FEATURES } from '@/lib/saas/plans';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { generateRef, handleApiError } from '@/lib/utils/format';
+import { generateRef, handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 async function validateBankAccountBranchAssignment(
   session: ReturnType<typeof requireManagementSession>,
@@ -42,10 +42,11 @@ async function validateBankAccountBranchAssignment(
     return { valid: true, branchId: null };
   }
   const branchId = String(rawBranchId).trim();
-  const db = await getDb();
-  const branch = (await db
-    .prepare(`SELECT id, business_id, is_active, status FROM branches WHERE id = ?`)
-    .get(branchId)) as { id: string; business_id: string; is_active: number; status?: string } | undefined;
+  const branch = (await withTenantTransaction(session.businessId, (tx) =>
+    tx
+      .prepare(`SELECT id, business_id, is_active, status FROM branches WHERE id = ?`)
+      .get(branchId)
+  )) as { id: string; business_id: string; is_active: number; status?: string } | undefined;
 
   if (!branch) {
     await withTenantTransaction(session.businessId, (tx) =>
@@ -165,7 +166,7 @@ export async function POST(req: NextRequest) {
     const session = requireManagementSession(rawSession);
     requirePermission(session, PERMISSIONS.BUSINESS_SETTINGS_MANAGE);
 
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
     const action = String(body.action || '');
     const db = await getDb();
     await assertSubscriptionAccess(db, session.businessId, {
@@ -473,6 +474,42 @@ export async function POST(req: NextRequest) {
           entityType: 'business_payment_method',
           entityId: `${session.businessId}:${methodKey}`,
           newValue: { methodKey, isEnabled: Boolean(body.isEnabled) },
+        });
+      });
+      return NextResponse.json({ ok: true, settings: await getManagerPaymentSettings(db, session.businessId) });
+    }
+
+    if (action === 'update_notification_preferences') {
+      const nextAlerts = {
+        instantPaidAlert: body.instantPaidAlert !== false,
+        bankTransferSubmittedAlert: body.bankTransferSubmittedAlert !== false,
+        dailyPayoutSummaryEmail: body.dailyPayoutSummaryEmail !== false,
+        failedWebhookAlert: body.failedWebhookAlert !== false,
+      };
+      await withTenantTransaction(session.businessId, async (tx) => {
+        const prof = (await tx
+          .prepare(`SELECT ordering_preferences_json FROM business_profiles WHERE business_id = ? LIMIT 1`)
+          .get(session.businessId)) as { ordering_preferences_json?: string } | undefined;
+        let currentPrefs: Record<string, unknown> = {};
+        try {
+          if (prof?.ordering_preferences_json) {
+            currentPrefs = JSON.parse(String(prof.ordering_preferences_json)) || {};
+          }
+        } catch {
+          currentPrefs = {};
+        }
+        const updatedJson = JSON.stringify({ ...currentPrefs, paymentAlerts: nextAlerts });
+        await tx
+          .prepare(`UPDATE business_profiles SET ordering_preferences_json = ? WHERE business_id = ?`)
+          .run(updatedJson, session.businessId);
+        await recordAuditLog(tx, {
+          businessId: session.businessId,
+          actorUserId: session.userId,
+          actorName: session.fullName,
+          action: 'payment_notification_preferences_updated',
+          entityType: 'business_profile',
+          entityId: session.businessId,
+          newValue: nextAlerts,
         });
       });
       return NextResponse.json({ ok: true, settings: await getManagerPaymentSettings(db, session.businessId) });

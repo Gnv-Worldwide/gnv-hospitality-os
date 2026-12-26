@@ -463,25 +463,31 @@ export async function recoverStaleRefundOperations(
       ? `('processing', 'recovering', 'pending_reconciliation')`
       : `('processing', 'recovering')`;
 
+    const { withPlatformReadOrWrite } = await import('@/lib/auth/pg-auth-rpc');
+    const fetchCandidates = (exec: DbClient) =>
+      options?.businessId
+        ? exec
+            .prepare(
+              `SELECT id, business_id, status, response_json, created_at
+               FROM sync_receipts
+               WHERE business_id = ? AND entity_type = 'folio_refund' AND status IN ${statusesSql}
+               ORDER BY created_at ASC
+               LIMIT ?`
+            )
+            .all(options.businessId, limit * 2)
+        : exec
+            .prepare(
+              `SELECT id, business_id, status, response_json, created_at
+               FROM sync_receipts
+               WHERE entity_type = 'folio_refund' AND status IN ${statusesSql}
+               ORDER BY created_at ASC
+               LIMIT ?`
+            )
+            .all(limit * 2);
+
     const candidates = (await (options?.businessId
-      ? db
-          .prepare(
-            `SELECT id, business_id, status, response_json, created_at
-             FROM sync_receipts
-             WHERE business_id = ? AND entity_type = 'folio_refund' AND status IN ${statusesSql}
-             ORDER BY created_at ASC
-             LIMIT ?`
-          )
-          .all(options.businessId, limit * 2)
-      : db
-          .prepare(
-            `SELECT id, business_id, status, response_json, created_at
-             FROM sync_receipts
-             WHERE entity_type = 'folio_refund' AND status IN ${statusesSql}
-             ORDER BY created_at ASC
-             LIMIT ?`
-          )
-          .all(limit * 2))) as Array<{
+      ? withTenantTransaction(options.businessId, fetchCandidates)
+      : withPlatformReadOrWrite(db, 'gnv_refund_recovery_cron', fetchCandidates))) as Array<{
       id: string;
       business_id: string;
       status: string;

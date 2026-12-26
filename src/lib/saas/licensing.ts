@@ -381,10 +381,17 @@ export async function generateLicenceCertificateData(db: DbClient, businessId: s
 
 export async function listPlatformLicences(
   db: DbClient,
-  filters?: { q?: string; status?: string; limit?: number }
+  filters?: { q?: string; status?: string; limit?: number; allowedBusinessIds?: string[] | null }
 ) {
   const where: string[] = [];
   const args: unknown[] = [];
+  if (filters?.allowedBusinessIds && filters.allowedBusinessIds.length > 0) {
+    const uniqueIds = Array.from(new Set(filters.allowedBusinessIds.filter(Boolean)));
+    if (uniqueIds.length > 0) {
+      where.push(`l.business_id IN (${uniqueIds.map(() => '?').join(', ')})`);
+      args.push(...uniqueIds);
+    }
+  }
   if (filters?.status && filters.status !== 'all') {
     where.push(`l.status = ?`);
     args.push(filters.status);

@@ -89,9 +89,13 @@ async function resolveSessionTtlMs(
 ): Promise<{ ttlMs: number; portalType: string | undefined; absoluteExpiresAt: string | null }> {
   let portalType = params.portalType;
   if (!portalType) {
-    const u = (await db
-      .prepare(`SELECT portal_type FROM users WHERE id = ?`)
-      .get(params.userId)) as { portal_type?: string } | undefined;
+    const u = (db.dialect === 'postgres' && !db.rlsContext
+      ? await db
+          .prepare(`SELECT portal_type FROM public.auth_get_user_session_ttl_meta(?)`)
+          .get(params.userId)
+      : await db
+          .prepare(`SELECT portal_type FROM users WHERE id = ?`)
+          .get(params.userId)) as { portal_type?: string } | undefined;
     portalType = u?.portal_type;
   }
 
@@ -165,8 +169,27 @@ export async function createUserSession(params: {
       );
   };
 
-  if (portalType === 'platform_admin' && db.dialect === 'postgres' && !params.tx) {
+  if (portalType === 'platform_admin' && db.dialect === 'postgres' && !params.tx && !db.rlsContext) {
     await withPlatformAdminTransaction(params.userId, insertSession);
+  } else if (db.dialect === 'postgres' && !params.tx && !db.rlsContext) {
+    await db
+      .prepare(
+        `SELECT public.auth_create_user_session(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .get(
+        sessionId,
+        tokenHash,
+        params.userId,
+        params.businessId ?? null,
+        params.branchId ?? null,
+        params.deviceInfo ?? '',
+        params.ipAddress ?? '',
+        expiresAt,
+        now,
+        absoluteExpiresAt,
+        params.mfaVerifiedAt ?? null,
+        params.portalScope ?? 'standard'
+      );
   } else {
     await insertSession(db);
   }
@@ -182,25 +205,29 @@ export async function createUserSession(params: {
 export async function resolveSessionFromRawToken(rawToken: string): Promise<AuthSession | null> {
   const db = await getDb();
   const tokenHash = hashToken(rawToken);
-  const row = (await db
-    .prepare(
-      `SELECT s.id AS session_id, s.user_id, s.business_id AS session_business_id, s.branch_id AS session_branch_id,
-              s.expires_at, s.absolute_expires_at, s.mfa_verified_at, s.portal_scope, s.revoked_at,
-              u.email, u.full_name, u.portal_type, u.platform_role, u.email_verified, u.is_active AS user_active, u.must_change_password,
-              e.id AS employee_id, e.business_id AS emp_business_id, e.branch_id AS emp_branch_id,
-              e.delegated_branches_json, e.department_id, e.role, e.permissions_json, e.permission_overrides_json, e.status AS emp_status,
-              d.type AS department_type, d.name AS department_name,
-              c.id AS customer_id,
-              rd.id AS rider_id, rd.rider_type, rd.business_id AS rider_business_id, rd.branch_id AS rider_branch_id, rd.account_status AS rider_status
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       LEFT JOIN employees e ON e.user_id = u.id
-       LEFT JOIN departments d ON d.id = e.department_id
-       LEFT JOIN customers c ON c.user_id = u.id
-       LEFT JOIN riders rd ON rd.user_id = u.id
-       WHERE s.token_hash = ?`
-    )
-    .get(tokenHash)) as Record<string, unknown> | undefined;
+  const row = (db.dialect === 'postgres'
+    ? await db
+        .prepare(`SELECT * FROM public.auth_resolve_session_by_token_hash(?)`)
+        .get(tokenHash)
+    : await db
+        .prepare(
+          `SELECT s.id AS session_id, s.user_id, s.business_id AS session_business_id, s.branch_id AS session_branch_id,
+                  s.expires_at, s.absolute_expires_at, s.mfa_verified_at, s.portal_scope, s.revoked_at,
+                  u.email, u.full_name, u.portal_type, u.platform_role, u.email_verified, u.is_active AS user_active, u.must_change_password,
+                  e.id AS employee_id, e.business_id AS emp_business_id, e.branch_id AS emp_branch_id,
+                  e.delegated_branches_json, e.department_id, e.role, e.permissions_json, e.permission_overrides_json, e.status AS emp_status,
+                  d.type AS department_type, d.name AS department_name,
+                  c.id AS customer_id,
+                  rd.id AS rider_id, rd.rider_type, rd.business_id AS rider_business_id, rd.branch_id AS rider_branch_id, rd.account_status AS rider_status
+           FROM sessions s
+           JOIN users u ON u.id = s.user_id
+           LEFT JOIN employees e ON e.user_id = u.id
+           LEFT JOIN departments d ON d.id = e.department_id
+           LEFT JOIN customers c ON c.user_id = u.id
+           LEFT JOIN riders rd ON rd.user_id = u.id
+           WHERE s.token_hash = ?`
+        )
+        .get(tokenHash)) as Record<string, unknown> | undefined;
 
   if (!row) return null;
   if (row.revoked_at) return null;
@@ -378,12 +405,21 @@ export async function refreshActiveSession(req?: NextRequest): Promise<{
   const now = new Date().toISOString();
 
   const db = await getDb();
-  const upd = await db
-    .prepare(`UPDATE sessions SET expires_at = ?, last_active_at = ? WHERE id = ? AND revoked_at IS NULL`)
-    .run(nextExpiresAt, now, session.sessionId);
+  if (db.dialect === 'postgres') {
+    const res = (await db
+      .prepare(`SELECT public.auth_touch_or_revoke_session('refresh', ?, NULL, ?, ?) AS cnt`)
+      .get(session.sessionId, nextExpiresAt, now)) as { cnt?: number } | undefined;
+    if (Number(res?.cnt || 0) === 0) {
+      return null;
+    }
+  } else {
+    const upd = await db
+      .prepare(`UPDATE sessions SET expires_at = ?, last_active_at = ? WHERE id = ? AND revoked_at IS NULL`)
+      .run(nextExpiresAt, now, session.sessionId);
 
-  if (Number(upd.changes || 0) === 0) {
-    return null;
+    if (Number(upd.changes || 0) === 0) {
+      return null;
+    }
   }
 
   return {
@@ -463,10 +499,21 @@ export async function requireCeoSession(
   const tenantSession = requireTenantStaffSession(session);
   const client = db ?? (await getDb());
 
-  const authority = await getTrustedEmployeeAuthority(client, tenantSession.userId, tenantSession.businessId);
-  const biz = (await client
-    .prepare(`SELECT owner_user_id FROM businesses WHERE id = ? LIMIT 1`)
-    .get(tenantSession.businessId)) as { owner_user_id: string | null } | undefined;
+  const { authority, biz } =
+    client.dialect === 'postgres' && !client.rlsContext
+      ? await withTenantTransaction(tenantSession.businessId, async (tx) => {
+          const auth = await getTrustedEmployeeAuthority(tx, tenantSession.userId, tenantSession.businessId);
+          const businessRow = (await tx
+            .prepare(`SELECT owner_user_id FROM businesses WHERE id = ? LIMIT 1`)
+            .get(tenantSession.businessId)) as { owner_user_id: string | null } | undefined;
+          return { authority: auth, biz: businessRow };
+        })
+      : {
+          authority: await getTrustedEmployeeAuthority(client, tenantSession.userId, tenantSession.businessId),
+          biz: (await client
+            .prepare(`SELECT owner_user_id FROM businesses WHERE id = ? LIMIT 1`)
+            .get(tenantSession.businessId)) as { owner_user_id: string | null } | undefined,
+        };
 
   const ownerVerified = Boolean(
     biz?.owner_user_id && String(biz.owner_user_id) === String(tenantSession.userId)
@@ -554,6 +601,9 @@ export async function getTrustedEmployeeAuthority(
   userId: string,
   businessId: string
 ): Promise<TrustedEmployeeAuthority> {
+  if (db.dialect === 'postgres' && !db.rlsContext) {
+    return withTenantTransaction(businessId, (tx) => getTrustedEmployeeAuthority(tx, userId, businessId));
+  }
   const row = (await db
     .prepare(
       `SELECT u.id AS user_id, u.portal_type, u.is_active AS user_active,
@@ -648,21 +698,22 @@ export async function assertSameBusinessOrAlert(
     return;
   }
 
-  const db = await getDb();
-  await db
-    .prepare(
-      `INSERT INTO loss_prevention_alerts
-       (id, business_id, branch_id, department_id, employee_user_id, alert_type, risk_level, explanation)
-       VALUES (?, ?, ?, ?, ?, 'cross_tenant_attempt', 'critical', ?)`
-    )
-    .run(
-      newId('lpa'),
-      session.businessId,
-      session.branchId,
-      session.departmentId,
-      session.userId,
-      `Staff member ${session.fullName} attempted cross-tenant access (${contextDescription}) targeting business ${targetBusinessId}.`
-    );
+  await persistSecurityAlert(session.businessId, async (db) => {
+    await db
+      .prepare(
+        `INSERT INTO loss_prevention_alerts
+         (id, business_id, branch_id, department_id, employee_user_id, alert_type, risk_level, explanation)
+         VALUES (?, ?, ?, ?, ?, 'cross_tenant_attempt', 'critical', ?)`
+      )
+      .run(
+        newId('lpa'),
+        session.businessId,
+        session.branchId,
+        session.departmentId,
+        session.userId,
+        `Staff member ${session.fullName} attempted cross-tenant access (${contextDescription}) targeting business ${targetBusinessId}.`
+      );
+  });
 
   throw new AuthError('Cross-business data access is strictly prohibited', 403, 'FORBIDDEN_TENANT');
 }
@@ -676,21 +727,22 @@ export async function assertDepartmentAccessOrAlert(
   if (session.departmentId === targetDepartmentId) return;
 
   if (session.businessId) {
-    const db = await getDb();
-    await db
-      .prepare(
-        `INSERT INTO loss_prevention_alerts
-         (id, business_id, branch_id, department_id, employee_user_id, alert_type, risk_level, explanation)
-         VALUES (?, ?, ?, ?, ?, 'cross_department_attempt', 'high', ?)`
-      )
-      .run(
-        newId('lpa'),
-        session.businessId,
-        session.branchId,
-        session.departmentId,
-        session.userId,
-        `Employee ${session.fullName} (Dept: ${session.departmentId ?? 'none'}) attempted unauthorized access to department ${targetDepartmentId} (${contextDescription}).`
-      );
+    await persistSecurityAlert(session.businessId, async (db) => {
+      await db
+        .prepare(
+          `INSERT INTO loss_prevention_alerts
+           (id, business_id, branch_id, department_id, employee_user_id, alert_type, risk_level, explanation)
+           VALUES (?, ?, ?, ?, ?, 'cross_department_attempt', 'high', ?)`
+        )
+        .run(
+          newId('lpa'),
+          session.businessId,
+          session.branchId,
+          session.departmentId,
+          session.userId,
+          `Employee ${session.fullName} (Dept: ${session.departmentId ?? 'none'}) attempted unauthorized access to department ${targetDepartmentId} (${contextDescription}).`
+        );
+    });
   }
 
   throw new AuthError('Access restricted to your assigned department', 403, 'FORBIDDEN_DEPARTMENT');
@@ -830,6 +882,10 @@ export function buildSqlBranchFilter(columnExpr: string, filter: { allBranches: 
 
 export async function revokeSessionById(sessionId: string): Promise<void> {
   const db = await getDb();
+  if (db.dialect === 'postgres' && !db.rlsContext) {
+    await db.prepare(`SELECT public.auth_touch_or_revoke_session('revoke_by_id', ?, NULL, NULL, NULL)`).get(sessionId);
+    return;
+  }
   await db.prepare(`UPDATE sessions SET revoked_at = datetime('now') WHERE id = ?`).run(sessionId);
 }
 
@@ -837,6 +893,10 @@ export async function revokeSessionById(sessionId: string): Promise<void> {
  * Revokes all active sessions for a user inside an existing DB client or transaction.
  */
 export async function revokeAllSessionsForUser(executor: DbClient, userId: string): Promise<void> {
+  if (executor.dialect === 'postgres' && !executor.rlsContext) {
+    await executor.prepare(`SELECT public.auth_touch_or_revoke_session('revoke_all_for_user', NULL, ?, NULL, NULL)`).get(userId);
+    return;
+  }
   await executor
     .prepare(`UPDATE sessions SET revoked_at = datetime('now') WHERE user_id = ? AND revoked_at IS NULL`)
     .run(userId);

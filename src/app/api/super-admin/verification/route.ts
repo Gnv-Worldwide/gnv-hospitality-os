@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withPlatformAdminTransaction, withTenantTransaction } from '@/lib/db/client';
-import { PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
+import {
+  getSpecialistScopedBusinessIds,
+  PLATFORM_PERMISSIONS,
+  requirePlatformPermission,
+} from '@/lib/auth/platform-rbac';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { requireSession } from '@/lib/auth/session';
 import {
@@ -12,7 +16,14 @@ import {
   type BusinessVerificationStatus,
 } from '@/lib/domain/business-verification';
 import { getClientIpForAudit } from '@/lib/utils/rate-limit';
-import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
+import {
+  assertFormDataTotalWithinLimit,
+  assertMultipartPayloadWithinLimit,
+  assertUploadedFilesWithinLimits,
+  handleApiError,
+  MAX_FILE_UPLOAD_BYTES,
+  parseBoundedJson,
+} from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
@@ -62,18 +73,14 @@ export async function GET(req: NextRequest) {
         verificationStatus: searchParams.get('verificationStatus') || undefined,
         businessStatus: searchParams.get('businessStatus') || undefined,
         includeArchived: searchParams.get('includeArchived') === 'true',
+        allowedBusinessIds: getSpecialistScopedBusinessIds(authority),
         page: Number(searchParams.get('page') || 1),
         pageSize: Number(searchParams.get('pageSize') || 25),
       });
 
-      const scopedBusinesses =
-        authority.assignedBusinessIds.length > 0 && !authority.isRootAdmin
-          ? listed.businesses.filter((b) => authority.assignedBusinessIds.includes(String(b.id)))
-          : listed.businesses;
-
       return {
         mode: 'directory',
-        businesses: scopedBusinesses,
+        businesses: listed.businesses,
         pagination: listed.pagination,
       };
     };
@@ -97,6 +104,7 @@ export async function POST(req: NextRequest) {
     const contentType = req.headers.get('content-type') || '';
 
     if (contentType.includes('multipart/form-data')) {
+      assertMultipartPayloadWithinLimit(req);
       const fd = await req.formData();
       const targetBizId = String(fd.get('businessId') || rawSession.businessId || '').trim();
       const documentType = String(fd.get('documentType') || 'other').trim();
@@ -105,6 +113,8 @@ export async function POST(req: NextRequest) {
       if (!(file instanceof File) || file.size <= 0) {
         return NextResponse.json({ error: 'Valid verification document file is required.' }, { status: 400 });
       }
+      assertUploadedFilesWithinLimits([{ size: file.size, name: file.name }], MAX_FILE_UPLOAD_BYTES);
+      assertFormDataTotalWithinLimit(fd);
       const bytes = Buffer.from(await file.arrayBuffer());
 
       if (rawSession.portalType === 'platform_admin') {

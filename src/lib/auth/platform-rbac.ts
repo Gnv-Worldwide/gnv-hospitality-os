@@ -287,6 +287,37 @@ export function assertRecentPlatformAuth(
   }
 }
 
+export function getSpecialistScopedBusinessIds(
+  authority: Pick<PlatformAuthority, 'isRootAdmin' | 'assignedBusinessIds'>
+): string[] | null {
+  if (authority.isRootAdmin || authority.assignedBusinessIds.length === 0) return null;
+  return Array.from(new Set(authority.assignedBusinessIds.filter(Boolean)));
+}
+
+export function assertBusinessInSpecialistScope(
+  authority: Pick<PlatformAuthority, 'isRootAdmin' | 'assignedBusinessIds'>,
+  businessId: string | null | undefined,
+  actionDescription = 'access this business account'
+): void {
+  const scopedIds = getSpecialistScopedBusinessIds(authority);
+  if (!scopedIds) return;
+  if (!businessId || !scopedIds.includes(businessId)) {
+    throw new AuthError(`You are not authorized to ${actionDescription}`, 403, 'FORBIDDEN_BUSINESS_SCOPE');
+  }
+}
+
+export function buildSqlBusinessScopeFilter(
+  columnSql: string,
+  allowedBusinessIds: string[] | null | undefined
+): { clause: string; args: string[] } {
+  if (!allowedBusinessIds || allowedBusinessIds.length === 0) {
+    return { clause: '', args: [] };
+  }
+  const unique = Array.from(new Set(allowedBusinessIds.filter(Boolean)));
+  const placeholders = unique.map(() => '?').join(', ');
+  return { clause: `AND ${columnSql} IN (${placeholders})`, args: unique };
+}
+
 export async function requirePlatformPermission(
   sessionOrReq: NextRequest | AuthSession,
   permission: PlatformPermission | PlatformPermission[],

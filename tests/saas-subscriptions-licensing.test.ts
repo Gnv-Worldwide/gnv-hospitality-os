@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 const TEST_DB_PATH = path.join(os.tmpdir(), `gnv-saas-sub-${Date.now()}.db`);
 process.env.HOSPITALITY_DB_PATH = TEST_DB_PATH;
 process.env.GNV_PAYSTACK_WEBHOOK_SECRET = 'wh_sec_gnv_test_key';
-process.env.PAYSTACK_SECRET_KEY = 'sk_test_gnv_demo_platform';
+process.env.GNV_PAYSTACK_SECRET_KEY = 'sk_test_gnv_demo_platform';
 
 import { closeDbForTest, getDb, newId } from '@/lib/db/client';
 import { ensureGnvPlatformBaseline } from '@/lib/db/seed';

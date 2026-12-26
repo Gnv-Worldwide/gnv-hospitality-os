@@ -3,7 +3,7 @@ import { getDb } from '@/lib/db/client';
 import { hashToken } from '@/lib/auth/crypto';
 import { createUserSession, SESSION_COOKIE_NAME, sessionCookieOptions } from '@/lib/auth/session';
 import { resolveAuthorizedPortalPath } from '@/lib/auth/session-config';
-import { acceptEmployeeInvitation } from '@/lib/domain/workforce';
+import { acceptEmployeeInvitation, lookupEmployeeInvitationByTokenHash } from '@/lib/domain/workforce';
 import { checkRequestRateLimit, getClientIpForAudit } from '@/lib/utils/rate-limit';
 import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
@@ -18,28 +18,20 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: 'Invitation token is required.' }, { status: 400 });
     }
     const db = await getDb();
-    const row = (await db
-      .prepare(
-        `SELECT i.id, i.email, i.full_name, i.role, i.status, i.expires_at,
-                b.name AS business_name, br.name AS branch_name, d.name AS department_name
-         FROM employee_invitations i
-         JOIN businesses b ON b.id = i.business_id
-         JOIN branches br ON br.id = i.branch_id
-         LEFT JOIN departments d ON d.id = i.department_id
-         WHERE i.token_hash = ? LIMIT 1`
-      )
-      .get(hashToken(rawToken))) as Record<string, unknown> | undefined;
+    const row = await lookupEmployeeInvitationByTokenHash(db, hashToken(rawToken));
 
     if (!row) {
       return NextResponse.json({ error: 'Invitation not found.' }, { status: 404 });
     }
     const expired = new Date(String(row.expires_at)).getTime() <= Date.now();
+    const effectiveStatus = expired && row.status === 'pending' ? 'expired' : String(row.status);
+    const isPending = effectiveStatus === 'pending';
     return NextResponse.json({
       invitation: {
-        email: row.email,
-        fullName: row.full_name,
+        email: isPending ? row.email : '',
+        fullName: isPending ? row.full_name : '',
         role: row.role,
-        status: expired && row.status === 'pending' ? 'expired' : row.status,
+        status: effectiveStatus,
         expiresAt: row.expires_at,
         businessName: row.business_name,
         branchName: row.branch_name,

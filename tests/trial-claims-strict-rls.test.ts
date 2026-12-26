@@ -483,15 +483,15 @@ describe('Phase 5: Strict Trial Claims RLS Policy & Migration 018 Hardening', ()
     // 1. Pre-019 DB state (018 ran, service_role still has 3 default privileges) triggers need019 without re-running 018
     const pre019State = buildValidState();
     pre019State.metaRow = buildReadyMetaRow({ rls_019_service_role_cnt: 3 });
-    const pre019Eval = await evaluatePgReadiness(makeMockPgMetadataRunner(pre019State));
+    const pre019Eval = await evaluatePgReadiness(makeMockPgMetadataRunner(pre019State), { scope: '019' });
     expect(pre019Eval.ready).toBe(false);
     expect(pre019Eval.need018).toBe(false);
     expect(pre019Eval.need019).toBe(true);
 
-    // 2. Post-019 clean state passes readiness gate
+    // 2. Post-019 clean state passes the 001-019 gate when scoped to '019'
     const post019State = buildValidState();
     post019State.metaRow = buildReadyMetaRow({ rls_019_service_role_cnt: 0 });
-    const post019Eval = await evaluatePgReadiness(makeMockPgMetadataRunner(post019State));
+    const post019Eval = await evaluatePgReadiness(makeMockPgMetadataRunner(post019State), { scope: '019' });
     expect(post019Eval.ready).toBe(true);
     expect(post019Eval.need018).toBe(false);
     expect(post019Eval.need019).toBe(false);
@@ -500,7 +500,7 @@ describe('Phase 5: Strict Trial Claims RLS Policy & Migration 018 Hardening', ()
     // 3. Missing hospitality_rls_enforced grant fails readiness gate even with rls_019_service_role_cnt = 0
     const missingRlsGrantState = buildValidState();
     missingRlsGrantState.metaRow = buildReadyMetaRow({ rls_018_grants_cnt: 3, rls_019_service_role_cnt: 0 });
-    const missingGrantEval = await evaluatePgReadiness(makeMockPgMetadataRunner(missingRlsGrantState));
+    const missingGrantEval = await evaluatePgReadiness(makeMockPgMetadataRunner(missingRlsGrantState), { scope: '019' });
     expect(missingGrantEval.ready).toBe(false);
     expect(missingGrantEval.need018).toBe(true);
 

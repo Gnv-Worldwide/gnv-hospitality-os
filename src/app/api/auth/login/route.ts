@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, nowIso, withPlatformAdminTransaction, type DbClient } from '@/lib/db/client';
+import { lookupLoginUserByEmailRpc } from '@/lib/auth/pg-auth-rpc';
 import {
   MAX_VERIFY_PASSWORD_LENGTH,
   verifyDummyPasswordAsync,
@@ -88,23 +89,13 @@ export async function POST(req: NextRequest) {
     }
 
     const db = await getDb();
-    const user = (await db
-      .prepare(
-        `SELECT u.id, u.email, u.full_name, u.password_hash, u.portal_type, u.platform_role, u.email_verified, u.is_active, u.must_change_password,
-                e.business_id, e.branch_id, e.department_id, e.role, e.status AS emp_status,
-                d.type AS department_type, d.name AS department_name,
-                rd.id AS rider_id, rd.rider_type, rd.business_id AS rider_business_id, rd.branch_id AS rider_branch_id, rd.account_status AS rider_status,
-                psp.account_status AS platform_account_status, psp.employment_status AS platform_employment_status,
-                COALESCE(pmc.totp_enabled, 0) AS platform_totp_enabled
-         FROM users u
-         LEFT JOIN employees e ON e.user_id = u.id
-         LEFT JOIN departments d ON d.id = e.department_id
-         LEFT JOIN riders rd ON rd.user_id = u.id
-         LEFT JOIN platform_staff_profiles psp ON psp.user_id = u.id
-         LEFT JOIN platform_mfa_credentials pmc ON pmc.user_id = u.id
-         WHERE LOWER(u.email) = ?`
-      )
-      .get(email)) as Record<string, unknown> | undefined;
+    const lookupUser = await lookupLoginUserByEmailRpc(db, email);
+    const user = lookupUser
+      ? ({
+          ...lookupUser,
+          role: lookupUser.emp_role,
+        } as Record<string, unknown>)
+      : undefined;
 
     let passwordMatched = false;
     if (password.length > MAX_VERIFY_PASSWORD_LENGTH) {

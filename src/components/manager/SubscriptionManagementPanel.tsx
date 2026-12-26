@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Award,
   Building2,
@@ -158,9 +158,49 @@ export function SubscriptionManagementPanel({
     }
   }, [activeInvoiceId, selectedPlanCode]);
 
+  const handledCallbackRef = useRef<string | null>(null);
+
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const qs = new URLSearchParams(window.location.search);
+    const returnedRef = (qs.get('paymentRef') || qs.get('trxref') || qs.get('reference') || '').trim();
+    if (!returnedRef || handledCallbackRef.current === returnedRef) return;
+    handledCallbackRef.current = returnedRef;
+
+    (async () => {
+      setErr('');
+      const res = await fetch('/api/manager/subscription', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'verify_gateway', paymentRef: returnedRef }),
+      });
+      const json = await res.json().catch(() => ({}));
+      const cleanUrl = new URL(window.location.href);
+      cleanUrl.searchParams.delete('paymentRef');
+      cleanUrl.searchParams.delete('trxref');
+      cleanUrl.searchParams.delete('reference');
+      window.history.replaceState({}, '', cleanUrl.pathname + cleanUrl.search);
+
+      if (!res.ok || !json.verified) {
+        if (!json.deduplicated) {
+          setErr(json.message || json.error || 'Paystack subscription payment verification failed.');
+        }
+        await load();
+        return;
+      }
+      setPendingGatewayRef(null);
+      setActiveInvoiceId('');
+      setMsg(
+        `Subscription payment verified! Receipt ${json.receiptNumber} issued; licence ${json.licenceNumber || ''} is active.`
+      );
+      await load();
+      onStatusUpdated?.();
+    })();
+  }, [load, onStatusUpdated]);
 
   const handleCreateInvoice = async (billingAction: 'renewal' | 'upgrade') => {
     setErr('');
@@ -685,15 +725,17 @@ export function SubscriptionManagementPanel({
                   onClick={() => handleConfirmGatewayVerification(true)}
                   className="rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 font-semibold"
                 >
-                  Verify & Confirm Paid ({formatMoney(pendingGatewayRef.amount, sub.currency)})
+                  Verify & Confirm Paid ({formatMoney(pendingGatewayRef.amount, String(activeInvoice.currency || sub.currency))})
                 </button>
-                <button
-                  type="button"
-                  onClick={() => handleConfirmGatewayVerification(false)}
-                  className="rounded-xl border border-rose-500/40 text-rose-400 px-3 py-2 font-semibold"
-                >
-                  Simulate Failed Payment
-                </button>
+                {process.env.NODE_ENV !== 'production' && !pendingGatewayRef.requiresExternalRedirect && (
+                  <button
+                    type="button"
+                    onClick={() => handleConfirmGatewayVerification(false)}
+                    className="rounded-xl border border-rose-500/40 text-rose-400 px-3 py-2 font-semibold"
+                  >
+                    Simulate Failed Payment
+                  </button>
+                )}
               </div>
             </div>
           ) : (

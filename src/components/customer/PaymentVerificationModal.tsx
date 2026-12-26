@@ -1,12 +1,14 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, CreditCard, ExternalLink, ShieldCheck, X } from 'lucide-react';
 import { formatMoney } from '@/lib/utils/format';
 
 export interface PendingGatewaySession {
   orderId?: string;
   reservationId?: string;
+  qrToken?: string;
+  autoVerify?: boolean;
   entityRef: string;
   businessName: string;
   amount: number;
@@ -30,21 +32,31 @@ export function PaymentVerificationModal({
 }) {
   const [verifying, setVerifying] = useState(false);
   const [error, setError] = useState('');
+  const autoTriggeredRef = useRef(false);
 
-  const handleVerify = async () => {
+  const handleVerify = useCallback(async () => {
     setVerifying(true);
     setError('');
     try {
-      const res = await fetch('/api/customer/payments/verify', {
+      const endpoint = session.qrToken ? '/api/public/qr/order/verify' : '/api/customer/payments/verify';
+      const payload = session.qrToken
+        ? {
+            qrToken: session.qrToken,
+            orderId: session.orderId,
+            gatewayRef: session.gatewayRef,
+            confirmSandbox: !session.requiresExternalRedirect,
+          }
+        : {
+            orderId: session.orderId,
+            reservationId: session.reservationId,
+            provider: session.provider,
+            gatewayRef: session.gatewayRef,
+            confirmSandbox: !session.requiresExternalRedirect,
+          };
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          orderId: session.orderId,
-          reservationId: session.reservationId,
-          provider: session.provider,
-          gatewayRef: session.gatewayRef,
-          confirmSandbox: !session.requiresExternalRedirect,
-        }),
+        body: JSON.stringify(payload),
       });
       const json = await res.json();
       if (!res.ok) {
@@ -55,7 +67,14 @@ export function PaymentVerificationModal({
     } finally {
       setVerifying(false);
     }
-  };
+  }, [onVerified, session]);
+
+  useEffect(() => {
+    if (session.autoVerify && !autoTriggeredRef.current) {
+      autoTriggeredRef.current = true;
+      void handleVerify();
+    }
+  }, [handleVerify, session.autoVerify]);
 
   return (
     <div className="fixed inset-0 z-[75] flex items-center justify-center bg-black/65 p-4" onClick={onClose}>

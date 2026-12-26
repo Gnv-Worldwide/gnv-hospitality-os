@@ -1,10 +1,83 @@
 import crypto from 'node:crypto';
 import type { DbClient } from '@/lib/db/client';
-import { newId, nowIso, withTransaction } from '@/lib/db/client';
+import { newId, nowIso, withPlatformAdminTransaction, withTenantTransaction, withTransaction } from '@/lib/db/client';
+import { withPlatformReadOrWrite } from '@/lib/auth/pg-auth-rpc';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { getPublicBrandBaseUrl } from '@/lib/brand/assets';
 import { getBrandContactConfig } from '@/lib/config/brand-contact';
-import { safeJsonParse } from '@/lib/utils/format';
+import {
+  DomainError,
+  MAX_GUEST_ID_BASE64_CHARS,
+  MAX_GUEST_ID_UPLOAD_BYTES,
+  MAX_GUEST_ID_UPLOAD_LABEL,
+  safeJsonParse,
+} from '@/lib/utils/format';
+import { inspectMaintenanceAttachmentMagicBytes } from '@/lib/storage/media';
+
+const MAX_EMAIL_ATTACHMENTS_COUNT = 5;
+
+function sanitizeEmailAttachments(raw?: EmailAttachmentInput[]): EmailAttachmentInput[] {
+  if (!raw || raw.length === 0) return [];
+  if (!Array.isArray(raw)) {
+    throw new DomainError('Invalid attachments payload.', 400, 'INVALID_ATTACHMENTS');
+  }
+  if (raw.length > MAX_EMAIL_ATTACHMENTS_COUNT) {
+    throw new DomainError(
+      `Maximum of ${MAX_EMAIL_ATTACHMENTS_COUNT} email attachments allowed per campaign.`,
+      400,
+      'TOO_MANY_ATTACHMENTS'
+    );
+  }
+  let totalDecodedBytes = 0;
+  const sanitized: EmailAttachmentInput[] = [];
+  for (const item of raw) {
+    const filename = String(item?.filename || 'attachment').replace(/[^\w.\- ()]/g, '_').slice(0, 120) || 'attachment';
+    const rawBase64 = String(item?.contentBase64 || '').trim().replace(/\s+/g, '');
+    if (!rawBase64 || !/^[A-Za-z0-9+/=]+$/.test(rawBase64)) {
+      throw new DomainError(`Invalid attachment encoding for "${filename}".`, 400, 'INVALID_ATTACHMENT');
+    }
+    if (rawBase64.length > MAX_GUEST_ID_BASE64_CHARS) {
+      throw new DomainError(
+        `Attachment "${filename}" exceeds ${MAX_GUEST_ID_UPLOAD_LABEL} limit for email campaigns.`,
+        400,
+        'FILE_TOO_LARGE'
+      );
+    }
+    const buf = Buffer.from(rawBase64, 'base64');
+    if (buf.byteLength <= 0) {
+      throw new DomainError(`Attachment "${filename}" is empty.`, 400, 'EMPTY_UPLOAD');
+    }
+    if (buf.byteLength > MAX_GUEST_ID_UPLOAD_BYTES) {
+      throw new DomainError(
+        `Attachment "${filename}" exceeds ${MAX_GUEST_ID_UPLOAD_LABEL} limit.`,
+        400,
+        'FILE_TOO_LARGE'
+      );
+    }
+    totalDecodedBytes += buf.byteLength;
+    if (totalDecodedBytes > MAX_GUEST_ID_UPLOAD_BYTES) {
+      throw new DomainError(
+        `Combined email attachments exceed the ${MAX_GUEST_ID_UPLOAD_LABEL} limit.`,
+        413,
+        'PAYLOAD_TOO_LARGE'
+      );
+    }
+    const inspected = inspectMaintenanceAttachmentMagicBytes(buf);
+    if (!inspected) {
+      throw new DomainError(
+        `Unsupported or unsafe email attachment "${filename}". Only PNG, JPEG, WebP images and PDF documents are permitted.`,
+        400,
+        'INVALID_FILE_CONTENT'
+      );
+    }
+    sanitized.push({
+      filename,
+      contentBase64: rawBase64,
+      contentType: inspected.mimeType,
+    });
+  }
+  return sanitized;
+}
 import {
   EmailAttachmentInput,
   getDefaultFromAddress,
@@ -50,9 +123,11 @@ function getAppBaseUrl(): string {
 }
 
 export async function getPlatformEmailSettings(db: DbClient): Promise<PlatformEmailSettings> {
-  const row = (await db
-    .prepare(`SELECT value_json FROM platform_settings WHERE key = 'gnv_email_settings'`)
-    .get()) as { value_json: string } | undefined;
+  const row = (await withPlatformReadOrWrite(db, 'gnv_email_settings', (exec) =>
+    exec
+      .prepare(`SELECT value_json FROM platform_settings WHERE key = 'gnv_email_settings'`)
+      .get()
+  )) as { value_json: string } | undefined;
   const saved = row ? safeJsonParse<Partial<PlatformEmailSettings>>(row.value_json, {}) : {};
   const intervals = Array.isArray(saved.reminderIntervals)
     ? Array.from(
@@ -136,32 +211,34 @@ export async function updatePlatformEmailSettings(
 }
 
 export async function ensureDefaultEmailTemplates(db: DbClient): Promise<void> {
-  const existing = (await db.prepare(`SELECT code FROM email_templates`).all()) as Array<{ code: string }>;
-  const existingCodes = new Set(existing.map((r) => r.code));
-  const now = nowIso();
+  await withPlatformReadOrWrite(db, 'gnv_email_templates', async (exec) => {
+    const existing = (await exec.prepare(`SELECT code FROM email_templates`).all()) as Array<{ code: string }>;
+    const existingCodes = new Set(existing.map((r) => r.code));
+    const now = nowIso();
 
-  for (const tpl of SYSTEM_EMAIL_TEMPLATE_SEEDS) {
-    if (existingCodes.has(tpl.code)) continue;
-    await db
-      .prepare(
-        `INSERT INTO email_templates
-         (id, code, name, category, subject_template, heading_template, body_html_template, cta_label, cta_url, is_system, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
-      )
-      .run(
-        newId('etpl'),
-        tpl.code,
-        tpl.name,
-        tpl.category,
-        tpl.subjectTemplate,
-        tpl.headingTemplate,
-        tpl.bodyHtmlTemplate,
-        tpl.ctaLabel,
-        tpl.ctaUrl,
-        now,
-        now
-      );
-  }
+    for (const tpl of SYSTEM_EMAIL_TEMPLATE_SEEDS) {
+      if (existingCodes.has(tpl.code)) continue;
+      await exec
+        .prepare(
+          `INSERT INTO email_templates
+           (id, code, name, category, subject_template, heading_template, body_html_template, cta_label, cta_url, is_system, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+        )
+        .run(
+          newId('etpl'),
+          tpl.code,
+          tpl.name,
+          tpl.category,
+          tpl.subjectTemplate,
+          tpl.headingTemplate,
+          tpl.bodyHtmlTemplate,
+          tpl.ctaLabel,
+          tpl.ctaUrl,
+          now,
+          now
+        );
+    }
+  });
 }
 
 /**
@@ -169,75 +246,85 @@ export async function ensureDefaultEmailTemplates(db: DbClient): Promise<void> {
  * without creating duplicates.
  */
 export async function syncBusinessEmailDirectory(db: DbClient, specificBusinessId?: string): Promise<number> {
-  const where = specificBusinessId ? 'WHERE b.id = ?' : '';
-  const args = specificBusinessId ? [specificBusinessId] : [];
+  const runSync = async (exec: DbClient) => {
+    const where = specificBusinessId ? 'WHERE b.id = ?' : '';
+    const args = specificBusinessId ? [specificBusinessId] : [];
 
-  const businesses = (await db
-    .prepare(
-      `SELECT b.id AS business_id, b.name AS business_name, bp.email AS profile_email,
-              (SELECT u.email FROM employees e JOIN users u ON u.id = e.user_id
-               WHERE e.business_id = b.id AND (e.role = 'ceo' OR u.portal_type = 'ceo')
-               ORDER BY u.created_at ASC LIMIT 1) AS owner_email,
-              (SELECT u.email_verified FROM employees e JOIN users u ON u.id = e.user_id
-               WHERE e.business_id = b.id AND (e.role = 'ceo' OR u.portal_type = 'ceo')
-               ORDER BY u.created_at ASC LIMIT 1) AS owner_verified
-       FROM businesses b
-       LEFT JOIN business_profiles bp ON bp.business_id = b.id
-       ${where}`
-    )
-    .all(...args)) as Array<{
-    business_id: string;
-    business_name: string;
-    profile_email: string | null;
-    owner_email: string | null;
-    owner_verified: number | null;
-  }>;
-
-  const now = nowIso();
-  let synced = 0;
-
-  for (const b of businesses) {
-    const primaryEmail = (b.profile_email || b.owner_email || '').trim().toLowerCase();
-    if (!primaryEmail) continue;
-
-    const isVerified = Number(b.owner_verified ?? 0) === 1 ? 1 : 0;
-    const existingPrimary = (await db
+    const businesses = (await exec
       .prepare(
-        `SELECT id, email FROM business_email_contacts
-         WHERE business_id = ? AND (is_primary = 1 OR LOWER(email) = ?) LIMIT 1`
+        `SELECT b.id AS business_id, b.name AS business_name, bp.email AS profile_email,
+                (SELECT u.email FROM employees e JOIN users u ON u.id = e.user_id
+                 WHERE e.business_id = b.id AND (e.role = 'ceo' OR u.portal_type = 'ceo')
+                 ORDER BY u.created_at ASC LIMIT 1) AS owner_email,
+                (SELECT u.email_verified FROM employees e JOIN users u ON u.id = e.user_id
+                 WHERE e.business_id = b.id AND (e.role = 'ceo' OR u.portal_type = 'ceo')
+                 ORDER BY u.created_at ASC LIMIT 1) AS owner_verified
+         FROM businesses b
+         LEFT JOIN business_profiles bp ON bp.business_id = b.id
+         ${where}`
       )
-      .get(b.business_id, primaryEmail)) as { id: string; email: string } | undefined;
+      .all(...args)) as Array<{
+      business_id: string;
+      business_name: string;
+      profile_email: string | null;
+      owner_email: string | null;
+      owner_verified: number | null;
+    }>;
 
-    if (existingPrimary) {
-      await db
+    const now = nowIso();
+    let synced = 0;
+
+    for (const b of businesses) {
+      const primaryEmail = (b.profile_email || b.owner_email || '').trim().toLowerCase();
+      if (!primaryEmail) continue;
+
+      const isVerified = Number(b.owner_verified ?? 0) === 1 ? 1 : 0;
+      const existingPrimary = (await exec
         .prepare(
-          `UPDATE business_email_contacts
-           SET email = ?, recipient_name = ?, email_verified = ?, is_primary = 1, updated_at = ?
-           WHERE id = ?`
+          `SELECT id, email FROM business_email_contacts
+           WHERE business_id = ? AND (is_primary = 1 OR LOWER(email) = ?) LIMIT 1`
         )
-        .run(primaryEmail, b.business_name, isVerified, now, existingPrimary.id);
-    } else {
-      await db
-        .prepare(
-          `INSERT INTO business_email_contacts
-           (id, business_id, email, recipient_name, is_primary, email_verified, allow_essential_notices, allow_security_notices, allow_product_updates, allow_marketing, suppressed, unsubscribe_token, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 1, ?, 1, 1, 1, 1, 0, ?, ?, ?)`
-        )
-        .run(
-          newId('bec'),
-          b.business_id,
-          primaryEmail,
-          b.business_name,
-          isVerified,
-          `unsub_${crypto.randomBytes(16).toString('hex')}`,
-          now,
-          now
-        );
+        .get(b.business_id, primaryEmail)) as { id: string; email: string } | undefined;
+
+      if (existingPrimary) {
+        await exec
+          .prepare(
+            `UPDATE business_email_contacts
+             SET email = ?, recipient_name = ?, email_verified = ?, is_primary = 1, updated_at = ?
+             WHERE id = ?`
+          )
+          .run(primaryEmail, b.business_name, isVerified, now, existingPrimary.id);
+      } else {
+        await exec
+          .prepare(
+            `INSERT INTO business_email_contacts
+             (id, business_id, email, recipient_name, is_primary, email_verified, allow_essential_notices, allow_security_notices, allow_product_updates, allow_marketing, suppressed, unsubscribe_token, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 1, ?, 1, 1, 1, 1, 0, ?, ?, ?)`
+          )
+          .run(
+            newId('bec'),
+            b.business_id,
+            primaryEmail,
+            b.business_name,
+            isVerified,
+            `unsub_${crypto.randomBytes(16).toString('hex')}`,
+            now,
+            now
+          );
+      }
+      synced += 1;
     }
-    synced += 1;
-  }
 
-  return synced;
+    return synced;
+  };
+
+  if (db.dialect === 'postgres' && !db.rlsContext) {
+    if (specificBusinessId) {
+      return withTenantTransaction(specificBusinessId, runSync);
+    }
+    return withPlatformReadOrWrite(db, 'gnv_email_sync', runSync);
+  }
+  return runSync(db);
 }
 
 export interface DirectoryEntry {
@@ -488,43 +575,47 @@ export async function sendSingleLoggedEmail(
   });
 
   if (sendRes.delivered && sendRes.deliveryState === 'accepted') {
-    await db
-      .prepare(
-        `UPDATE email_delivery_logs
-         SET status = 'accepted', provider = ?, provider_message_id = ?, failure_reason = '',
-             accepted_at = ?, next_retry_at = NULL, updated_at = ?
-         WHERE id = ?`
-      )
-      .run(sendRes.channel, sendRes.messageId || '', now, now, params.logId);
+    await withPlatformReadOrWrite(db, 'gnv_email_delivery_log', (exec) =>
+      exec
+        .prepare(
+          `UPDATE email_delivery_logs
+           SET status = 'accepted', provider = ?, provider_message_id = ?, failure_reason = '',
+               accepted_at = ?, next_retry_at = NULL, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(sendRes.channel, sendRes.messageId || '', now, now, params.logId)
+    );
     return { status: 'accepted', messageId: sendRes.messageId };
   }
 
   // Schedule automatic retry with exponential backoff if retries remain
-  const logRow = (await db
-    .prepare(`SELECT retry_count, max_retries FROM email_delivery_logs WHERE id = ?`)
-    .get(params.logId)) as { retry_count: number; max_retries: number } | undefined;
+  await withPlatformReadOrWrite(db, 'gnv_email_delivery_log', async (exec) => {
+    const logRow = (await exec
+      .prepare(`SELECT retry_count, max_retries FROM email_delivery_logs WHERE id = ?`)
+      .get(params.logId)) as { retry_count: number; max_retries: number } | undefined;
 
-  const retries = Number(logRow?.retry_count ?? 0);
-  const maxRetries = Number(logRow?.max_retries ?? 3);
-  const nextRetry =
-    retries < maxRetries
-      ? new Date(Date.now() + (retries + 1) * 5 * 60_000).toISOString()
-      : null;
+    const retries = Number(logRow?.retry_count ?? 0);
+    const maxRetries = Number(logRow?.max_retries ?? 3);
+    const nextRetry =
+      retries < maxRetries
+        ? new Date(Date.now() + (retries + 1) * 5 * 60_000).toISOString()
+        : null;
 
-  await db
-    .prepare(
-      `UPDATE email_delivery_logs
-       SET status = 'failed', provider = ?, failure_reason = ?, failed_at = ?, next_retry_at = ?, updated_at = ?
-       WHERE id = ?`
-    )
-    .run(
-      sendRes.channel,
-      sendRes.error || 'Provider delivery failed or unconfigured',
-      now,
-      nextRetry,
-      now,
-      params.logId
-    );
+    await exec
+      .prepare(
+        `UPDATE email_delivery_logs
+         SET status = 'failed', provider = ?, failure_reason = ?, failed_at = ?, next_retry_at = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        sendRes.channel,
+        sendRes.error || 'Provider delivery failed or unconfigured',
+        now,
+        nextRetry,
+        now,
+        params.logId
+      );
+  });
 
   return { status: 'failed', error: sendRes.error };
 }
@@ -551,8 +642,9 @@ export async function createOrUpdateCampaign(
   }
 ) {
   if (!input.subject.trim() || !input.bodyHtml.trim()) {
-    throw new Error('Email subject and body content are required.');
+    throw new DomainError('Email subject and body content are required.', 400);
   }
+  const safeAttachments = sanitizeEmailAttachments(input.attachments);
   const now = nowIso();
   const status = input.scheduledFor ? 'scheduled' : 'draft';
 
@@ -576,7 +668,7 @@ export async function createOrUpdateCampaign(
         input.imageUrl || '',
         input.ctaLabel || '',
         input.ctaUrl || '',
-        JSON.stringify(input.attachments || []),
+        JSON.stringify(safeAttachments),
         JSON.stringify(input.maintenanceMeta || {}),
         status,
         input.scheduledFor || null,
@@ -609,7 +701,7 @@ export async function createOrUpdateCampaign(
       input.imageUrl || '',
       input.ctaLabel || '',
       input.ctaUrl || '',
-      JSON.stringify(input.attachments || []),
+      JSON.stringify(safeAttachments),
       JSON.stringify(input.maintenanceMeta || {}),
       status,
       input.scheduledFor || null,
@@ -710,6 +802,7 @@ export async function sendCampaignTestEmail(
   }
 ) {
   const settings = await getPlatformEmailSettings(db);
+  const safeAttachments = sanitizeEmailAttachments(input.attachments);
   const rendered = await previewCampaignEmail(db, input);
   const testSubject = `[TEST] ${rendered.subject}`;
   const logId = newId('elg');
@@ -745,7 +838,7 @@ export async function sendCampaignTestEmail(
     from: buildFromHeader(settings),
     replyTo: settings.replyToEmail,
     isMandatory: true,
-    attachments: input.attachments,
+    attachments: safeAttachments,
   });
 
   return { logId, ...res };
@@ -760,138 +853,149 @@ export async function executeEmailCampaign(
   campaignId: string,
   actor: { userId: string; fullName: string }
 ) {
-  const camp = (await db
-    .prepare(`SELECT * FROM email_campaigns WHERE id = ?`)
-    .get(campaignId)) as Record<string, unknown> | undefined;
+  const duePrep = await withPlatformReadOrWrite(db, actor.userId, async (exec) => {
+    const cRow = (await exec
+      .prepare(`SELECT * FROM email_campaigns WHERE id = ?`)
+      .get(campaignId)) as Record<string, unknown> | undefined;
 
-  if (!camp) throw new Error('Campaign not found.');
-  if (camp.status === 'cancelled') throw new Error('Cancelled campaigns cannot be executed.');
+    if (!cRow) throw new Error('Campaign not found.');
+    if (cRow.status === 'cancelled') throw new Error('Cancelled campaigns cannot be executed.');
 
-  const settings = await getPlatformEmailSettings(db);
-  const filterObj = safeJsonParse<{ planCode?: string; businessIds?: string[]; onlyPrimary?: boolean }>(
-    camp.audience_filter_json,
-    {}
-  );
-  const maintMeta = safeJsonParse<{ date?: string; time?: string; duration?: string; affectedServices?: string }>(
-    camp.maintenance_meta_json,
-    {}
-  );
-  const attachments = safeJsonParse<EmailAttachmentInput[]>(camp.attachments_json, []);
-  const category = String(camp.category) as EmailCategory;
-  const isMandatory = EMAIL_CATEGORY_META[category]?.isMandatory ?? true;
+    const platSettings = await getPlatformEmailSettings(exec);
+    const fObj = safeJsonParse<{ planCode?: string; businessIds?: string[]; onlyPrimary?: boolean }>(
+      cRow.audience_filter_json,
+      {}
+    );
+    const mMeta = safeJsonParse<{ date?: string; time?: string; duration?: string; affectedServices?: string }>(
+      cRow.maintenance_meta_json,
+      {}
+    );
+    const atts = safeJsonParse<EmailAttachmentInput[]>(cRow.attachments_json, []);
+    const cat = String(cRow.category) as EmailCategory;
+    const mandatoryFlag = EMAIL_CATEGORY_META[cat]?.isMandatory ?? true;
 
-  const recipients = await resolveCampaignAudienceContacts(db, {
-    audienceType: String(camp.audience_type) as AudienceSelection['audienceType'],
-    planCode: filterObj.planCode,
-    businessIds: filterObj.businessIds,
-    category,
-    onlyPrimary: filterObj.onlyPrimary,
+    const recList = await resolveCampaignAudienceContacts(exec, {
+      audienceType: String(cRow.audience_type) as AudienceSelection['audienceType'],
+      planCode: fObj.planCode,
+      businessIds: fObj.businessIds,
+      category: cat,
+      onlyPrimary: fObj.onlyPrimary,
+    });
+
+    const n = nowIso();
+    await exec
+      .prepare(
+        `UPDATE email_campaigns SET status = 'processing', started_at = COALESCE(started_at, ?), total_recipients = ?, updated_at = ? WHERE id = ?`
+      )
+      .run(n, recList.length, n, campaignId);
+
+    const b = getAppBaseUrl();
+    const qList: Array<{
+      logId: string;
+      email: string;
+      subject: string;
+      html: string;
+      text: string;
+      unsubscribeUrl: string;
+    }> = [];
+
+    for (const r of recList) {
+      const idempKey = `cmp-${campaignId}-${r.contactId}`;
+      const already = await exec
+        .prepare(`SELECT id FROM email_delivery_logs WHERE idempotency_key = ?`)
+        .get(idempKey);
+      if (already) continue;
+
+      const contactRow = (await exec
+        .prepare(`SELECT unsubscribe_token FROM business_email_contacts WHERE id = ?`)
+        .get(r.contactId)) as { unsubscribe_token: string } | undefined;
+
+      const expStr = r.subscriptionExpiryDate ? r.subscriptionExpiryDate.slice(0, 10) : 'N/A';
+      const daysLeft = r.subscriptionExpiryDate
+        ? Math.max(0, Math.ceil((new Date(r.subscriptionExpiryDate).getTime() - Date.now()) / 86_400_000))
+        : 0;
+      const unsubUrl = contactRow?.unsubscribe_token
+        ? `${b}/api/public/email-preferences?token=${encodeURIComponent(contactRow.unsubscribe_token)}`
+        : undefined;
+
+      const rawCta = String(cRow.cta_url || '');
+      const ctaUrl = rawCta.startsWith('/') && b ? `${b}${rawCta}` : rawCta;
+
+      const rendered = renderBrandedPlatformEmail({
+        category: cat,
+        subject: String(cRow.subject),
+        heading: String(cRow.heading || cRow.subject),
+        bodyHtml: String(cRow.body_html),
+        imageUrl: String(cRow.image_url || ''),
+        ctaLabel: String(cRow.cta_label || ''),
+        ctaUrl,
+        maintenanceMeta: mMeta,
+        tokens: {
+          business_name: r.businessName,
+          business_email: r.email,
+          plan_name: r.subscriptionPlanName,
+          subscription_status: r.subscriptionStatus,
+          expiry_date: expStr,
+          days_remaining: daysLeft,
+          renewal_url: `${b}/manager?tab=subscription`,
+          support_email: platSettings.supportEmail,
+          maintenance_date: mMeta.date,
+          maintenance_time: mMeta.time,
+          maintenance_duration: mMeta.duration,
+          affected_services: mMeta.affectedServices,
+        },
+        footerText: platSettings.footerText,
+        supportEmail: platSettings.supportEmail,
+        unsubscribeUrl: unsubUrl,
+      });
+
+      const logId = newId('elg');
+      await exec
+        .prepare(
+          `INSERT INTO email_delivery_logs
+           (id, campaign_id, business_id, contact_id, idempotency_key, category, recipient_email, recipient_name,
+            subject, body_html, status, sent_by_user_id, sent_by_name, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`
+        )
+        .run(
+          logId,
+          campaignId,
+          r.businessId,
+          r.contactId,
+          idempKey,
+          cat,
+          r.email,
+          r.businessName,
+          rendered.subject,
+          rendered.html,
+          actor.userId,
+          actor.fullName,
+          n,
+          n
+        );
+
+      qList.push({
+        logId,
+        email: r.email,
+        subject: rendered.subject,
+        html: rendered.html,
+        text: rendered.text,
+        unsubscribeUrl: unsubUrl || '',
+      });
+    }
+
+    return {
+      settings: platSettings,
+      attachments: atts,
+      isMandatory: mandatoryFlag,
+      fromHeader: buildFromHeader(platSettings),
+      queuedRecords: qList,
+    };
   });
 
-  const now = nowIso();
-  await db
-    .prepare(
-      `UPDATE email_campaigns SET status = 'processing', started_at = COALESCE(started_at, ?), total_recipients = ?, updated_at = ? WHERE id = ?`
-    )
-    .run(now, recipients.length, now, campaignId);
+  const { settings, attachments, isMandatory, fromHeader, queuedRecords } = duePrep;
 
-  const base = getAppBaseUrl();
-  const fromHeader = buildFromHeader(settings);
-  const queuedRecords: Array<{
-    logId: string;
-    email: string;
-    subject: string;
-    html: string;
-    text: string;
-    unsubscribeUrl: string;
-  }> = [];
-
-  for (const r of recipients) {
-    const idempKey = `cmp-${campaignId}-${r.contactId}`;
-    const already = await db
-      .prepare(`SELECT id FROM email_delivery_logs WHERE idempotency_key = ?`)
-      .get(idempKey);
-    if (already) continue;
-
-    const contactRow = (await db
-      .prepare(`SELECT unsubscribe_token FROM business_email_contacts WHERE id = ?`)
-      .get(r.contactId)) as { unsubscribe_token: string } | undefined;
-
-    const expStr = r.subscriptionExpiryDate ? r.subscriptionExpiryDate.slice(0, 10) : 'N/A';
-    const daysLeft = r.subscriptionExpiryDate
-      ? Math.max(0, Math.ceil((new Date(r.subscriptionExpiryDate).getTime() - Date.now()) / 86_400_000))
-      : 0;
-    const unsubUrl = contactRow?.unsubscribe_token
-      ? `${base}/api/public/email-preferences?token=${encodeURIComponent(contactRow.unsubscribe_token)}`
-      : undefined;
-
-    const rawCta = String(camp.cta_url || '');
-    const ctaUrl = rawCta.startsWith('/') && base ? `${base}${rawCta}` : rawCta;
-
-    const rendered = renderBrandedPlatformEmail({
-      category,
-      subject: String(camp.subject),
-      heading: String(camp.heading || camp.subject),
-      bodyHtml: String(camp.body_html),
-      imageUrl: String(camp.image_url || ''),
-      ctaLabel: String(camp.cta_label || ''),
-      ctaUrl,
-      maintenanceMeta: maintMeta,
-      tokens: {
-        business_name: r.businessName,
-        business_email: r.email,
-        plan_name: r.subscriptionPlanName,
-        subscription_status: r.subscriptionStatus,
-        expiry_date: expStr,
-        days_remaining: daysLeft,
-        renewal_url: `${base}/manager?tab=subscription`,
-        support_email: settings.supportEmail,
-        maintenance_date: maintMeta.date,
-        maintenance_time: maintMeta.time,
-        maintenance_duration: maintMeta.duration,
-        affected_services: maintMeta.affectedServices,
-      },
-      footerText: settings.footerText,
-      supportEmail: settings.supportEmail,
-      unsubscribeUrl: unsubUrl,
-    });
-
-    const logId = newId('elg');
-    await db
-      .prepare(
-        `INSERT INTO email_delivery_logs
-         (id, campaign_id, business_id, contact_id, idempotency_key, category, recipient_email, recipient_name,
-          subject, body_html, status, sent_by_user_id, sent_by_name, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`
-      )
-      .run(
-        logId,
-        campaignId,
-        r.businessId,
-        r.contactId,
-        idempKey,
-        category,
-        r.email,
-        r.businessName,
-        rendered.subject,
-        rendered.html,
-        actor.userId,
-        actor.fullName,
-        now,
-        now
-      );
-
-    queuedRecords.push({
-      logId,
-      email: r.email,
-      subject: rendered.subject,
-      html: rendered.html,
-      text: rendered.text,
-      unsubscribeUrl: unsubUrl || '',
-    });
-  }
-
-  // Process in controlled rate-limited batches
+  // Process in controlled rate-limited batches OUTSIDE database locks
   for (let i = 0; i < queuedRecords.length; i += settings.batchSize) {
     const chunk = queuedRecords.slice(i, i + settings.batchSize);
     for (const item of chunk) {
@@ -913,19 +1017,19 @@ export async function executeEmailCampaign(
     }
   }
 
-  await refreshCampaignCounters(db, campaignId);
-
-  await recordAuditLog(db, {
-    businessId: null,
-    actorUserId: actor.userId,
-    actorName: actor.fullName,
-    action: 'email_campaign_executed',
-    entityType: 'email_campaign',
-    entityId: campaignId,
-    newValue: { recipientsProcessed: queuedRecords.length },
+  return withPlatformReadOrWrite(db, actor.userId, async (exec) => {
+    await refreshCampaignCounters(exec, campaignId);
+    await recordAuditLog(exec, {
+      businessId: null,
+      actorUserId: actor.userId,
+      actorName: actor.fullName,
+      action: 'email_campaign_executed',
+      entityType: 'email_campaign',
+      entityId: campaignId,
+      newValue: { recipientsProcessed: queuedRecords.length },
+    });
+    return (await exec.prepare(`SELECT * FROM email_campaigns WHERE id = ?`).get(campaignId)) as Record<string, unknown>;
   });
-
-  return (await db.prepare(`SELECT * FROM email_campaigns WHERE id = ?`).get(campaignId)) as Record<string, unknown>;
 }
 
 export async function cancelScheduledCampaign(
@@ -992,22 +1096,25 @@ export async function retryFailedEmailLogs(
   filter: { campaignId?: string; logId?: string },
   actor: { userId: string; fullName: string }
 ) {
-  const settings = await getPlatformEmailSettings(db);
-  const clauses = ["status = 'failed'", 'retry_count < max_retries'];
-  const args: unknown[] = [];
+  const { settings, rows } = await withPlatformReadOrWrite(db, actor.userId, async (exec) => {
+    const s = await getPlatformEmailSettings(exec);
+    const clauses = ["status = 'failed'", 'retry_count < max_retries'];
+    const args: unknown[] = [];
 
-  if (filter.logId) {
-    clauses.push('id = ?');
-    args.push(filter.logId);
-  }
-  if (filter.campaignId) {
-    clauses.push('campaign_id = ?');
-    args.push(filter.campaignId);
-  }
+    if (filter.logId) {
+      clauses.push('id = ?');
+      args.push(filter.logId);
+    }
+    if (filter.campaignId) {
+      clauses.push('campaign_id = ?');
+      args.push(filter.campaignId);
+    }
 
-  const rows = (await db
-    .prepare(`SELECT * FROM email_delivery_logs WHERE ${clauses.join(' AND ')} LIMIT 50`)
-    .all(...args)) as Array<Record<string, unknown>>;
+    const r = (await exec
+      .prepare(`SELECT * FROM email_delivery_logs WHERE ${clauses.join(' AND ')} LIMIT 50`)
+      .all(...args)) as Array<Record<string, unknown>>;
+    return { settings: s, rows: r };
+  });
 
   let retried = 0;
   let accepted = 0;
@@ -1016,9 +1123,11 @@ export async function retryFailedEmailLogs(
   for (const row of rows) {
     const id = String(row.id);
     const now = nowIso();
-    await db
-      .prepare(`UPDATE email_delivery_logs SET retry_count = retry_count + 1, updated_at = ? WHERE id = ?`)
-      .run(now, id);
+    await withPlatformReadOrWrite(db, actor.userId, (exec) =>
+      exec
+        .prepare(`UPDATE email_delivery_logs SET retry_count = retry_count + 1, updated_at = ? WHERE id = ?`)
+        .run(now, id)
+    );
 
     const cat = String(row.category || 'general') as EmailCategory;
     const html = String(row.body_html || `<p>${String(row.subject)}</p>`);
@@ -1038,19 +1147,23 @@ export async function retryFailedEmailLogs(
     if (row.campaign_id) affectedCampaigns.add(String(row.campaign_id));
   }
 
-  for (const cid of affectedCampaigns) {
-    await refreshCampaignCounters(db, cid);
-  }
+  if (affectedCampaigns.size > 0 || retried > 0) {
+    await withPlatformReadOrWrite(db, actor.userId, async (exec) => {
+      for (const cid of affectedCampaigns) {
+        await refreshCampaignCounters(exec, cid);
+      }
 
-  if (retried > 0) {
-    await recordAuditLog(db, {
-      businessId: null,
-      actorUserId: actor.userId,
-      actorName: actor.fullName,
-      action: 'email_failed_retries_executed',
-      entityType: 'email_delivery_log',
-      entityId: filter.logId || filter.campaignId || 'batch',
-      newValue: { retried, accepted },
+      if (retried > 0) {
+        await recordAuditLog(exec, {
+          businessId: null,
+          actorUserId: actor.userId,
+          actorName: actor.fullName,
+          action: 'email_failed_retries_executed',
+          entityType: 'email_delivery_log',
+          entityId: filter.logId || filter.campaignId || 'batch',
+          newValue: { retried, accepted },
+        });
+      }
     });
   }
 
@@ -1082,78 +1195,91 @@ export async function sendSubscriptionReminderEmail(
   const expiryCycle = (params.expiryDateIso || 'none').slice(0, 10);
   const idempKey = `sub-${params.subscriptionId}-${expiryCycle}-${params.intervalKey}`;
 
-  const existing = await db
-    .prepare(`SELECT id, status FROM email_delivery_logs WHERE idempotency_key = ?`)
-    .get(idempKey);
-  if (existing) {
-    return { skippedDuplicate: true };
-  }
-
-  const contacts = (await db
-    .prepare(
-      `SELECT id, email, suppressed, suppression_reason
-       FROM business_email_contacts
-       WHERE business_id = ? AND allow_essential_notices = 1 AND is_primary = 1
-       LIMIT 1`
-    )
-    .all(params.businessId)) as Array<{ id: string; email: string; suppressed: number; suppression_reason: string }>;
-
-  const contact = contacts[0];
-  if (!contact || (contact.suppressed === 1 && contact.suppression_reason === 'hard_bounce')) {
-    return { skippedDuplicate: false };
-  }
-
-  const rendered = renderBrandedPlatformEmail({
-    category: 'subscription',
-    subject: params.subject,
-    heading: params.heading,
-    bodyHtml: params.bodyHtml,
-    ctaLabel: 'Renew Subscription Now',
-    ctaUrl: `${base}/manager?tab=subscription`,
-    tokens: {
-      business_name: params.businessName,
-      business_email: contact.email,
-      plan_name: params.planName,
-      expiry_date: expiryCycle,
-      days_remaining: Math.max(0, params.daysRemaining),
-      renewal_url: `${base}/manager?tab=subscription`,
-      support_email: settings.supportEmail,
-    },
-    footerText: settings.footerText,
-    supportEmail: settings.supportEmail,
-  });
-
   const logId = newId('elg');
   const now = nowIso();
-  try {
-    await db
-      .prepare(
-        `INSERT INTO email_delivery_logs
-         (id, campaign_id, business_id, contact_id, subscription_id, reminder_interval_key, idempotency_key,
-          category, recipient_email, recipient_name, subject, body_html, status, sent_by_name, created_at, updated_at)
-         VALUES (?, NULL, ?, ?, ?, ?, ?, 'subscription', ?, ?, ?, ?, 'queued', 'GNV Subscription Scheduler', ?, ?)`
-      )
-      .run(
-        logId,
-        params.businessId,
-        contact.id,
-        params.subscriptionId,
-        params.intervalKey,
-        idempKey,
-        contact.email,
-        params.businessName,
-        rendered.subject,
-        rendered.html,
-        now,
-        now
-      );
-  } catch (err) {
-    const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-    if (msg.includes('unique') || msg.includes('constraint') || msg.includes('duplicate')) {
-      return { skippedDuplicate: true };
+
+  const prepared = await withTenantTransaction(params.businessId, async (tx) => {
+    const existing = await tx
+      .prepare(`SELECT id, status FROM email_delivery_logs WHERE idempotency_key = ?`)
+      .get(idempKey);
+    if (existing) {
+      return { skippedDuplicate: true as const };
     }
-    throw err;
+
+    const contacts = (await tx
+      .prepare(
+        `SELECT id, email, suppressed, suppression_reason
+         FROM business_email_contacts
+         WHERE business_id = ? AND allow_essential_notices = 1 AND is_primary = 1
+         LIMIT 1`
+      )
+      .all(params.businessId)) as Array<{ id: string; email: string; suppressed: number; suppression_reason: string }>;
+
+    const contact = contacts[0];
+    if (!contact || (contact.suppressed === 1 && contact.suppression_reason === 'hard_bounce')) {
+      return { skippedNoContact: true as const };
+    }
+
+    const rendered = renderBrandedPlatformEmail({
+      category: 'subscription',
+      subject: params.subject,
+      heading: params.heading,
+      bodyHtml: params.bodyHtml,
+      ctaLabel: 'Renew Subscription Now',
+      ctaUrl: `${base}/manager?tab=subscription`,
+      tokens: {
+        business_name: params.businessName,
+        business_email: contact.email,
+        plan_name: params.planName,
+        expiry_date: expiryCycle,
+        days_remaining: Math.max(0, params.daysRemaining),
+        renewal_url: `${base}/manager?tab=subscription`,
+        support_email: settings.supportEmail,
+      },
+      footerText: settings.footerText,
+      supportEmail: settings.supportEmail,
+    });
+
+    try {
+      await tx
+        .prepare(
+          `INSERT INTO email_delivery_logs
+           (id, campaign_id, business_id, contact_id, subscription_id, reminder_interval_key, idempotency_key,
+            category, recipient_email, recipient_name, subject, body_html, status, sent_by_name, created_at, updated_at)
+           VALUES (?, NULL, ?, ?, ?, ?, ?, 'subscription', ?, ?, ?, ?, 'queued', 'GNV Subscription Scheduler', ?, ?)`
+        )
+        .run(
+          logId,
+          params.businessId,
+          contact.id,
+          params.subscriptionId,
+          params.intervalKey,
+          idempKey,
+          contact.email,
+          params.businessName,
+          rendered.subject,
+          rendered.html,
+          now,
+          now
+        );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+      if (msg.includes('unique') || msg.includes('constraint') || msg.includes('duplicate')) {
+        return { skippedDuplicate: true as const };
+      }
+      throw err;
+    }
+
+    return { skippedDuplicate: false as const, contact, rendered };
+  });
+
+  if ('skippedDuplicate' in prepared && prepared.skippedDuplicate) {
+    return { skippedDuplicate: true };
   }
+  if ('skippedNoContact' in prepared && prepared.skippedNoContact) {
+    return { skippedDuplicate: false };
+  }
+  const { contact, rendered } = prepared;
 
   const sendRes = await sendSingleLoggedEmail(db, {
     logId,
@@ -1170,7 +1296,7 @@ export async function sendSubscriptionReminderEmail(
 }
 
 export async function processEmailWebhookEvent(
-  _db: DbClient,
+  db: DbClient,
   input: {
     provider: string;
     eventType: string;
@@ -1181,7 +1307,7 @@ export async function processEmailWebhookEvent(
     payload: unknown;
   }
 ) {
-  return withTransaction(async (tx) => {
+  const run = async (tx: DbClient) => {
     const cleanExternalId = input.externalEventId?.trim() || '';
     const evtId = cleanExternalId
       ? `ewh_svix_${crypto.createHash('sha256').update(`${input.provider}:${cleanExternalId}`).digest('hex').slice(0, 24)}`
@@ -1292,7 +1418,14 @@ export async function processEmailWebhookEvent(
     }
 
     return { evtId, updated: 1, logId: log.id };
-  });
+  };
+  if (db.dialect !== 'postgres') {
+    return withTransaction(run);
+  }
+  if (db.rlsContext) {
+    return run(db);
+  }
+  return withPlatformAdminTransaction('gnv_email_webhook', run);
 }
 
 /**
@@ -1305,13 +1438,25 @@ export async function runEmailCentreSweep(db: DbClient, referenceDate: Date = ne
   await syncBusinessEmailDirectory(db);
   const nowStr = referenceDate.toISOString();
 
-  const dueCampaigns = (await db
-    .prepare(
-      `SELECT id, created_by_user_id, created_by_name
-       FROM email_campaigns
-       WHERE status = 'scheduled' AND scheduled_for IS NOT NULL AND scheduled_for <= ?`
-    )
-    .all(nowStr)) as Array<{ id: string; created_by_user_id: string | null; created_by_name: string | null }>;
+  const { dueCampaigns, dueRetries } = await withPlatformReadOrWrite(db, 'gnv_email_cron', async (exec) => {
+    const campaigns = (await exec
+      .prepare(
+        `SELECT id, created_by_user_id, created_by_name
+         FROM email_campaigns
+         WHERE status = 'scheduled' AND scheduled_for IS NOT NULL AND scheduled_for <= ?`
+      )
+      .all(nowStr)) as Array<{ id: string; created_by_user_id: string | null; created_by_name: string | null }>;
+
+    const retries = (await exec
+      .prepare(
+        `SELECT id FROM email_delivery_logs
+         WHERE status = 'failed' AND retry_count < max_retries AND next_retry_at IS NOT NULL AND next_retry_at <= ?
+         LIMIT 25`
+      )
+      .all(nowStr)) as Array<{ id: string }>;
+
+    return { dueCampaigns: campaigns, dueRetries: retries };
+  });
 
   let campaignsTriggered = 0;
   for (const camp of dueCampaigns) {
@@ -1321,15 +1466,6 @@ export async function runEmailCentreSweep(db: DbClient, referenceDate: Date = ne
     });
     campaignsTriggered += 1;
   }
-
-  // Due failed retries
-  const dueRetries = (await db
-    .prepare(
-      `SELECT id FROM email_delivery_logs
-       WHERE status = 'failed' AND retry_count < max_retries AND next_retry_at IS NOT NULL AND next_retry_at <= ?
-       LIMIT 25`
-    )
-    .all(nowStr)) as Array<{ id: string }>;
 
   let retriedCount = 0;
   for (const r of dueRetries) {

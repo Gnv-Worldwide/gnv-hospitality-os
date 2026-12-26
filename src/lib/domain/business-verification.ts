@@ -44,12 +44,21 @@ export async function listEnterpriseBusinesses(
     verificationStatus?: string;
     businessStatus?: string;
     includeArchived?: boolean;
+    allowedBusinessIds?: string[] | null;
     page?: number;
     pageSize?: number;
   }
 ) {
   const where: string[] = [];
   const args: unknown[] = [];
+
+  if (filters?.allowedBusinessIds && filters.allowedBusinessIds.length > 0) {
+    const uniqueIds = Array.from(new Set(filters.allowedBusinessIds.filter(Boolean)));
+    if (uniqueIds.length > 0) {
+      where.push(`b.id IN (${uniqueIds.map(() => '?').join(', ')})`);
+      args.push(...uniqueIds);
+    }
+  }
 
   if (!filters?.includeArchived) {
     where.push(`COALESCE(b.status, 'active') != 'archived'`);

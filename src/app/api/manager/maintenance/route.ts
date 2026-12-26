@@ -19,7 +19,16 @@ import {
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { storeValidatedMaintenanceAttachment } from '@/lib/storage/media';
 import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
-import { DomainError, handleApiError } from '@/lib/utils/format';
+import {
+  assertFormDataTotalWithinLimit,
+  assertMultipartPayloadWithinLimit,
+  assertUploadedFilesWithinLimits,
+  DomainError,
+  handleApiError,
+  MAX_FILE_UPLOAD_BYTES,
+  MAX_FILE_UPLOAD_LABEL,
+  parseBoundedJson,
+} from '@/lib/utils/format';
 
 function assertManagerMaintenanceAccess(session: ReturnType<typeof requireManagementSession>) {
   if (
@@ -119,6 +128,7 @@ export async function POST(req: NextRequest) {
     const uploadedEntries: Array<{ file: File; attachmentType: MaintenanceAttachmentType; notes: string }> = [];
 
     if (contentType.includes('multipart/form-data')) {
+      assertMultipartPayloadWithinLimit(req);
       const formData = await req.formData();
       payload = {
         action: formData.get('action') || 'create',
@@ -155,8 +165,24 @@ export async function POST(req: NextRequest) {
       if (quotationFile instanceof File && quotationFile.size > 0) {
         uploadedEntries.push({ file: quotationFile, attachmentType: 'quotation', notes: attNotes || 'Vendor quotation' });
       }
+      if (uploadedEntries.some((entry) => String(entry.attachmentType).toLowerCase() === 'video' || entry.file.type.toLowerCase().startsWith('video/'))) {
+        return NextResponse.json(
+          {
+            error: `Video uploads are disabled for maintenance requests. Attach PNG, JPEG, or WebP images or PDF documents up to ${MAX_FILE_UPLOAD_LABEL}.`,
+            code: 'VIDEO_UPLOADS_DISABLED',
+          },
+          { status: 400 }
+        );
+      }
+      if (uploadedEntries.length > 0) {
+        assertUploadedFilesWithinLimits(
+          uploadedEntries.map((e) => ({ size: e.file.size, name: e.file.name })),
+          MAX_FILE_UPLOAD_BYTES
+        );
+      }
+      assertFormDataTotalWithinLimit(formData);
     } else {
-      payload = (await req.json()) as Record<string, unknown>;
+      payload = await parseBoundedJson<Record<string, unknown>>(req, 32 * 1024);
     }
 
     const action = String(payload.action || 'create');
@@ -182,7 +208,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'requestId is required' }, { status: 400 });
       }
       if (uploadedEntries.length === 0) {
-        return NextResponse.json({ error: 'At least one photo, video, quotation, or document file is required.' }, { status: 400 });
+        return NextResponse.json({ error: `At least one photo, quotation, or PDF document (max ${MAX_FILE_UPLOAD_LABEL}) is required.` }, { status: 400 });
       }
       const existingReq = await withTenantTransaction(session.businessId, async (tx) => {
         const row = (await tx
@@ -313,6 +339,7 @@ export async function PATCH(req: NextRequest) {
     const uploadedEntries: Array<{ file: File; attachmentType: MaintenanceAttachmentType; notes: string }> = [];
 
     if (contentType.includes('multipart/form-data')) {
+      assertMultipartPayloadWithinLimit(req);
       const formData = await req.formData();
       formData.forEach((v, k) => {
         if (typeof v === 'string') payload[k] = v;
@@ -328,8 +355,24 @@ export async function PATCH(req: NextRequest) {
       if (single instanceof File && single.size > 0) {
         uploadedEntries.push({ file: single, attachmentType: defaultType, notes: attNotes });
       }
+      if (uploadedEntries.some((entry) => String(entry.attachmentType).toLowerCase() === 'video' || entry.file.type.toLowerCase().startsWith('video/'))) {
+        return NextResponse.json(
+          {
+            error: `Video uploads are disabled for maintenance requests. Attach PNG, JPEG, or WebP images or PDF documents up to ${MAX_FILE_UPLOAD_LABEL}.`,
+            code: 'VIDEO_UPLOADS_DISABLED',
+          },
+          { status: 400 }
+        );
+      }
+      if (uploadedEntries.length > 0) {
+        assertUploadedFilesWithinLimits(
+          uploadedEntries.map((e) => ({ size: e.file.size, name: e.file.name })),
+          MAX_FILE_UPLOAD_BYTES
+        );
+      }
+      assertFormDataTotalWithinLimit(formData);
     } else {
-      payload = (await req.json()) as Record<string, unknown>;
+      payload = await parseBoundedJson<Record<string, unknown>>(req, 32 * 1024);
     }
 
     const requestId = String(payload.id || payload.requestId || '').trim();

@@ -6,7 +6,7 @@ import {
   listMaintenanceRequestsForBusiness,
 } from '@/lib/domain/maintenance';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 /**
  * CEO-exclusive Maintenance Approval & Governance endpoint.
@@ -54,7 +54,7 @@ export async function GET(req: NextRequest) {
 export async function PATCH(req: NextRequest) {
   try {
     const rawSession = requireTenantStaffSession(await requireSession(req));
-    const body = (await req.json()) as Record<string, unknown>;
+    const body = await parseBoundedJson<Record<string, unknown>>(req, 16 * 1024);
     const requestId = String(body.id || body.requestId || '').trim();
     const action = String(body.action || '').trim() as
       | 'approve'

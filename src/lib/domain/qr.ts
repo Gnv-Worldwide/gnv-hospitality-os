@@ -9,10 +9,12 @@ export interface PlatformDomainConfig {
 }
 
 export async function getPlatformDomainConfig(db: DbClient): Promise<PlatformDomainConfig> {
-  const row = (await db
-    .prepare(`SELECT value_json FROM platform_settings WHERE key = 'gnv_platform_domain'`)
-    .get()) as { value_json: string } | undefined;
-  const saved = row ? safeJsonParse<Partial<PlatformDomainConfig>>(row.value_json, {}) : {};
+  const row = (db.dialect === 'postgres' && !db.rlsContext
+    ? await db.prepare(`SELECT public.public_get_platform_qr_domain() AS value_json`).get()
+    : await db
+        .prepare(`SELECT value_json FROM platform_settings WHERE key = 'gnv_platform_domain'`)
+        .get()) as { value_json: string | null } | undefined;
+  const saved = row?.value_json ? safeJsonParse<Partial<PlatformDomainConfig>>(row.value_json, {}) : {};
   const configured =
     saved.centralQrDomain ||
     process.env.NEXT_PUBLIC_APP_URL?.trim() ||

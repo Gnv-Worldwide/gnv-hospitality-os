@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withPlatformAdminTransaction } from '@/lib/db/client';
-import { PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
+import {
+  assertBusinessInSpecialistScope,
+  getSpecialistScopedBusinessIds,
+  PLATFORM_PERMISSIONS,
+  requirePlatformPermission,
+} from '@/lib/auth/platform-rbac';
 import { requireSession } from '@/lib/auth/session';
 import { listPlatformLicences, performLicenceAdminAction } from '@/lib/saas/licensing';
 import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
@@ -14,12 +19,16 @@ export async function GET(req: NextRequest) {
     const status = searchParams.get('status') || undefined;
 
     const load = async (exec: typeof db) => {
-      await requirePlatformPermission(
+      const { authority } = await requirePlatformPermission(
         rawSession,
         [PLATFORM_PERMISSIONS.SUBSCRIPTION_VIEW, PLATFORM_PERMISSIONS.BILLING_VIEW],
         { db: exec }
       );
-      const licences = await listPlatformLicences(exec, { q, status });
+      const licences = await listPlatformLicences(exec, {
+        q,
+        status,
+        allowedBusinessIds: getSpecialistScopedBusinessIds(authority),
+      });
       return { licences };
     };
 
@@ -51,7 +60,13 @@ export async function POST(req: NextRequest) {
         : PLATFORM_PERMISSIONS.SUBSCRIPTION_MANAGE;
 
     const run = async (exec: typeof db) => {
-      const { session: admin } = await requirePlatformPermission(rawSession, requiredPerm, { db: exec });
+      const { session: admin, authority } = await requirePlatformPermission(rawSession, requiredPerm, { db: exec });
+      const licRow = (await exec
+        .prepare(`SELECT business_id FROM licences WHERE id = ? OR licence_number = ? LIMIT 1`)
+        .get(String(body.licenceId), String(body.licenceId))) as { business_id: string } | undefined;
+      if (licRow) {
+        assertBusinessInSpecialistScope(authority, licRow.business_id, 'manage licences for this business');
+      }
       return performLicenceAdminAction(exec, {
         licenceId: String(body.licenceId),
         action: body.action,

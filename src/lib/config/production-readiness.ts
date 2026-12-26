@@ -119,6 +119,10 @@ export function evaluateProductionReadiness(): ProductionReadinessReport {
     warnings.push(
       'GNV_PAYSTACK_WEBHOOK_SECRET uses a whsec_ prefix; Paystack signs x-paystack-signature using GNV_PAYSTACK_SECRET_KEY (sk_live_/sk_test_). Verify webhook signatures or move whsec_ to RESEND_WEBHOOK_SECRET if it came from Resend.'
     );
+  } else if (gnvPsWebhook && gnvPsSec && gnvPsWebhook !== gnvPsSec) {
+    warnings.push(
+      'GNV_PAYSTACK_WEBHOOK_SECRET differs from GNV_PAYSTACK_SECRET_KEY; confirm Paystack signs webhooks with the configured secret.'
+    );
   }
   if ((process.env.PAYSTACK_SECRET_KEY || '').trim()) {
     warnings.push('Legacy PAYSTACK_SECRET_KEY is set alongside GNV_PAYSTACK_SECRET_KEY; leave PAYSTACK_SECRET_KEY empty in Vercel Production.');

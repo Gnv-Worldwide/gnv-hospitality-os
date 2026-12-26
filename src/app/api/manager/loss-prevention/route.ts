@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTenantTransaction } from '@/lib/db/client';
+import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   buildSqlBranchFilter,
@@ -13,7 +13,7 @@ import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { SAAS_FEATURES } from '@/lib/saas/plans';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
@@ -22,11 +22,10 @@ export async function GET(req: NextRequest) {
     requirePermission(session, PERMISSIONS.LOSS_PREVENTION_MANAGE);
     const { searchParams } = new URL(req.url);
     const branchId = searchParams.get('branchId') || null;
-    const db = await getDb();
-    const scope = await resolveScopedBranchFilter(session, branchId, 'view loss prevention alerts', { tx: db });
-    const fLpa = buildSqlBranchFilter('lpa.branch_id', scope);
-    const fAl = buildSqlBranchFilter('al.branch_id', scope);
     const { alerts, auditLogs } = await withTenantTransaction(session.businessId, async (tx) => {
+      const scope = await resolveScopedBranchFilter(session, branchId, 'view loss prevention alerts', { tx });
+      const fLpa = buildSqlBranchFilter('lpa.branch_id', scope);
+      const fAl = buildSqlBranchFilter('al.branch_id', scope);
       const alertRows = await tx
         .prepare(
           `SELECT lpa.*, u.full_name AS employee_name, d.name AS department_name, b.name AS branch_name
@@ -68,12 +67,11 @@ export async function PATCH(req: NextRequest) {
     const session = requireManagementSession(rawSession);
     requirePermission(session, PERMISSIONS.LOSS_PREVENTION_MANAGE);
 
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
     const alertId = String(body.alertId || '');
     const status = String(body.investigationStatus || 'investigating');
     const notes = String(body.resolutionNotes || '');
 
-    await getDb();
     const result = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId, { feature: SAAS_FEATURES.AUDIT_LOGS });
       const existing = (await tx

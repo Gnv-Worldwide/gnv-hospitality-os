@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTransaction } from '@/lib/db/client';
+import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
@@ -11,7 +11,7 @@ import {
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { createAndRouteOrder } from '@/lib/domain/orders';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
   try {
@@ -19,21 +19,20 @@ export async function POST(req: NextRequest) {
     const session = requireTenantStaffSession(rawSession);
     requirePermission(session, PERMISSIONS.POS_ORDERS_MANAGE);
 
-    const body = await req.json();
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
+    const body = await parseBoundedJson<Record<string, any>>(req, 64 * 1024);
     const branchId = String(body.branchId || session.branchId || '');
-    await assertBranchAccessOrAlert(session, branchId, 'create POS order', { tx: db });
     const departmentId = String(body.departmentId || session.departmentId || '');
-    if (departmentId) {
-      await assertDepartmentAccessOrAlert(session, departmentId, 'create POS order');
-    }
-
     const discountAmount = Number(body.discountAmount || 0);
     const isDiscountAuthorized = hasPermission(session, PERMISSIONS.POS_DISCOUNT_APPLY);
 
-    const result = await withTransaction((tx) =>
-      createAndRouteOrder(tx, {
+    const result = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+      await assertBranchAccessOrAlert(session, branchId, 'create POS order', { tx });
+      if (departmentId) {
+        await assertDepartmentAccessOrAlert(session, departmentId, 'create POS order');
+      }
+
+      return createAndRouteOrder(tx, {
         businessId: session.businessId,
         branchId,
         customerId: body.customerId || null,
@@ -50,8 +49,8 @@ export async function POST(req: NextRequest) {
         createdByName: session.fullName,
         clientTxId: body.clientTxId || null,
         isStaffDiscountAuthorized: isDiscountAuthorized,
-      })
-    );
+      });
+    });
 
     return NextResponse.json(result, { status: 201 });
   } catch (err) {

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { sendPublicContactEmail } from '@/lib/email/transactional-notices';
 import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
   try {
@@ -9,7 +9,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Too many contact submissions. Please wait a minute.' }, { status: 429 });
     }
 
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 8 * 1024);
     const senderName = String(body.name || '').trim();
     const senderEmail = String(body.email || '').trim().toLowerCase();
     const phone = String(body.phone || '').trim();

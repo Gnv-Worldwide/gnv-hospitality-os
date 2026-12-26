@@ -10,7 +10,14 @@ import {
   encryptBytes,
   encryptSecret,
 } from '@/lib/auth/crypto';
-import { DomainError, safeJsonParse } from '@/lib/utils/format';
+import {
+  DomainError,
+  MAX_GUEST_ID_BASE64_CHARS,
+  MAX_GUEST_ID_UPLOAD_BYTES,
+  MAX_GUEST_ID_UPLOAD_LABEL,
+  safeJsonParse,
+} from '@/lib/utils/format';
+import { inspectMaintenanceAttachmentMagicBytes } from '@/lib/storage/media';
 import { recordAuditLog } from './audit';
 import { findExistingCustomerByPhoneForBusiness, normalizePhone, validateAndNormalizePhone } from './customers';
 import {
@@ -304,6 +311,15 @@ export function validateGuestRegistrationInput(
   if (idDocumentDataUrl && !privacyConsent) {
     fieldErrors.privacyConsent =
       'Please confirm guest privacy consent before uploading an identification document image.';
+  } else if (idDocumentDataUrl) {
+    const docMatch = /^data:(image\/(?:jpeg|jpg|png|webp)|application\/pdf);base64,([A-Za-z0-9+/=]+)$/i.exec(
+      idDocumentDataUrl.trim()
+    );
+    if (!docMatch) {
+      fieldErrors.idDocumentDataUrl = 'Invalid ID document format. Upload a JPEG, PNG, WebP image or PDF.';
+    } else if (docMatch[2].length > MAX_GUEST_ID_BASE64_CHARS) {
+      fieldErrors.idDocumentDataUrl = `ID document file must not exceed ${MAX_GUEST_ID_UPLOAD_LABEL}.`;
+    }
   }
 
   if (Object.keys(fieldErrors).length > 0) {
@@ -412,9 +428,25 @@ export async function saveGuestIdDocumentToPrivateStorage(
     );
   }
   const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
-  const buf = Buffer.from(match[2], 'base64');
-  if (buf.byteLength > 5 * 1024 * 1024) {
-    throw new DomainError('ID document file must not exceed 5 MB.', 400, 'ID_DOCUMENT_TOO_LARGE');
+  const base64Payload = match[2];
+  // Enforce the 3 MB binary cap BEFORE decoding Base64 into memory
+  if (!base64Payload || base64Payload.length > MAX_GUEST_ID_BASE64_CHARS) {
+    throw new DomainError(`ID document file must not exceed ${MAX_GUEST_ID_UPLOAD_LABEL}.`, 400, 'ID_DOCUMENT_TOO_LARGE');
+  }
+  const buf = Buffer.from(base64Payload, 'base64');
+  if (buf.byteLength === 0) {
+    throw new DomainError('Empty ID document payload.', 400, 'EMPTY_ID_DOCUMENT');
+  }
+  if (buf.byteLength > MAX_GUEST_ID_UPLOAD_BYTES) {
+    throw new DomainError(`ID document file must not exceed ${MAX_GUEST_ID_UPLOAD_LABEL}.`, 400, 'ID_DOCUMENT_TOO_LARGE');
+  }
+  const inspected = inspectMaintenanceAttachmentMagicBytes(buf);
+  if (!inspected || inspected.mimeType !== mimeType) {
+    throw new DomainError(
+      'Invalid or unsafe ID document content. Upload a valid binary JPEG, PNG, WebP image or PDF.',
+      400,
+      'INVALID_ID_DOCUMENT'
+    );
   }
 
   const ext =
@@ -1012,21 +1044,39 @@ export async function purgeExpiredGuestIdDocuments(
   db: DbClient,
   businessId?: string
 ): Promise<{ purgedCount: number; failedCount: number }> {
+  const { withTenantTransaction } = await import('@/lib/db/client');
+  const { withPlatformReadOrWrite } = await import('@/lib/auth/pg-auth-rpc');
   const nowStr = nowIso();
   const whereBiz = businessId ? 'AND business_id = ?' : '';
   const args = businessId ? [nowStr, businessId] : [nowStr];
 
-  const rows = (await db
-    .prepare(
-      `SELECT id, business_id, id_document_storage_path, id_document_storage_provider, id_purge_attempts
-       FROM guest_registrations
-       WHERE id_document_deleted_at IS NULL
-         AND id_document_retention_until IS NOT NULL
-         AND id_document_retention_until <= ?
-         AND COALESCE(id_purge_attempts, 0) < 5
-         ${whereBiz}`
-    )
-    .all(...args)) as Array<{
+  const rows = (await (businessId
+    ? withTenantTransaction(businessId, (exec) =>
+        exec
+          .prepare(
+            `SELECT id, business_id, id_document_storage_path, id_document_storage_provider, id_purge_attempts
+             FROM guest_registrations
+             WHERE id_document_deleted_at IS NULL
+               AND id_document_retention_until IS NOT NULL
+               AND id_document_retention_until <= ?
+               AND COALESCE(id_purge_attempts, 0) < 5
+               ${whereBiz}`
+          )
+          .all(...args)
+      )
+    : withPlatformReadOrWrite(db, 'gnv_retention_cron', (exec) =>
+        exec
+          .prepare(
+            `SELECT id, business_id, id_document_storage_path, id_document_storage_provider, id_purge_attempts
+             FROM guest_registrations
+             WHERE id_document_deleted_at IS NULL
+               AND id_document_retention_until IS NOT NULL
+               AND id_document_retention_until <= ?
+               AND COALESCE(id_purge_attempts, 0) < 5
+               ${whereBiz}`
+          )
+          .all(...args)
+      ))) as Array<{
     id: string;
     business_id: string;
     id_document_storage_path: string;
@@ -1038,6 +1088,7 @@ export async function purgeExpiredGuestIdDocuments(
   let failedCount = 0;
 
   for (const row of rows) {
+    // External Storage object deletion executes outside database transactions
     if (row.id_document_storage_path) {
       const delRes = await deletePrivateGuestIdDocument(
         row.id_document_storage_path,
@@ -1045,48 +1096,52 @@ export async function purgeExpiredGuestIdDocuments(
       );
       if (!delRes.deleted) {
         failedCount += 1;
-        await db
-          .prepare(
-            `UPDATE guest_registrations
-             SET id_purge_attempts = COALESCE(id_purge_attempts, 0) + 1,
-                 id_purge_last_error = ?,
-                 updated_at = datetime('now')
-             WHERE id = ?`
-          )
-          .run(delRes.error || 'Storage purge failed', row.id);
-        await recordAuditLog(db, {
-          businessId: row.business_id,
-          actorUserId: null,
-          actorName: 'Retention Scheduler',
-          action: 'guest_id_purge_failed',
-          entityType: 'guest_registration',
-          entityId: row.id,
-          newValue: { attempt: Number(row.id_purge_attempts || 0) + 1, error: delRes.error },
+        await withTenantTransaction(row.business_id, async (tx) => {
+          await tx
+            .prepare(
+              `UPDATE guest_registrations
+               SET id_purge_attempts = COALESCE(id_purge_attempts, 0) + 1,
+                   id_purge_last_error = ?,
+                   updated_at = datetime('now')
+               WHERE id = ? AND business_id = ?`
+            )
+            .run(delRes.error || 'Storage purge failed', row.id, row.business_id);
+          await recordAuditLog(tx, {
+            businessId: row.business_id,
+            actorUserId: null,
+            actorName: 'Retention Scheduler',
+            action: 'guest_id_purge_failed',
+            entityType: 'guest_registration',
+            entityId: row.id,
+            newValue: { attempt: Number(row.id_purge_attempts || 0) + 1, error: delRes.error },
+          });
         });
         continue;
       }
     }
 
-    await db
-      .prepare(
-        `UPDATE guest_registrations
-         SET id_number_encrypted = '',
-             id_document_storage_path = '',
-             id_document_deleted_at = ?,
-             id_purge_last_error = '',
-             updated_at = datetime('now')
-         WHERE id = ? AND id_document_deleted_at IS NULL`
-      )
-      .run(nowStr, row.id);
+    await withTenantTransaction(row.business_id, async (tx) => {
+      await tx
+        .prepare(
+          `UPDATE guest_registrations
+           SET id_number_encrypted = '',
+               id_document_storage_path = '',
+               id_document_deleted_at = ?,
+               id_purge_last_error = '',
+               updated_at = datetime('now')
+           WHERE id = ? AND business_id = ? AND id_document_deleted_at IS NULL`
+        )
+        .run(nowStr, row.id, row.business_id);
 
-    await recordAuditLog(db, {
-      businessId: row.business_id,
-      actorUserId: null,
-      actorName: 'Retention Scheduler',
-      action: 'guest_id_retention_purged',
-      entityType: 'guest_registration',
-      entityId: row.id,
-      newValue: { purgedAt: nowStr, preservedFinancials: true },
+      await recordAuditLog(tx, {
+        businessId: row.business_id,
+        actorUserId: null,
+        actorName: 'Retention Scheduler',
+        action: 'guest_id_retention_purged',
+        entityType: 'guest_registration',
+        entityId: row.id,
+        newValue: { purgedAt: nowStr, preservedFinancials: true },
+      });
     });
     purgedCount += 1;
   }

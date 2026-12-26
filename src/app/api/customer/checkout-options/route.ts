@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
+import { withTenantTransaction } from '@/lib/db/client';
 import { getPublicCheckoutPaymentConfig } from '@/lib/payments/business-config';
 import { handleApiError } from '@/lib/utils/format';
 
@@ -10,8 +10,7 @@ export async function GET(req: NextRequest) {
     if (!businessId) {
       return NextResponse.json({ error: 'businessId is required' }, { status: 400 });
     }
-    const db = await getDb();
-    const config = await getPublicCheckoutPaymentConfig(db, businessId);
+    const config = await withTenantTransaction(businessId, (tx) => getPublicCheckoutPaymentConfig(tx, businessId));
     return NextResponse.json(config);
   } catch (err) {
     return handleApiError(err);

@@ -20,61 +20,61 @@ export async function GET(req: NextRequest) {
     const db = await getDb();
     const session = await requireCeoSession(rawSession, db);
 
-    const business = await db
-      .prepare(
-        `SELECT b.*, bp.logo_url, bp.cover_url, bp.brand_primary_color, bp.brand_accent_color,
-                u.email AS owner_email, u.full_name AS owner_name
-         FROM businesses b
-         LEFT JOIN business_profiles bp ON bp.business_id = b.id
-         LEFT JOIN users u ON u.id = b.owner_user_id
-         WHERE b.id = ?`
-      )
-      .get(session.businessId);
+    const overviewPayload = await withTenantTransaction(session.businessId, async (tx) => {
+      const business = await tx
+        .prepare(
+          `SELECT b.*, bp.logo_url, bp.cover_url, bp.brand_primary_color, bp.brand_accent_color,
+                  u.email AS owner_email, u.full_name AS owner_name
+           FROM businesses b
+           LEFT JOIN business_profiles bp ON bp.business_id = b.id
+           LEFT JOIN users u ON u.id = b.owner_user_id
+           WHERE b.id = ?`
+        )
+        .get(session.businessId);
 
-    const [
-      workforceSummary,
-      subscriptionSummary,
-      branchesData,
-      departments,
-      metrics,
-      alerts,
-      pendingApprovalsRow,
-      pendingMaintenanceRow,
-      recentAuditLogs,
-      workforceActivity,
-      workforceNotifications,
-      pendingTransfer,
-    ] = await Promise.all([
-      getBusinessWorkforceSummary(db, session.businessId),
-      getBusinessSubscriptionSummary(db, session.businessId),
-      listBranchesWithSummary(db, session),
-      db
-        .prepare(
-          `SELECT d.*, br.name AS branch_name,
-                  (SELECT COUNT(*) FROM employees e
-                   JOIN businesses bx ON bx.id = e.business_id
-                   LEFT JOIN users ux ON ux.id = e.user_id
-                   WHERE e.department_id = d.id AND e.status = 'active'
-                     AND NOT (bx.owner_user_id IS NOT NULL AND e.user_id = bx.owner_user_id AND e.role = 'ceo' AND COALESCE(ux.portal_type, '') = 'ceo')
-                  ) AS staff_count
-           FROM departments d
-           JOIN branches br ON br.id = d.branch_id
-           WHERE d.business_id = ?
-           ORDER BY br.name ASC, d.name ASC`
-        )
-        .all(session.businessId),
-      computeExecutiveMetrics(db, session.businessId),
-      db
-        .prepare(
-          `SELECT * FROM loss_prevention_alerts
-           WHERE business_id = ? AND investigation_status IN ('open', 'investigating')
-           ORDER BY created_at DESC LIMIT 20`
-        )
-        .all(session.businessId),
-      db
-        .prepare(`SELECT COUNT(*) AS cnt FROM approval_requests WHERE business_id = ? AND status = 'pending'`)
-        .get(session.businessId) as Promise<{ cnt: number } | undefined>,
-      withTenantTransaction(session.businessId, (tx) =>
+      const [
+        workforceSummary,
+        subscriptionSummary,
+        branchesData,
+        departments,
+        metrics,
+        alerts,
+        pendingApprovalsRow,
+        pendingMaintenanceRow,
+        recentAuditLogs,
+        workforceActivity,
+        workforceNotifications,
+        pendingTransfer,
+      ] = await Promise.all([
+        getBusinessWorkforceSummary(tx, session.businessId),
+        getBusinessSubscriptionSummary(tx, session.businessId),
+        listBranchesWithSummary(tx, session),
+        tx
+          .prepare(
+            `SELECT d.*, br.name AS branch_name,
+                    (SELECT COUNT(*) FROM employees e
+                     JOIN businesses bx ON bx.id = e.business_id
+                     LEFT JOIN users ux ON ux.id = e.user_id
+                     WHERE e.department_id = d.id AND e.status = 'active'
+                       AND NOT (bx.owner_user_id IS NOT NULL AND e.user_id = bx.owner_user_id AND e.role = 'ceo' AND COALESCE(ux.portal_type, '') = 'ceo')
+                    ) AS staff_count
+             FROM departments d
+             JOIN branches br ON br.id = d.branch_id
+             WHERE d.business_id = ?
+             ORDER BY br.name ASC, d.name ASC`
+          )
+          .all(session.businessId),
+        computeExecutiveMetrics(tx, session.businessId),
+        tx
+          .prepare(
+            `SELECT * FROM loss_prevention_alerts
+             WHERE business_id = ? AND investigation_status IN ('open', 'investigating')
+             ORDER BY created_at DESC LIMIT 20`
+          )
+          .all(session.businessId),
+        tx
+          .prepare(`SELECT COUNT(*) AS cnt FROM approval_requests WHERE business_id = ? AND status = 'pending'`)
+          .get(session.businessId) as Promise<{ cnt: number } | undefined>,
         tx
           .prepare(
             `SELECT COUNT(*) AS total_pending,
@@ -83,14 +83,10 @@ export async function GET(req: NextRequest) {
              WHERE business_id = ?
                AND approval_status IN ('pending_ceo_approval', 'info_requested', 'budget_revision_requested')`
           )
-          .get(session.businessId)
-      ) as Promise<{ total_pending: number; critical_pending: number } | undefined>,
-      withTenantTransaction(session.businessId, (tx) =>
+          .get(session.businessId) as Promise<{ total_pending: number; critical_pending: number } | undefined>,
         tx
           .prepare(`SELECT * FROM audit_logs WHERE business_id = ? ORDER BY created_at DESC LIMIT 25`)
-          .all(session.businessId)
-      ),
-      withTenantTransaction(session.businessId, (tx) =>
+          .all(session.businessId),
         tx
           .prepare(
             `SELECT a.*, br.name AS branch_name
@@ -103,9 +99,7 @@ export async function GET(req: NextRequest) {
              ORDER BY a.created_at DESC
              LIMIT 30`
           )
-          .all(session.businessId)
-      ),
-      withTenantTransaction(session.businessId, (tx) =>
+          .all(session.businessId),
         tx
           .prepare(
             `SELECT id, category, title, message, link_url, is_read, created_at
@@ -114,9 +108,7 @@ export async function GET(req: NextRequest) {
              ORDER BY created_at DESC
              LIMIT 20`
           )
-          .all(session.businessId, session.userId)
-      ),
-      withTenantTransaction(session.businessId, (tx) =>
+          .all(session.businessId, session.userId),
         tx
           .prepare(
             `SELECT ot.id, ot.from_user_id, ot.to_user_id, ot.to_employee_id, ot.status, ot.reason,
@@ -126,27 +118,29 @@ export async function GET(req: NextRequest) {
              WHERE ot.business_id = ? AND ot.status = 'pending_acceptance'
              ORDER BY ot.created_at DESC LIMIT 1`
           )
-          .get(session.businessId)
-      ),
-    ]);
+          .get(session.businessId),
+      ]);
 
-    return NextResponse.json({
-      business,
-      workforceSummary,
-      subscriptionSummary,
-      branches: branchesData.branches,
-      branchOverview: branchesData.overview,
-      departments,
-      metrics,
-      alerts: alerts.slice(0, 15),
-      pendingApprovalsCount: Number(pendingApprovalsRow?.cnt || 0),
-      pendingMaintenanceCount: Number(pendingMaintenanceRow?.total_pending || 0),
-      criticalMaintenanceCount: Number(pendingMaintenanceRow?.critical_pending || 0),
-      recentAuditLogs,
-      workforceActivity,
-      workforceNotifications,
-      pendingOwnershipTransfer: pendingTransfer || null,
+      return {
+        business,
+        workforceSummary,
+        subscriptionSummary,
+        branches: branchesData.branches,
+        branchOverview: branchesData.overview,
+        departments,
+        metrics,
+        alerts: alerts.slice(0, 15),
+        pendingApprovalsCount: Number(pendingApprovalsRow?.cnt || 0),
+        pendingMaintenanceCount: Number(pendingMaintenanceRow?.total_pending || 0),
+        criticalMaintenanceCount: Number(pendingMaintenanceRow?.critical_pending || 0),
+        recentAuditLogs,
+        workforceActivity,
+        workforceNotifications,
+        pendingOwnershipTransfer: pendingTransfer || null,
+      };
     });
+
+    return NextResponse.json(overviewPayload);
   } catch (err) {
     return handleApiError(err);
   }

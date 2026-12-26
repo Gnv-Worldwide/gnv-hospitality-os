@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
+import { getDb, withPlatformAdminTransaction, withTenantTransaction } from '@/lib/db/client';
 import { assertSameBusinessOrAlert, requireSession } from '@/lib/auth/session';
+import { recordSystemAuthAuditLogRpc } from '@/lib/auth/pg-auth-rpc';
 import { recordAuditLog } from '@/lib/domain/audit';
 import {
   isValidSafeFilename,
@@ -52,15 +53,28 @@ export async function GET(
         return NextResponse.json({ error: 'Private file not found' }, { status: 404 });
       }
 
-      const db = await getDb();
-      await recordAuditLog(db, {
+      const auditPayload = {
         businessId: session.businessId,
         actorUserId: session.userId,
         actorName: session.fullName,
         action: 'private_file_downloaded',
         entityType: 'media_upload',
         entityId: filename,
-      });
+      };
+      if (session.businessId) {
+        await withTenantTransaction(session.businessId, (tx) => recordAuditLog(tx, auditPayload));
+      } else if (session.portalType === 'platform_admin') {
+        await withPlatformAdminTransaction(session.userId, (tx) => recordAuditLog(tx, auditPayload));
+      } else {
+        const db = await getDb();
+        await recordSystemAuthAuditLogRpc(db, {
+          actorUserId: session.userId,
+          actorName: session.fullName,
+          action: 'private_file_downloaded',
+          entityType: 'media_upload',
+          entityId: filename,
+        });
+      }
 
       return new NextResponse(new Uint8Array(fileObj.bytes), {
         status: 200,

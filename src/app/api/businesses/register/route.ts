@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, newId, nowIso, withTransaction } from '@/lib/db/client';
+import { getDb, newId, nowIso, withPlatformAdminTransaction, withTransaction } from '@/lib/db/client';
+import { lookupLoginUserByEmailRpc, lookupOnboardingRegistrationReceiptRpc } from '@/lib/auth/pg-auth-rpc';
 import {
   hashPasswordAsync,
   MAX_NEW_PASSWORD_LENGTH,
@@ -108,11 +109,7 @@ export async function POST(req: NextRequest) {
     const db = await getDb();
 
     // Check existing founder recovery rate limits before verifying existing unverified account password
-    const preExistingUser = (await db
-      .prepare(`SELECT id, email_verified, portal_type, password_hash FROM users WHERE LOWER(email) = ? LIMIT 1`)
-      .get(ownerEmail)) as
-      | { id: string; email_verified: number; portal_type: string; password_hash: string }
-      | undefined;
+    const preExistingUser = await lookupLoginUserByEmailRpc(db, ownerEmail);
 
     let recoveryPasswordVerified = false;
     if (!preExistingUser) {
@@ -190,13 +187,7 @@ export async function POST(req: NextRequest) {
 
     // Idempotent replay protection if client retries after network hiccup/timeout
     if (idempotencyKey) {
-      const priorReceipt = (await db
-        .prepare(
-          `SELECT response_json FROM sync_receipts
-           WHERE client_tx_id = ? AND entity_type = 'business_registration'
-           LIMIT 1`
-        )
-        .get(idempotencyKey)) as { response_json: string } | undefined;
+      const priorReceipt = await lookupOnboardingRegistrationReceiptRpc(db, idempotencyKey);
       if (priorReceipt?.response_json) {
         const cachedPayload = JSON.parse(priorReceipt.response_json) as Record<string, unknown>;
         return NextResponse.json({ ...cachedPayload, idempotentReplay: true }, { status: 201 });
@@ -231,7 +222,7 @@ export async function POST(req: NextRequest) {
     }
 
     // All critical database records commit in ONE atomic transaction (zero partial state on failure)
-    const txOutcome = await withTransaction(async (tx) => {
+    const runOnboardingTx = async (tx: Awaited<ReturnType<typeof getDb>>) => {
       if (idempotencyKey) {
         const replay = (await tx
           .prepare(
@@ -576,7 +567,12 @@ export async function POST(req: NextRequest) {
         otpRecord,
         slug,
       };
-    });
+    };
+
+    const txOutcome =
+      db.dialect === 'postgres'
+        ? await withPlatformAdminTransaction('gnv_business_onboarding', runOnboardingTx)
+        : await withTransaction(runOnboardingTx);
 
     if (txOutcome.replayPayload) {
       return NextResponse.json({ ...txOutcome.replayPayload, idempotentReplay: true }, { status: 201 });

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -20,8 +21,26 @@ export interface DbStatement {
 
 export interface DbClient {
   readonly dialect: 'postgres' | 'sqlite';
+  readonly rlsContext?: 'tenant' | 'platform' | 'customer' | 'rider';
   prepare(sql: string): DbStatement;
   exec(sql: string): Promise<void>;
+}
+
+export interface PgRuntimeRoleDiagnostic {
+  dialect: 'postgres' | 'sqlite';
+  roleName: string;
+  currentUser: string;
+  sessionUser: string;
+  isSuperuser: boolean;
+  hasBypassRls: boolean;
+  canCreateDb: boolean;
+  canCreateRole: boolean;
+  inheritEnabled: boolean;
+  memberOfRlsRole: boolean;
+  expectedRole: 'hos_app_pool';
+  restrictedRuntimeCompliant: boolean;
+  enforcementMode: 'strict_enforced' | 'advisory';
+  reasons: string[];
 }
 
 let envLoaded = false;
@@ -138,7 +157,11 @@ function isTransientPoolQueryError(err: unknown): boolean {
   );
 }
 
-function createPgClient(queryable: Pool | PoolClient, allowReadRetry = false): DbClient {
+function createPgClient(
+  queryable: Pool | PoolClient,
+  allowReadRetry = false,
+  rlsContext?: 'tenant' | 'platform' | 'customer' | 'rider'
+): DbClient {
   const runRead = async (pgSql: string, params: unknown[]) => {
     try {
       return await queryable.query(pgSql, params);
@@ -153,6 +176,7 @@ function createPgClient(queryable: Pool | PoolClient, allowReadRetry = false): D
 
   return {
     dialect: 'postgres',
+    rlsContext,
     prepare(sql: string): DbStatement {
       const pgSql = translateSqlForPg(sql);
       return {
@@ -1490,10 +1514,26 @@ function isPgConcurrentDdlError(err: unknown): boolean {
   );
 }
 
+export interface ExtendedSchemaReadinessDiagnostic {
+  valid: boolean;
+  reasons: string[];
+  failedChecks: string[];
+  checkedSummary: {
+    tablesChecked: number;
+    columnsChecked: number;
+    functionsChecked: number;
+    forceRlsChecked: number;
+    policiesChecked: number;
+    rolesChecked: number;
+  };
+}
+
 export interface PgReadinessEvaluation {
   ready: boolean;
+  ready019: boolean;
   need018: boolean;
   need019: boolean;
+  reasons: string[];
   row: {
     table_cnt: number;
     col_cnt: number;
@@ -1514,9 +1554,490 @@ export interface PgReadinessEvaluation {
     rls_018_grants_cnt: number;
   } | undefined;
   strictRlsDiag?: TrialClaimsRlsDiagnostic;
+  extendedSchemaDiag?: ExtendedSchemaReadinessDiagnostic;
 }
 
-export async function evaluatePgReadiness(queryable: PgQueryable): Promise<PgReadinessEvaluation> {
+const REQUIRED_TABLES_020_TO_029: ReadonlyArray<{ migration: string; table: string }> = [
+  { migration: '022', table: 'employee_invitations' },
+  { migration: '022', table: 'ownership_transfers' },
+  { migration: '022', table: 'security_logs' },
+  { migration: '024', table: 'maintenance_requests' },
+  { migration: '024', table: 'maintenance_attachments' },
+  { migration: '024', table: 'maintenance_expenses' },
+  { migration: '024', table: 'maintenance_events' },
+  { migration: '025', table: 'platform_roles' },
+  { migration: '025', table: 'platform_staff_profiles' },
+  { migration: '025', table: 'platform_mfa_credentials' },
+  { migration: '025', table: 'platform_staff_invitations' },
+  { migration: '025', table: 'platform_staff_team_transfers' },
+  { migration: '025', table: 'business_restrictions' },
+  { migration: '025', table: 'support_ticket_escalations' },
+  { migration: '025', table: 'support_ticket_internal_notes' },
+  { migration: '025', table: 'support_ticket_attachments' },
+  { migration: '025', table: 'business_risk_assessments' },
+  { migration: '025', table: 'business_compliance_cases' },
+  { migration: '025', table: 'support_access_grants' },
+  { migration: '025', table: 'business_deletion_requests' },
+  { migration: '026', table: 'support_ticket_events' },
+  { migration: '026', table: 'support_sla_policies' },
+  { migration: '027', table: 'business_verification_documents' },
+  { migration: '027', table: 'business_verification_history' },
+  { migration: '027', table: 'subscription_refund_requests' },
+  { migration: '027', table: 'gnv_reconciliation_records' },
+  { migration: '027', table: 'platform_health_snapshots' },
+  { migration: '027', table: 'platform_incidents' },
+  { migration: '027', table: 'platform_incident_events' },
+  { migration: '027', table: 'platform_alerts' },
+];
+
+const REQUIRED_COLUMNS_020_TO_029: ReadonlyArray<{ migration: string; table: string; column: string }> = [
+  { migration: '020', table: 'businesses', column: 'owner_user_id' },
+  { migration: '020', table: 'branches', column: 'status' },
+  { migration: '020', table: 'departments', column: 'status' },
+  { migration: '021', table: 'branches', column: 'manager_user_id' },
+  { migration: '021', table: 'branches', column: 'settings_json' },
+  { migration: '023', table: 'users', column: 'must_change_password' },
+  { migration: '023', table: 'employees', column: 'created_by_user_id' },
+  { migration: '023', table: 'employees', column: 'activated_at' },
+  { migration: '025', table: 'sessions', column: 'last_active_at' },
+  { migration: '025', table: 'sessions', column: 'absolute_expires_at' },
+  { migration: '025', table: 'sessions', column: 'mfa_verified_at' },
+  { migration: '025', table: 'sessions', column: 'portal_scope' },
+  { migration: '025', table: 'businesses', column: 'admin_status_locked' },
+  { migration: '025', table: 'support_tickets', column: 'current_tier' },
+  { migration: '025', table: 'support_tickets', column: 'team_super_admin_id' },
+  { migration: '026', table: 'support_tickets', column: 'severity' },
+  { migration: '026', table: 'support_tickets', column: 'target_role_slug' },
+  { migration: '026', table: 'support_tickets', column: 'sla_response_due_at' },
+  { migration: '026', table: 'support_tickets', column: 'client_tx_id' },
+  { migration: '026', table: 'support_ticket_attachments', column: 'storage_provider' },
+  { migration: '027', table: 'businesses', column: 'verification_submitted_at' },
+  { migration: '027', table: 'subscription_plans', column: 'billing_interval' },
+  { migration: '027', table: 'subscription_plans', column: 'upgrade_policy' },
+  { migration: '027', table: 'licences', column: 'revoked_at' },
+  { migration: '027', table: 'platform_subscription_ledger', column: 'reconciliation_status' },
+];
+
+const REQUIRED_FUNCTIONS_020_TO_029: ReadonlyArray<{
+  migration: string;
+  name: string;
+  argTypes: string;
+  secDef: boolean;
+  grantHosAppPool?: boolean;
+  grantRlsRole?: boolean;
+}> = [
+  { migration: '020', name: 'prevent_audit_log_mutation', argTypes: '', secDef: false },
+  { migration: '026', name: 'prevent_support_ticket_event_mutation', argTypes: '', secDef: false },
+  { migration: '027', name: 'prevent_biz_verification_history_mutation', argTypes: '', secDef: false },
+  { migration: '027', name: 'prevent_platform_ledger_delete', argTypes: '', secDef: false },
+  {
+    migration: '028',
+    name: 'lookup_employee_invitation_by_token_hash',
+    argTypes: 'text',
+    secDef: true,
+    grantHosAppPool: true,
+    grantRlsRole: true,
+  },
+  {
+    migration: '029',
+    name: 'rls_rider_owns_order_delivery',
+    argTypes: 'text',
+    secDef: true,
+    grantRlsRole: true,
+  },
+  { migration: '029', name: 'auth_check_email_exists', argTypes: 'text', secDef: true, grantHosAppPool: true },
+  {
+    migration: '029',
+    name: 'auth_lookup_login_user_by_email',
+    argTypes: 'text',
+    secDef: true,
+    grantHosAppPool: true,
+  },
+  { migration: '029', name: 'auth_lookup_user_for_otp', argTypes: 'text', secDef: true, grantHosAppPool: true },
+  {
+    migration: '029',
+    name: 'auth_issue_email_otp',
+    argTypes: 'text, text, text, text, text, integer, timestamp with time zone, integer, boolean',
+    secDef: true,
+    grantHosAppPool: true,
+  },
+  {
+    migration: '029',
+    name: 'auth_get_active_email_otp',
+    argTypes: 'text, text',
+    secDef: true,
+    grantHosAppPool: true,
+  },
+  {
+    migration: '029',
+    name: 'auth_consume_or_increment_otp',
+    argTypes: 'text, text',
+    secDef: true,
+    grantHosAppPool: true,
+  },
+  {
+    migration: '029',
+    name: 'auth_resolve_session_by_token_hash',
+    argTypes: 'text',
+    secDef: true,
+    grantHosAppPool: true,
+  },
+  { migration: '029', name: 'auth_get_user_session_ttl_meta', argTypes: 'text', secDef: true, grantHosAppPool: true },
+  {
+    migration: '029',
+    name: 'auth_create_user_session',
+    argTypes: 'text, text, text, text, text, text, text, timestamp with time zone, timestamp with time zone, timestamp with time zone, timestamp with time zone, text',
+    secDef: true,
+    grantHosAppPool: true,
+  },
+  {
+    migration: '029',
+    name: 'auth_touch_or_revoke_session',
+    argTypes: 'text, text, text, timestamp with time zone, timestamp with time zone',
+    secDef: true,
+    grantHosAppPool: true,
+  },
+  { migration: '029', name: 'auth_get_user_password_state', argTypes: 'text', secDef: true, grantHosAppPool: true },
+  {
+    migration: '029',
+    name: 'auth_update_user_password',
+    argTypes: 'text, text, boolean, boolean',
+    secDef: true,
+    grantHosAppPool: true,
+  },
+  { migration: '029', name: 'auth_mark_user_email_verified', argTypes: 'text', secDef: true, grantHosAppPool: true },
+  {
+    migration: '029',
+    name: 'auth_register_customer_account',
+    argTypes: 'text, text, text, text, text, text, text, integer',
+    secDef: true,
+    grantHosAppPool: true,
+  },
+  { migration: '029', name: 'auth_lookup_platform_mfa_user', argTypes: 'text', secDef: true, grantHosAppPool: true },
+  {
+    migration: '029',
+    name: 'auth_record_system_audit_log',
+    argTypes: 'text, text, text, text, text, text, text, text, text, text, text, text',
+    secDef: true,
+    grantHosAppPool: true,
+  },
+  {
+    migration: '029',
+    name: 'auth_record_system_email_delivery_log',
+    argTypes: 'text, text, text, text, text, text, text, text, text, text, text, text, timestamp with time zone, timestamp with time zone',
+    secDef: true,
+    grantHosAppPool: true,
+  },
+  {
+    migration: '029',
+    name: 'onboarding_lookup_registration_receipt',
+    argTypes: 'text',
+    secDef: true,
+    grantHosAppPool: true,
+  },
+  { migration: '029', name: 'public_get_platform_qr_domain', argTypes: '', secDef: true, grantHosAppPool: true },
+  {
+    migration: '029',
+    name: 'public_lookup_email_contact_by_token',
+    argTypes: 'text',
+    secDef: true,
+    grantHosAppPool: true,
+  },
+  {
+    migration: '029',
+    name: 'public_update_email_preference_by_token',
+    argTypes: 'text, integer, integer',
+    secDef: true,
+    grantHosAppPool: true,
+  },
+  { migration: '029', name: 'public_resolve_qr_target', argTypes: 'text', secDef: true, grantHosAppPool: true },
+];
+
+const REQUIRED_FORCE_RLS_TABLES_024_TO_029: ReadonlyArray<{ migration: string; table: string }> = [
+  { migration: '024', table: 'maintenance_requests' },
+  { migration: '024', table: 'maintenance_attachments' },
+  { migration: '024', table: 'maintenance_expenses' },
+  { migration: '024', table: 'maintenance_events' },
+  { migration: '025', table: 'platform_roles' },
+  { migration: '025', table: 'platform_staff_profiles' },
+  { migration: '025', table: 'platform_mfa_credentials' },
+  { migration: '025', table: 'platform_staff_invitations' },
+  { migration: '025', table: 'platform_staff_team_transfers' },
+  { migration: '025', table: 'business_restrictions' },
+  { migration: '025', table: 'support_ticket_escalations' },
+  { migration: '025', table: 'support_ticket_internal_notes' },
+  { migration: '025', table: 'support_ticket_attachments' },
+  { migration: '025', table: 'business_risk_assessments' },
+  { migration: '025', table: 'business_compliance_cases' },
+  { migration: '025', table: 'support_access_grants' },
+  { migration: '025', table: 'business_deletion_requests' },
+  { migration: '026', table: 'support_ticket_events' },
+  { migration: '026', table: 'support_sla_policies' },
+  { migration: '026', table: 'subscription_notifications' },
+  { migration: '026', table: 'email_delivery_logs' },
+  { migration: '027', table: 'business_verification_documents' },
+  { migration: '027', table: 'business_verification_history' },
+  { migration: '027', table: 'subscription_refund_requests' },
+  { migration: '027', table: 'gnv_reconciliation_records' },
+  { migration: '027', table: 'platform_health_snapshots' },
+  { migration: '027', table: 'platform_incidents' },
+  { migration: '027', table: 'platform_incident_events' },
+  { migration: '027', table: 'platform_alerts' },
+  { migration: '028', table: 'audit_logs' },
+  { migration: '028', table: 'employee_invitations' },
+  { migration: '028', table: 'subscriptions' },
+  { migration: '029', table: 'users' },
+  { migration: '029', table: 'sessions' },
+  { migration: '029', table: 'email_otp_codes' },
+  { migration: '029', table: 'support_tickets' },
+  { migration: '029', table: 'support_ticket_messages' },
+  { migration: '029', table: 'business_email_contacts' },
+];
+
+const REQUIRED_POLICIES_025_TO_029: ReadonlyArray<{ migration: string; table: string; policy: string }> = [
+  { migration: '025', table: 'audit_logs', policy: 'tenant_isolation_audit_logs' },
+  { migration: '025', table: 'platform_roles', policy: 'platform_admin_only_platform_roles' },
+  { migration: '025', table: 'platform_staff_profiles', policy: 'platform_admin_only_platform_staff_profiles' },
+  { migration: '025', table: 'platform_mfa_credentials', policy: 'platform_admin_only_platform_mfa_credentials' },
+  { migration: '026', table: 'support_sla_policies', policy: 'sla_policies_read_all' },
+  { migration: '026', table: 'support_sla_policies', policy: 'sla_policies_admin_write' },
+  { migration: '026', table: 'email_delivery_logs', policy: 'tenant_isolation_email_delivery_logs' },
+  { migration: '026', table: 'subscription_notifications', policy: 'tenant_isolation_sub_notifications' },
+  { migration: '027', table: 'subscriptions', policy: 'tenant_isolation_subscriptions' },
+  { migration: '027', table: 'gnv_reconciliation_records', policy: 'platform_admin_only_gnv_reconciliation_records' },
+  { migration: '027', table: 'platform_subscription_ledger', policy: 'tenant_or_platform_platform_subscription_ledger' },
+  { migration: '029', table: 'subscription_plans', policy: 'hos_app_pool_read_subscription_plans' },
+  { migration: '029', table: 'businesses', policy: 'hos_app_pool_read_active_businesses' },
+  { migration: '029', table: 'businesses', policy: 'rls_enforced_businesses_access' },
+  { migration: '029', table: 'users', policy: 'users_rls_isolation' },
+  { migration: '029', table: 'sessions', policy: 'sessions_rls_isolation' },
+  { migration: '029', table: 'email_otp_codes', policy: 'email_otp_codes_rls_isolation' },
+  { migration: '029', table: 'deliveries', policy: 'customer_self_deliveries_select' },
+  { migration: '029', table: 'deliveries', policy: 'rider_assigned_deliveries' },
+  { migration: '029', table: 'orders', policy: 'rider_assigned_orders_select' },
+  { migration: '029', table: 'support_tickets', policy: 'tenant_isolation_support_tickets' },
+  { migration: '029', table: 'support_ticket_messages', policy: 'tenant_isolation_support_ticket_messages' },
+  { migration: '029', table: 'support_ticket_attachments', policy: 'tenant_or_platform_support_ticket_attachments' },
+  { migration: '029', table: 'support_ticket_events', policy: 'tenant_or_platform_support_ticket_events' },
+];
+
+export async function verifyProductionSchema020To029(
+  queryable: PgQueryable
+): Promise<ExtendedSchemaReadinessDiagnostic> {
+  const tableRes = await queryable.query(
+    `SELECT c.relname::text AS table_name, c.relrowsecurity AS rls_enabled, c.relforcerowsecurity AS force_rls
+     FROM pg_catalog.pg_class c
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')`
+  );
+  const colRes = await queryable.query(
+    `SELECT c.relname::text AS table_name, a.attname::text AS column_name
+     FROM pg_catalog.pg_attribute a
+     JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped`
+  );
+  const fnRes = await queryable.query(
+    `SELECT
+       p.proname::text AS function_name,
+       pg_catalog.oidvectortypes(p.proargtypes) AS arg_types,
+       p.prosecdef AS is_secdef,
+       CASE
+         WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'hos_app_pool')
+         THEN COALESCE(pg_catalog.has_function_privilege('hos_app_pool', p.oid, 'EXECUTE'), FALSE)
+         ELSE FALSE
+       END AS hos_app_pool_exec,
+       CASE
+         WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'hospitality_rls_enforced')
+         THEN COALESCE(pg_catalog.has_function_privilege('hospitality_rls_enforced', p.oid, 'EXECUTE'), FALSE)
+         ELSE FALSE
+       END AS rls_role_exec
+     FROM pg_catalog.pg_proc p
+     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = 'public'`
+  );
+  const polRes = await queryable.query(
+    `SELECT tablename::text AS table_name, policyname::text AS policy_name
+     FROM pg_catalog.pg_policies
+     WHERE schemaname = 'public'`
+  );
+  const roleRes = await queryable.query(
+    `SELECT
+       r.rolname::text AS role_name,
+       r.rolsuper AS is_superuser,
+       r.rolbypassrls AS has_bypass_rls,
+       r.rolinherit AS inherit_enabled,
+       r.rolcanlogin AS can_login,
+       CASE
+         WHEN r.rolname = 'hos_app_pool' AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'hospitality_rls_enforced')
+         THEN pg_catalog.pg_has_role('hos_app_pool', 'hospitality_rls_enforced', 'MEMBER')
+         ELSE FALSE
+       END AS has_rls_member,
+       CASE
+         WHEN r.rolname = 'hos_app_pool' AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'hospitality_rls_enforced')
+         THEN pg_catalog.pg_has_role('hos_app_pool', 'hospitality_rls_enforced', 'USAGE')
+         ELSE FALSE
+       END AS has_rls_ambient_usage
+     FROM pg_catalog.pg_roles r
+     WHERE r.rolname IN ('hos_app_pool', 'hospitality_rls_enforced')`
+  );
+
+  const tableMap = new Map<string, { rlsEnabled: boolean; forceRls: boolean }>();
+  for (const r of tableRes.rows) {
+    tableMap.set(String(r.table_name), {
+      rlsEnabled: Boolean(r.rls_enabled),
+      forceRls: Boolean(r.force_rls),
+    });
+  }
+
+  const colSet = new Set<string>(colRes.rows.map((r) => `${String(r.table_name)}.${String(r.column_name)}`));
+
+  const fnMap = new Map<
+    string,
+    { isSecDef: boolean; hosAppPoolExec: boolean; rlsRoleExec: boolean }
+  >();
+  for (const r of fnRes.rows) {
+    const sig = `${String(r.function_name)}(${String(r.arg_types || '')})`;
+    fnMap.set(sig, {
+      isSecDef: Boolean(r.is_secdef),
+      hosAppPoolExec: Boolean(r.hos_app_pool_exec),
+      rlsRoleExec: Boolean(r.rls_role_exec),
+    });
+  }
+
+  const polSet = new Set<string>(polRes.rows.map((r) => `${String(r.table_name)}.${String(r.policy_name)}`));
+
+  const roleMap = new Map<
+    string,
+    {
+      isSuperuser: boolean;
+      hasBypassRls: boolean;
+      inheritEnabled: boolean;
+      canLogin: boolean;
+      hasRlsMember: boolean;
+      hasRlsAmbientUsage: boolean;
+    }
+  >();
+  for (const r of roleRes.rows) {
+    roleMap.set(String(r.role_name), {
+      isSuperuser: Boolean(r.is_superuser),
+      hasBypassRls: Boolean(r.has_bypass_rls),
+      inheritEnabled: Boolean(r.inherit_enabled),
+      canLogin: Boolean(r.can_login),
+      hasRlsMember: Boolean(r.has_rls_member),
+      hasRlsAmbientUsage: Boolean(r.has_rls_ambient_usage),
+    });
+  }
+
+  const reasons: string[] = [];
+  const failedChecks: string[] = [];
+
+  for (const reqTbl of REQUIRED_TABLES_020_TO_029) {
+    if (!tableMap.has(reqTbl.table)) {
+      failedChecks.push(`table:${reqTbl.migration}:${reqTbl.table}`);
+      reasons.push(`Missing required table public.${reqTbl.table} (Migration ${reqTbl.migration}).`);
+    }
+  }
+
+  for (const reqCol of REQUIRED_COLUMNS_020_TO_029) {
+    if (!colSet.has(`${reqCol.table}.${reqCol.column}`)) {
+      failedChecks.push(`column:${reqCol.migration}:${reqCol.table}.${reqCol.column}`);
+      reasons.push(
+        `Missing required column public.${reqCol.table}.${reqCol.column} (Migration ${reqCol.migration}).`
+      );
+    }
+  }
+
+  for (const reqFn of REQUIRED_FUNCTIONS_020_TO_029) {
+    const sig = `${reqFn.name}(${reqFn.argTypes})`;
+    const found = fnMap.get(sig);
+    if (!found) {
+      failedChecks.push(`function:${reqFn.migration}:${sig}`);
+      reasons.push(`Missing required function public.${sig} (Migration ${reqFn.migration}).`);
+      continue;
+    }
+    if (reqFn.secDef && !found.isSecDef) {
+      failedChecks.push(`function_secdef:${reqFn.migration}:${reqFn.name}`);
+      reasons.push(`Function public.${reqFn.name} must be SECURITY DEFINER (Migration ${reqFn.migration}).`);
+    }
+    if (reqFn.grantHosAppPool && !found.hosAppPoolExec) {
+      failedChecks.push(`function_grant_hos_app_pool:${reqFn.migration}:${reqFn.name}`);
+      reasons.push(`Role hos_app_pool lacks EXECUTE grant on public.${reqFn.name} (Migration ${reqFn.migration}).`);
+    }
+    if (reqFn.grantRlsRole && !found.rlsRoleExec) {
+      failedChecks.push(`function_grant_rls_role:${reqFn.migration}:${reqFn.name}`);
+      reasons.push(
+        `Role hospitality_rls_enforced lacks EXECUTE grant on public.${reqFn.name} (Migration ${reqFn.migration}).`
+      );
+    }
+  }
+
+  for (const reqForce of REQUIRED_FORCE_RLS_TABLES_024_TO_029) {
+    const meta = tableMap.get(reqForce.table);
+    if (!meta) continue; // Missing table already recorded above
+    if (!meta.rlsEnabled || !meta.forceRls) {
+      failedChecks.push(`force_rls:${reqForce.migration}:${reqForce.table}`);
+      reasons.push(
+        `Table public.${reqForce.table} is missing ENABLE/FORCE ROW LEVEL SECURITY (Migration ${reqForce.migration}).`
+      );
+    }
+  }
+
+  for (const reqPol of REQUIRED_POLICIES_025_TO_029) {
+    if (!polSet.has(`${reqPol.table}.${reqPol.policy}`)) {
+      failedChecks.push(`policy:${reqPol.migration}:${reqPol.table}.${reqPol.policy}`);
+      reasons.push(
+        `Missing required security policy ${reqPol.policy} on public.${reqPol.table} (Migration ${reqPol.migration}).`
+      );
+    }
+  }
+
+  const rlsRole = roleMap.get('hospitality_rls_enforced');
+  if (!rlsRole) {
+    failedChecks.push('role:008:hospitality_rls_enforced');
+    reasons.push('Missing required role hospitality_rls_enforced.');
+  } else if (rlsRole.isSuperuser || rlsRole.hasBypassRls || rlsRole.canLogin) {
+    failedChecks.push('role_attrs:008:hospitality_rls_enforced');
+    reasons.push('Role hospitality_rls_enforced must be NOLOGIN NOSUPERUSER NOBYPASSRLS.');
+  }
+
+  const appPoolRole = roleMap.get('hos_app_pool');
+  if (!appPoolRole) {
+    failedChecks.push('role:029:hos_app_pool');
+    reasons.push('Missing required runtime role hos_app_pool (Migration 029).');
+  } else {
+    if (appPoolRole.isSuperuser || appPoolRole.hasBypassRls || appPoolRole.inheritEnabled) {
+      failedChecks.push('role_attrs:029:hos_app_pool');
+      reasons.push('Runtime role hos_app_pool must have NOSUPERUSER NOBYPASSRLS NOINHERIT.');
+    }
+    if (!appPoolRole.hasRlsMember || appPoolRole.hasRlsAmbientUsage) {
+      failedChecks.push('role_membership:029:hos_app_pool_to_hospitality_rls_enforced');
+      reasons.push(
+        'Runtime role hos_app_pool must be a NOINHERIT member of hospitality_rls_enforced (MEMBER=true, USAGE=false).'
+      );
+    }
+  }
+
+  return {
+    valid: reasons.length === 0,
+    reasons,
+    failedChecks,
+    checkedSummary: {
+      tablesChecked: REQUIRED_TABLES_020_TO_029.length,
+      columnsChecked: REQUIRED_COLUMNS_020_TO_029.length,
+      functionsChecked: REQUIRED_FUNCTIONS_020_TO_029.length,
+      forceRlsChecked: REQUIRED_FORCE_RLS_TABLES_024_TO_029.length,
+      policiesChecked: REQUIRED_POLICIES_025_TO_029.length,
+      rolesChecked: 2,
+    },
+  };
+}
+
+export async function evaluatePgReadiness(
+  queryable: PgQueryable,
+  options?: { scope?: '019' | '029' }
+): Promise<PgReadinessEvaluation> {
+  const scope = options?.scope ?? '029';
   // Single batched metadata round-trip instead of sequential cold-start queries
   const meta = await queryable.query(
     `SELECT
@@ -1566,19 +2087,39 @@ export async function evaluatePgReadiness(queryable: PgQueryable): Promise<PgRea
 
   if (baseReady && !need018 && !need019) {
     const strictRlsDiag = await verifyTrialClaimsStrictRls(queryable);
+    const ready019 = strictRlsDiag.valid;
+    if (scope === '019') {
+      return {
+        ready: ready019,
+        ready019,
+        need018: !strictRlsDiag.valid,
+        need019: !strictRlsDiag.valid,
+        reasons: strictRlsDiag.reasons,
+        row,
+        strictRlsDiag,
+      };
+    }
+
+    const extendedSchemaDiag = await verifyProductionSchema020To029(queryable);
+    const combinedReasons = [...strictRlsDiag.reasons, ...extendedSchemaDiag.reasons];
     return {
-      ready: strictRlsDiag.valid,
+      ready: ready019 && extendedSchemaDiag.valid,
+      ready019,
       need018: !strictRlsDiag.valid,
       need019: !strictRlsDiag.valid,
+      reasons: combinedReasons,
       row,
       strictRlsDiag,
+      extendedSchemaDiag,
     };
   }
 
   return {
     ready: false,
+    ready019: false,
     need018,
     need019,
+    reasons: ['Baseline migrations 001-019 are incomplete.'],
     row,
   };
 }
@@ -1601,8 +2142,8 @@ export async function applyPgReadinessMigrations(
     }
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      const currentReadiness = await evaluatePgReadiness(ddlClient);
-      if (currentReadiness.ready) {
+      const currentReadiness = await evaluatePgReadiness(ddlClient, { scope: '019' });
+      if (currentReadiness.ready019) {
         return;
       }
       const row = currentReadiness.row;
@@ -1657,12 +2198,150 @@ export async function applyPgReadinessMigrations(
   }
 }
 
+export function isRestrictedPgRoleEnforced(): boolean {
+  return String(process.env.ENFORCE_RESTRICTED_DB_ROLE || '').trim().toLowerCase() === 'true';
+}
+
+export async function inspectPgRuntimeRole(queryable: PgQueryable): Promise<PgRuntimeRoleDiagnostic> {
+  const res = await queryable.query(
+    `SELECT
+       current_user::text AS current_user,
+       session_user::text AS session_user,
+       r.rolname::text AS role_name,
+       r.rolsuper AS is_superuser,
+       r.rolbypassrls AS has_bypass_rls,
+       r.rolcreatedb AS can_create_db,
+       r.rolcreaterole AS can_create_role,
+       r.rolinherit AS inherit_enabled,
+       pg_has_role(current_user, 'hospitality_rls_enforced', 'MEMBER') AS member_of_rls_role
+     FROM pg_roles r
+     WHERE r.rolname = current_user
+     LIMIT 1`
+  );
+  const row = res.rows[0] || {};
+  const roleName = String(row.role_name || row.current_user || '');
+  const currentUser = String(row.current_user || roleName);
+  const sessionUser = String(row.session_user || roleName);
+  const isSuperuser = Boolean(row.is_superuser);
+  const hasBypassRls = Boolean(row.has_bypass_rls);
+  const canCreateDb = Boolean(row.can_create_db);
+  const canCreateRole = Boolean(row.can_create_role);
+  const inheritEnabled = row.inherit_enabled !== false;
+  const memberOfRlsRole = Boolean(row.member_of_rls_role);
+
+  const reasons: string[] = [];
+  if (roleName !== 'hos_app_pool') {
+    reasons.push(`Expected runtime role hos_app_pool, connected as ${roleName || 'unknown'}.`);
+  }
+  if (roleName === 'postgres') {
+    reasons.push('Runtime pool is connected as privileged postgres role.');
+  }
+  if (isSuperuser) {
+    reasons.push('Runtime role has SUPERUSER privilege.');
+  }
+  if (hasBypassRls) {
+    reasons.push('Runtime role has BYPASSRLS privilege.');
+  }
+  if (canCreateDb || canCreateRole) {
+    reasons.push('Runtime role must have NOCREATEDB and NOCREATEROLE.');
+  }
+  if (inheritEnabled) {
+    reasons.push('Runtime role should have NOINHERIT so ambient pool queries stay constrained outside transactions.');
+  }
+  if (!memberOfRlsRole) {
+    reasons.push('Runtime role is not a member of hospitality_rls_enforced.');
+  }
+
+  return {
+    dialect: 'postgres',
+    roleName,
+    currentUser,
+    sessionUser,
+    isSuperuser,
+    hasBypassRls,
+    canCreateDb,
+    canCreateRole,
+    inheritEnabled,
+    memberOfRlsRole,
+    expectedRole: 'hos_app_pool',
+    restrictedRuntimeCompliant: reasons.length === 0,
+    enforcementMode: isRestrictedPgRoleEnforced() ? 'strict_enforced' : 'advisory',
+    reasons,
+  };
+}
+
+export async function getPgRuntimeRoleDiagnostic(): Promise<PgRuntimeRoleDiagnostic> {
+  if (useSqlite()) {
+    return {
+      dialect: 'sqlite',
+      roleName: 'sqlite_local',
+      currentUser: 'sqlite_local',
+      sessionUser: 'sqlite_local',
+      isSuperuser: false,
+      hasBypassRls: false,
+      canCreateDb: false,
+      canCreateRole: false,
+      inheritEnabled: false,
+      memberOfRlsRole: false,
+      expectedRole: 'hos_app_pool',
+      restrictedRuntimeCompliant: true,
+      enforcementMode: isRestrictedPgRoleEnforced() ? 'strict_enforced' : 'advisory',
+      reasons: [],
+    };
+  }
+  const pool = getPgPool();
+  return inspectPgRuntimeRole(pool);
+}
+
 async function ensurePgReady(pool: Pool): Promise<void> {
   if (!globalForDb.__hospitalityPgReady) {
     globalForDb.__hospitalityPgReady = (async () => {
       try {
-      const readiness = await evaluatePgReadiness(pool);
+      const roleDiag = await inspectPgRuntimeRole(pool);
+      if (!roleDiag.restrictedRuntimeCompliant) {
+        const summary = roleDiag.reasons.join(' ');
+        if (isRestrictedPgRoleEnforced()) {
+          throw new Error(`RESTRICTED_DB_ROLE_VIOLATION: ${summary}`);
+        }
+        console.warn(`[DB Security Advisory] ${summary}`);
+      }
+
+      let readiness: PgReadinessEvaluation;
+      if (roleDiag.roleName === 'hos_app_pool' && roleDiag.memberOfRlsRole) {
+        const metaClient = await acquirePgClient(pool);
+        let destroyMeta = false;
+        try {
+          await metaClient.query('BEGIN READ ONLY');
+          await metaClient.query('SET LOCAL ROLE hospitality_rls_enforced');
+          readiness = await evaluatePgReadiness(metaClient);
+          await metaClient.query('COMMIT');
+        } catch (err) {
+          if (isTransientPgConnectError(err)) destroyMeta = true;
+          await metaClient.query('ROLLBACK').catch(() => { destroyMeta = true; });
+          throw err;
+        } finally {
+          metaClient.release(destroyMeta);
+        }
+      } else {
+        readiness = await evaluatePgReadiness(pool);
+      }
+
       if (readiness.ready) {
+        return;
+      }
+
+      if (roleDiag.roleName === 'hos_app_pool' || isRestrictedPgRoleEnforced()) {
+        const preview = readiness.reasons.slice(0, 6).join(' ');
+        const extra = readiness.reasons.length > 6 ? ` (+${readiness.reasons.length - 6} more)` : '';
+        throw new Error(
+          `SCHEMA_READINESS_VIOLATION: Database schema readiness check failed (incomplete schema through Migration 029): ${preview}${extra} Run DBA migrations via DIRECT_URL before starting runtime.`
+        );
+      }
+
+      if (readiness.ready019 && readiness.extendedSchemaDiag && !readiness.extendedSchemaDiag.valid) {
+        console.warn(
+          `[DB Schema Advisory] Migrations 020-029 incomplete: ${readiness.extendedSchemaDiag.reasons.slice(0, 4).join(' ')}`
+        );
         return;
       }
 
@@ -1747,8 +2426,14 @@ async function acquirePgClient(pool: Pool): Promise<PoolClient> {
   }
 }
 
+const sqliteTxStorage = new AsyncLocalStorage<DbClient>();
+
 export async function withTransaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
   if (useSqlite()) {
+    const activeSqliteTx = sqliteTxStorage.getStore();
+    if (activeSqliteTx) {
+      return fn(activeSqliteTx);
+    }
     const prev = globalForDb.__hospitalitySqliteTxQueue ?? Promise.resolve();
     const runTx = prev.then(async () => {
       const raw = getSqliteInstance();
@@ -1757,7 +2442,7 @@ export async function withTransaction<T>(fn: (tx: DbClient) => Promise<T>): Prom
       globalForDb.__hospitalitySqlitePostRollback = [];
       raw.exec('BEGIN IMMEDIATE');
       try {
-        const result = await fn(txClient);
+        const result = await sqliteTxStorage.run(txClient, () => fn(txClient));
         raw.exec('COMMIT');
         globalForDb.__hospitalitySqliteInTx = false;
         globalForDb.__hospitalitySqlitePostRollback = [];
@@ -1831,7 +2516,7 @@ export async function withTenantTransaction<T>(
   const pool = getPgPool();
   await ensurePgReady(pool);
   const client = await acquirePgClient(pool);
-  const txClient = createPgClient(client);
+  const txClient = createPgClient(client, false, 'tenant');
   let destroyConn = false;
   try {
     await client.query('BEGIN');
@@ -1871,13 +2556,97 @@ export async function withPlatformAdminTransaction<T>(
   const pool = getPgPool();
   await ensurePgReady(pool);
   const client = await acquirePgClient(pool);
-  const txClient = createPgClient(client);
+  const txClient = createPgClient(client, false, 'platform');
   let destroyConn = false;
   try {
     await client.query('BEGIN');
     await client.query('SET LOCAL ROLE hospitality_rls_enforced');
     await client.query("SELECT set_config('app.is_platform_admin', 'true', true)");
     await client.query("SELECT set_config('app.platform_actor_user_id', $1, true)", [cleanActorId]);
+    const result = await fn(txClient);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    if (isTransientPgConnectError(err)) destroyConn = true;
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      destroyConn = true;
+    }
+    throw err;
+  } finally {
+    client.release(destroyConn);
+  }
+}
+
+export async function withCustomerTransaction<T>(
+  userId: string,
+  customerId: string | null | undefined,
+  fn: (tx: DbClient) => Promise<T>
+): Promise<T> {
+  const cleanUserId = String(userId || '').trim();
+  if (!cleanUserId) {
+    throw new Error('withCustomerTransaction requires a non-empty userId');
+  }
+  const cleanCustomerId = String(customerId || '').trim();
+
+  if (useSqlite()) {
+    return withTransaction(fn);
+  }
+
+  const pool = getPgPool();
+  await ensurePgReady(pool);
+  const client = await acquirePgClient(pool);
+  const txClient = createPgClient(client, false, 'customer');
+  let destroyConn = false;
+  try {
+    await client.query('BEGIN');
+    await client.query('SET LOCAL ROLE hospitality_rls_enforced');
+    await client.query("SELECT set_config('app.current_user_id', $1, true)", [cleanUserId]);
+    if (cleanCustomerId) {
+      await client.query("SELECT set_config('app.current_customer_id', $1, true)", [cleanCustomerId]);
+    }
+    const result = await fn(txClient);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    if (isTransientPgConnectError(err)) destroyConn = true;
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      destroyConn = true;
+    }
+    throw err;
+  } finally {
+    client.release(destroyConn);
+  }
+}
+
+export async function withRiderTransaction<T>(
+  userId: string,
+  riderId: string,
+  fn: (tx: DbClient) => Promise<T>
+): Promise<T> {
+  const cleanUserId = String(userId || '').trim();
+  const cleanRiderId = String(riderId || '').trim();
+  if (!cleanUserId || !cleanRiderId) {
+    throw new Error('withRiderTransaction requires non-empty userId and riderId');
+  }
+
+  if (useSqlite()) {
+    return withTransaction(fn);
+  }
+
+  const pool = getPgPool();
+  await ensurePgReady(pool);
+  const client = await acquirePgClient(pool);
+  const txClient = createPgClient(client, false, 'rider');
+  let destroyConn = false;
+  try {
+    await client.query('BEGIN');
+    await client.query('SET LOCAL ROLE hospitality_rls_enforced');
+    await client.query("SELECT set_config('app.current_user_id', $1, true)", [cleanUserId]);
+    await client.query("SELECT set_config('app.current_rider_id', $1, true)", [cleanRiderId]);
     const result = await fn(txClient);
     await client.query('COMMIT');
     return result;

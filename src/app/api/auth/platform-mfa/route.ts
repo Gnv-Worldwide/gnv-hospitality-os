@@ -9,6 +9,7 @@ import {
 } from '@/lib/db/client';
 import { verifyPasswordAsync } from '@/lib/auth/crypto';
 import { issueEmailOtp, verifyEmailOtp } from '@/lib/auth/otp';
+import { lookupLoginUserByEmailRpc } from '@/lib/auth/pg-auth-rpc';
 import { resolvePlatformAuthority } from '@/lib/auth/platform-rbac';
 import {
   createUserSession,
@@ -68,6 +69,8 @@ export async function POST(req: NextRequest) {
       challengeToken?: string;
       enrollmentToken?: string;
       totpCode?: string;
+      currentTotpCode?: string;
+      currentCode?: string;
       recoveryCode?: string;
       emailOtpCode?: string;
       email?: string;
@@ -231,13 +234,23 @@ export async function POST(req: NextRequest) {
           cached && cached.expiresAt > nowMs ? cached.promise : undefined;
 
         if (!provisionPromise) {
+          const currentMfaCode = String(body.currentTotpCode || body.currentCode || '').trim();
           provisionPromise = runInPlatformTx(db, targetUserId, async (tx) => {
             const authority = await resolvePlatformAuthority(tx, targetUserId, { inPlatformTx: true });
             const cred = (await tx
               .prepare(`SELECT totp_enabled FROM platform_mfa_credentials WHERE user_id = ? LIMIT 1`)
               .get(authority.userId)) as { totp_enabled?: number } | undefined;
-            if (Number(cred?.totp_enabled ?? 0) === 1 && !isRotation) {
-              return { blocked: true as const };
+            if (Number(cred?.totp_enabled ?? 0) === 1) {
+              if (!isRotation || !currentMfaCode) {
+                return { blocked: true as const };
+              }
+              const verifiedExisting = await verifyPlatformMfaFactor(tx, {
+                userId: authority.userId,
+                totpCode: currentMfaCode,
+              });
+              if (!verifiedExisting.verified) {
+                return { blocked: true as const };
+              }
             }
             const totp = await provisionPlatformTotpCredentials(tx, {
               userId: authority.userId,
@@ -369,9 +382,7 @@ export async function POST(req: NextRequest) {
       if (!email || !password) {
         return NextResponse.json({ error: 'Email and password are required' }, { status: 400 });
       }
-      const u = (await db
-        .prepare(`SELECT id, email, full_name, password_hash, portal_type, is_active FROM users WHERE LOWER(email) = ? LIMIT 1`)
-        .get(email)) as Record<string, unknown> | undefined;
+      const u = await lookupLoginUserByEmailRpc(db, email);
       if (!u || u.portal_type !== 'platform_admin' || !u.is_active) {
         return NextResponse.json({ error: 'Invalid credentials' }, { status: 401 });
       }
@@ -403,9 +414,7 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-      const u = (await db
-        .prepare(`SELECT id, email, full_name, password_hash, portal_type, platform_role, is_active FROM users WHERE LOWER(email) = ? LIMIT 1`)
-        .get(email)) as Record<string, unknown> | undefined;
+      const u = await lookupLoginUserByEmailRpc(db, email);
       if (!u || u.portal_type !== 'platform_admin' || !u.is_active) {
         return NextResponse.json({ error: 'Invalid credentials' }, { status: 401 });
       }

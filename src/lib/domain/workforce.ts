@@ -1,5 +1,5 @@
 import { randomInt } from 'node:crypto';
-import { getDb, newId, nowIso, withTenantTransaction } from '@/lib/db/client';
+import { getDb, newId, nowIso, withTenantTransaction, type DbClient } from '@/lib/db/client';
 import {
   generateToken,
   hashPasswordAsync,
@@ -7,6 +7,7 @@ import {
   validateNewPasswordPolicy,
   verifyPasswordAsync,
 } from '@/lib/auth/crypto';
+import { checkEmailExistsRpc } from '@/lib/auth/pg-auth-rpc';
 import {
   ALL_PERMISSIONS,
   isValidPermission,
@@ -191,9 +192,7 @@ export async function createEmployeeInvitation(params: {
   await withTenantTransaction(params.session.businessId!, async (tx) => {
     await assertTransactionalQuota(tx, params.session.businessId!, { checkStaffLimit: true });
 
-    const existingUser = await tx
-      .prepare(`SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1`)
-      .get(email);
+    const existingUser = await checkEmailExistsRpc(tx, email);
     if (existingUser) {
       throw new DomainError(
         'An account with this email already exists. Every employee must have a unique individual login.',
@@ -442,6 +441,74 @@ export async function resendEmployeeInvitation(params: {
  * Validates and accepts a staff invitation atomically inside a tenant transaction,
  * re-checking subscription seat quota at acceptance time.
  */
+export async function lookupEmployeeInvitationByTokenHash(
+  db: DbClient,
+  tokenHash: string
+): Promise<
+  | {
+      id: string;
+      business_id: string;
+      email: string;
+      full_name: string;
+      role: string;
+      status: string;
+      expires_at: string;
+      business_name: string;
+      branch_name: string;
+      department_name: string | null;
+    }
+  | undefined
+> {
+  if (db.dialect === 'postgres') {
+    const fnCheck = (await db
+      .prepare(`SELECT to_regprocedure('public.lookup_employee_invitation_by_token_hash(text)') IS NOT NULL AS has_fn`)
+      .get()) as { has_fn?: boolean } | undefined;
+    if (fnCheck?.has_fn) {
+      return (await db
+        .prepare(`SELECT * FROM public.lookup_employee_invitation_by_token_hash(?)`)
+        .get(tokenHash)) as
+        | {
+            id: string;
+            business_id: string;
+            email: string;
+            full_name: string;
+            role: string;
+            status: string;
+            expires_at: string;
+            business_name: string;
+            branch_name: string;
+            department_name: string | null;
+          }
+        | undefined;
+    }
+  }
+
+  return (await db
+    .prepare(
+      `SELECT i.id, i.business_id, i.email, i.full_name, i.role, i.status, i.expires_at,
+              b.name AS business_name, br.name AS branch_name, d.name AS department_name
+       FROM employee_invitations i
+       JOIN businesses b ON b.id = i.business_id
+       JOIN branches br ON br.id = i.branch_id
+       LEFT JOIN departments d ON d.id = i.department_id
+       WHERE i.token_hash = ? LIMIT 1`
+    )
+    .get(tokenHash)) as
+    | {
+        id: string;
+        business_id: string;
+        email: string;
+        full_name: string;
+        role: string;
+        status: string;
+        expires_at: string;
+        business_name: string;
+        branch_name: string;
+        department_name: string | null;
+      }
+    | undefined;
+}
+
 export async function acceptEmployeeInvitation(params: {
   rawToken: string;
   password: string;
@@ -459,11 +526,7 @@ export async function acceptEmployeeInvitation(params: {
 
   const tokenHash = hashToken(cleanToken);
   const db = await getDb();
-  const lookup = (await db
-    .prepare(`SELECT id, business_id, status, expires_at FROM employee_invitations WHERE token_hash = ? LIMIT 1`)
-    .get(tokenHash)) as
-    | { id: string; business_id: string; status: string; expires_at: string }
-    | undefined;
+  const lookup = await lookupEmployeeInvitationByTokenHash(db, tokenHash);
 
   if (!lookup) {
     throw new DomainError('Invitation not found or has already been used.', 404, 'INVITE_NOT_FOUND');
@@ -511,7 +574,7 @@ export async function acceptEmployeeInvitation(params: {
     await assertTransactionalQuota(tx, lookup.business_id, { checkStaffLimit: true });
 
     const email = String(inv.email).trim().toLowerCase();
-    const dupUser = await tx.prepare(`SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1`).get(email);
+    const dupUser = await checkEmailExistsRpc(tx, email);
     if (dupUser) {
       throw new DomainError('An account with this email already exists.', 409, 'DUPLICATE_EMAIL');
     }

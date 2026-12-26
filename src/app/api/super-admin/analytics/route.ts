@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withPlatformAdminTransaction, withTenantTransaction } from '@/lib/db/client';
-import { PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
+import { getSpecialistScopedBusinessIds, PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
 import { requireSession } from '@/lib/auth/session';
 import { exportPlatformAnalytics, getPlatformBusinessAnalytics } from '@/lib/domain/platform-analytics';
 import { handleApiError } from '@/lib/utils/format';
@@ -52,16 +52,14 @@ export async function GET(req: NextRequest) {
         targetBusinessId: requestedBizId || undefined,
       });
 
-      const scopedBiz =
-        requestedBizId ||
-        (authority.assignedBusinessIds.length === 1 && !authority.isRootAdmin
-          ? authority.assignedBusinessIds[0]
-          : undefined);
+      const scopedBusinessIds = requestedBizId
+        ? [requestedBizId]
+        : getSpecialistScopedBusinessIds(authority);
 
       if (format === 'csv' || format === 'xlsx') {
-        return exportPlatformAnalytics(exec, format, scopedBiz || null);
+        return exportPlatformAnalytics(exec, format, scopedBusinessIds);
       }
-      return getPlatformBusinessAnalytics(exec, { scopedBusinessId: scopedBiz || null });
+      return getPlatformBusinessAnalytics(exec, { scopedBusinessIds });
     };
 
     const res =

@@ -8,6 +8,9 @@ import {
 } from '@/lib/db/client';
 import { AuthError } from '@/lib/auth/errors';
 import {
+  assertBusinessInSpecialistScope,
+  buildSqlBusinessScopeFilter,
+  getSpecialistScopedBusinessIds,
   PLATFORM_PERMISSIONS,
   resolvePlatformAuthority,
   type PlatformAuthority,
@@ -171,6 +174,15 @@ export async function getPlatformGovernanceWorkspace(db: DbClient, caller: Platf
   const canRevokeSessions =
     caller.isRootAdmin || p.has(PLATFORM_PERMISSIONS.STAFF_SESSIONS_REVOKE) || p.has(PLATFORM_PERMISSIONS.STAFF_MANAGE);
   const canViewSettings = caller.isRootAdmin || p.has(PLATFORM_PERMISSIONS.PLATFORM_SETTINGS_MANAGE);
+  const allowedBusinessIds = getSpecialistScopedBusinessIds(caller);
+  const fBiz = buildSqlBusinessScopeFilter('b.id', allowedBusinessIds);
+  const fPlainBiz = buildSqlBusinessScopeFilter('business_id', allowedBusinessIds);
+  const fEscBiz = buildSqlBusinessScopeFilter('e.business_id', allowedBusinessIds);
+  const fRiskBiz = buildSqlBusinessScopeFilter('r.business_id', allowedBusinessIds);
+  const fCompBiz = buildSqlBusinessScopeFilter('c.business_id', allowedBusinessIds);
+  const fRestrBiz = buildSqlBusinessScopeFilter('br.business_id', allowedBusinessIds);
+  const fDelBiz = buildSqlBusinessScopeFilter('d.business_id', allowedBusinessIds);
+  const fGrantBiz = buildSqlBusinessScopeFilter('g.business_id', allowedBusinessIds);
 
   let slaSyncStats = { warningsTriggered: 0, breachesTriggered: 0 };
   if (canViewTickets) {
@@ -232,9 +244,10 @@ export async function getPlatformGovernanceWorkspace(db: DbClient, caller: Platf
              FROM businesses b
              LEFT JOIN subscriptions s
                ON s.id = (SELECT s2.id FROM subscriptions s2 WHERE s2.business_id = b.id ORDER BY s2.created_at DESC LIMIT 1)
+             WHERE 1 = 1 ${fBiz.clause}
              ORDER BY b.created_at DESC LIMIT 120`
           )
-          .all()
+          .all(...fBiz.args)
       : Promise.resolve([]),
     canViewTickets
       ? db
@@ -268,36 +281,62 @@ export async function getPlatformGovernanceWorkspace(db: DbClient, caller: Platf
              LEFT JOIN users esc ON esc.id = e.escalated_by_user_id
              LEFT JOIN users tgt ON tgt.id = e.target_user_id
              LEFT JOIN users dec_u ON dec_u.id = e.decided_by_user_id
+             WHERE 1 = 1 ${fEscBiz.clause}
              ORDER BY CASE WHEN e.decision_status = 'pending' THEN 0 ELSE 1 END, e.created_at DESC LIMIT 100`
           )
-          .all()
+          .all(...fEscBiz.args)
       : Promise.resolve([]),
     canViewAudit
-      ? db
-          .prepare(
-            `SELECT id, business_id, actor_user_id, actor_name, action, entity_type, entity_id,
-                    previous_value_json, new_value_json, ip_address, created_at
-             FROM audit_logs
-             WHERE business_id IS NULL
-             ORDER BY created_at DESC LIMIT 150`
-          )
-          .all()
+      ? allowedBusinessIds
+        ? db
+            .prepare(
+              `SELECT id, business_id, actor_user_id, actor_name, action, entity_type, entity_id,
+                      previous_value_json, new_value_json, ip_address, created_at
+               FROM audit_logs
+               WHERE 1 = 1 ${fPlainBiz.clause}
+               ORDER BY created_at DESC LIMIT 150`
+            )
+            .all(...fPlainBiz.args)
+        : db
+            .prepare(
+              `SELECT id, business_id, actor_user_id, actor_name, action, entity_type, entity_id,
+                      previous_value_json, new_value_json, ip_address, created_at
+               FROM audit_logs
+               WHERE business_id IS NULL
+               ORDER BY created_at DESC LIMIT 150`
+            )
+            .all()
       : Promise.resolve([]),
     canViewSecurity
-      ? db
-          .prepare(
-            `SELECT id, actor_user_id, actor_name, action, entity_type, entity_id, new_value_json, ip_address, created_at
-             FROM audit_logs
-             WHERE business_id IS NULL
-               AND (
-                 action LIKE '%mfa%' OR action LIKE '%session%' OR action LIKE '%revoke%'
-                 OR action LIKE '%suspend%' OR action LIKE '%deactivat%' OR action LIKE '%root%'
-                 OR action LIKE '%escalat%' OR action LIKE '%restrict%' OR action LIKE '%deletion%'
-                 OR action LIKE '%transfer%'
-               )
-             ORDER BY created_at DESC LIMIT 100`
-          )
-          .all()
+      ? allowedBusinessIds
+        ? db
+            .prepare(
+              `SELECT id, actor_user_id, actor_name, action, entity_type, entity_id, new_value_json, ip_address, created_at
+               FROM audit_logs
+               WHERE 1 = 1 ${fPlainBiz.clause}
+                 AND (
+                   action LIKE '%mfa%' OR action LIKE '%session%' OR action LIKE '%revoke%'
+                   OR action LIKE '%suspend%' OR action LIKE '%deactivat%' OR action LIKE '%root%'
+                   OR action LIKE '%escalat%' OR action LIKE '%restrict%' OR action LIKE '%deletion%'
+                   OR action LIKE '%transfer%'
+                 )
+               ORDER BY created_at DESC LIMIT 100`
+            )
+            .all(...fPlainBiz.args)
+        : db
+            .prepare(
+              `SELECT id, actor_user_id, actor_name, action, entity_type, entity_id, new_value_json, ip_address, created_at
+               FROM audit_logs
+               WHERE business_id IS NULL
+                 AND (
+                   action LIKE '%mfa%' OR action LIKE '%session%' OR action LIKE '%revoke%'
+                   OR action LIKE '%suspend%' OR action LIKE '%deactivat%' OR action LIKE '%root%'
+                   OR action LIKE '%escalat%' OR action LIKE '%restrict%' OR action LIKE '%deletion%'
+                   OR action LIKE '%transfer%'
+                 )
+               ORDER BY created_at DESC LIMIT 100`
+            )
+            .all()
       : Promise.resolve([]),
     canViewRisk
       ? db
@@ -306,9 +345,10 @@ export async function getPlatformGovernanceWorkspace(db: DbClient, caller: Platf
              FROM business_risk_assessments r
              JOIN businesses b ON b.id = r.business_id
              LEFT JOIN users u ON u.id = r.last_assessed_by_user_id
+             WHERE 1 = 1 ${fRiskBiz.clause}
              ORDER BY r.updated_at DESC LIMIT 100`
           )
-          .all()
+          .all(...fRiskBiz.args)
       : Promise.resolve([]),
     canViewRisk
       ? db
@@ -316,9 +356,10 @@ export async function getPlatformGovernanceWorkspace(db: DbClient, caller: Platf
             `SELECT c.*, b.name AS business_name
              FROM business_compliance_cases c
              JOIN businesses b ON b.id = c.business_id
+             WHERE 1 = 1 ${fCompBiz.clause}
              ORDER BY c.updated_at DESC LIMIT 100`
           )
-          .all()
+          .all(...fCompBiz.args)
       : Promise.resolve([]),
     canViewRisk || canViewBusinesses
       ? db
@@ -327,9 +368,10 @@ export async function getPlatformGovernanceWorkspace(db: DbClient, caller: Platf
              FROM business_restrictions br
              JOIN businesses b ON b.id = br.business_id
              LEFT JOIN users u ON u.id = br.updated_by_user_id
+             WHERE 1 = 1 ${fRestrBiz.clause}
              ORDER BY br.updated_at DESC LIMIT 100`
           )
-          .all()
+          .all(...fRestrBiz.args)
       : Promise.resolve([]),
     canViewDeletion
       ? db
@@ -339,9 +381,10 @@ export async function getPlatformGovernanceWorkspace(db: DbClient, caller: Platf
              JOIN businesses b ON b.id = d.business_id
              LEFT JOIN users req_u ON req_u.id = d.requested_by_user_id
              LEFT JOIN users rev_u ON rev_u.id = d.reviewed_by_root_user_id
+             WHERE 1 = 1 ${fDelBiz.clause}
              ORDER BY d.created_at DESC LIMIT 50`
           )
-          .all()
+          .all(...fDelBiz.args)
       : Promise.resolve([]),
     db
       .prepare(
@@ -378,16 +421,16 @@ export async function getPlatformGovernanceWorkspace(db: DbClient, caller: Platf
     db
       .prepare(
         `SELECT
-           (SELECT COUNT(*) FROM businesses WHERE COALESCE(status, 'active') != 'archived') AS active_businesses,
-           (SELECT COUNT(*) FROM businesses WHERE status = 'archived') AS archived_businesses,
-           (SELECT COUNT(*) FROM businesses WHERE status = 'suspended') AS suspended_businesses,
-           (SELECT COUNT(*) FROM subscriptions WHERE status = 'active' AND COALESCE(is_trial, 0) = 0) AS paid_subscriptions,
-           (SELECT COUNT(*) FROM subscriptions WHERE status = 'active' AND COALESCE(is_trial, 0) = 1) AS active_trials,
-            (SELECT COUNT(*) FROM support_tickets WHERE status NOT IN ('resolved', 'closed')) AS open_tickets,
-            (SELECT COUNT(*) FROM support_ticket_escalations WHERE decision_status = 'pending') AS pending_escalations,
-            (SELECT COUNT(*) FROM business_deletion_requests WHERE status = 'pending_root_approval') AS pending_deletions`
+           (SELECT COUNT(*) FROM businesses b WHERE COALESCE(status, 'active') != 'archived' ${fBiz.clause}) AS active_businesses,
+           (SELECT COUNT(*) FROM businesses b WHERE status = 'archived' ${fBiz.clause}) AS archived_businesses,
+           (SELECT COUNT(*) FROM businesses b WHERE status = 'suspended' ${fBiz.clause}) AS suspended_businesses,
+           (SELECT COUNT(*) FROM subscriptions WHERE status = 'active' AND COALESCE(is_trial, 0) = 0 ${fPlainBiz.clause}) AS paid_subscriptions,
+           (SELECT COUNT(*) FROM subscriptions WHERE status = 'active' AND COALESCE(is_trial, 0) = 1 ${fPlainBiz.clause}) AS active_trials,
+           (SELECT COUNT(*) FROM support_tickets WHERE status NOT IN ('resolved', 'closed') ${fPlainBiz.clause}) AS open_tickets,
+           (SELECT COUNT(*) FROM support_ticket_escalations WHERE decision_status = 'pending' ${fPlainBiz.clause}) AS pending_escalations,
+           (SELECT COUNT(*) FROM business_deletion_requests WHERE status = 'pending_root_approval' ${fPlainBiz.clause}) AS pending_deletions`
       )
-      .get(),
+      .get(...fBiz.args, ...fBiz.args, ...fBiz.args, ...fPlainBiz.args, ...fPlainBiz.args, ...fPlainBiz.args, ...fPlainBiz.args, ...fPlainBiz.args),
     canViewTickets || canViewSettings ? listSupportSlaPolicies(db) : Promise.resolve([]),
     canViewSupportGrants
       ? db
@@ -397,17 +440,22 @@ export async function getPlatformGovernanceWorkspace(db: DbClient, caller: Platf
              JOIN businesses b ON b.id = g.business_id
              JOIN users st ON st.id = g.staff_user_id
              LEFT JOIN users app ON app.id = g.approved_by_user_id
+             WHERE 1 = 1 ${fGrantBiz.clause}
              ORDER BY g.created_at DESC LIMIT 80`
           )
-          .all()
+          .all(...fGrantBiz.args)
       : Promise.resolve([]),
   ]);
 
   // Attach internal notes, public messages, attachments & immutable timeline cleanly to tickets when permitted
   let enrichedTickets = tickets as Array<Record<string, unknown>>;
   if (enrichedTickets.length > 0) {
-    // Scope tickets strictly by Root, Super Admin team, and L3 specialist role domain
-    enrichedTickets = enrichedTickets.filter((t) => canPlatformCallerAccessTicket(caller, t));
+    // Scope tickets strictly by Root, Super Admin team, L3 specialist role domain, and assigned businesses
+    enrichedTickets = enrichedTickets.filter(
+      (t) =>
+        canPlatformCallerAccessTicket(caller, t) &&
+        (!allowedBusinessIds || (t.business_id && allowedBusinessIds.includes(String(t.business_id))))
+    );
 
     if (enrichedTickets.length > 0) {
       const ids = enrichedTickets.map((t) => String(t.id));
@@ -1387,6 +1435,9 @@ export async function executePlatformGovernanceAction(
           .prepare(`SELECT * FROM support_ticket_escalations WHERE id = ? LIMIT 1`)
           .get(escalationId)) as Record<string, unknown> | undefined;
         if (!esc) throw new AuthError('Escalation record not found', 404, 'NOT_FOUND');
+        if (esc.business_id) {
+          assertBusinessInSpecialistScope(caller, String(esc.business_id), 'review escalations for this business');
+        }
         if (esc.to_tier === 'root_admin' && !caller.isRootAdmin) {
           throw new AuthError('Cases escalated to Root Admin can only be decided by Root Admin', 403, 'FORBIDDEN_ROOT_ONLY');
         }
@@ -1446,6 +1497,7 @@ export async function executePlatformGovernanceAction(
         const riskLevel = String(input.riskLevel || 'under_review').trim();
         const summary = String(input.summary || '').trim();
         if (!businessId || !summary) throw new AuthError('businessId and summary are required', 400, 'INVALID_INPUT');
+        assertBusinessInSpecialistScope(caller, businessId, 'assess fraud/risk for this business');
         if (!['normal', 'under_review', 'elevated_risk', 'high_risk', 'critical'].includes(riskLevel)) {
           throw new AuthError('Invalid risk level', 400, 'INVALID_RISK_LEVEL');
         }
@@ -1493,6 +1545,7 @@ export async function executePlatformGovernanceAction(
         const businessId = String(input.businessId || '').trim();
         const reason = String(input.reason || '').trim();
         if (!businessId || reason.length < 3) throw new AuthError('businessId and reason required', 400, 'INVALID_INPUT');
+        assertBusinessInSpecialistScope(caller, businessId, 'modify restrictions for this business');
 
         if (action === 'lift_restriction') {
           await tx
@@ -1548,6 +1601,7 @@ export async function executePlatformGovernanceAction(
         if (!businessId || reason.length < 10) {
           throw new AuthError('businessId and detailed justification (min 10 chars) are required', 400, 'REASON_REQUIRED');
         }
+        assertBusinessInSpecialistScope(caller, businessId, 'request deletion for this business');
         const id = newId('bdel');
         await tx
           .prepare(
@@ -1664,6 +1718,7 @@ export async function executePlatformGovernanceAction(
           if (!businessId || summary.length < 5) {
             throw new AuthError('businessId and case summary (min 5 chars) are required', 400, 'INVALID_INPUT');
           }
+          assertBusinessInSpecialistScope(caller, businessId, 'open compliance case for this business');
           if (!['normal', 'under_review', 'elevated_risk', 'high_risk', 'critical'].includes(riskLevel)) {
             throw new AuthError('Invalid risk level', 400, 'INVALID_RISK_LEVEL');
           }
@@ -1707,6 +1762,11 @@ export async function executePlatformGovernanceAction(
         const findings = String(input.findings || '').trim();
         const decision = String(input.decision || '').trim();
         if (!caseId) throw new AuthError('caseId is required', 400, 'INVALID_INPUT');
+        const existingCase = (await tx
+          .prepare(`SELECT business_id FROM business_compliance_cases WHERE id = ? LIMIT 1`)
+          .get(caseId)) as { business_id: string } | undefined;
+        if (!existingCase) throw new AuthError('Compliance case not found', 404, 'NOT_FOUND');
+        assertBusinessInSpecialistScope(caller, existingCase.business_id, 'update compliance case for this business');
         if (!['open', 'investigating', 'escalated_to_root', 'cleared', 'restricted', 'closed'].includes(status)) {
           throw new AuthError('Invalid compliance status', 400, 'INVALID_STATE');
         }
@@ -1742,6 +1802,11 @@ export async function executePlatformGovernanceAction(
         if (action === 'revoke_support_access') {
           const grantId = String(input.grantId || '').trim();
           if (!grantId) throw new AuthError('grantId is required', 400, 'INVALID_INPUT');
+          const grantRow = (await tx
+            .prepare(`SELECT business_id FROM support_access_grants WHERE id = ? LIMIT 1`)
+            .get(grantId)) as { business_id: string } | undefined;
+          if (!grantRow) throw new AuthError('Support access grant not found', 404, 'NOT_FOUND');
+          assertBusinessInSpecialistScope(caller, grantRow.business_id, 'revoke support access for this business');
           await tx
             .prepare(
               `UPDATE support_access_grants
@@ -1770,6 +1835,7 @@ export async function executePlatformGovernanceAction(
         if (!businessId || !ticketId || reason.length < 5) {
           throw new AuthError('businessId, ticketId and justification reason (min 5 chars) are required', 400, 'INVALID_INPUT');
         }
+        assertBusinessInSpecialistScope(caller, businessId, 'grant support access for this business');
 
         const tkt = (await tx
           .prepare(`SELECT id, business_id FROM support_tickets WHERE id = ? AND business_id = ?`)

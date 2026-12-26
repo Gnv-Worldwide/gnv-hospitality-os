@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTransaction } from '@/lib/db/client';
+import { withTenantTransaction } from '@/lib/db/client';
 import { requirePermission, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import {
@@ -9,7 +9,7 @@ import {
 } from '@/lib/domain/customers';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function GET(
   req: NextRequest,
@@ -21,13 +21,14 @@ export async function GET(
     requirePermission(session, PERMISSIONS.CUSTOMERS_VIEW);
 
     const { id } = await context.params;
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
-    const history = await getCustomerHistoryForBusiness(db, {
-      businessId: session.businessId,
-      customerId: id,
-      actorUserId: session.userId,
-      actorName: session.fullName,
+    const history = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+      return getCustomerHistoryForBusiness(tx, {
+        businessId: session.businessId,
+        customerId: id,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+      });
     });
     return NextResponse.json(history);
   } catch (err) {
@@ -45,28 +46,25 @@ export async function PATCH(
     requirePermission(session, PERMISSIONS.CUSTOMERS_MANAGE);
 
     const { id } = await context.params;
-    const body = await req.json();
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
+    const body = await parseBoundedJson<Record<string, any>>(req, 32 * 1024);
 
-    const history = await getCustomerHistoryForBusiness(db, {
-      businessId: session.businessId,
-      customerId: id,
-      actorUserId: session.userId,
-      actorName: session.fullName,
-    });
+    const result = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
 
-    if (body.phone) {
-      const conflict = await findExistingCustomerByPhoneForBusiness(db, session.businessId, String(body.phone));
-      if (conflict && String(conflict.id) !== id) {
-        return NextResponse.json(
-          { error: 'Another customer profile already uses this phone number.' },
-          { status: 409 }
-        );
+      const history = await getCustomerHistoryForBusiness(tx, {
+        businessId: session.businessId,
+        customerId: id,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+      });
+
+      if (body.phone) {
+        const conflict = await findExistingCustomerByPhoneForBusiness(tx, session.businessId, String(body.phone));
+        if (conflict && String(conflict.id) !== id) {
+          return { status: 409 as const, body: { error: 'Another customer profile already uses this phone number.' } };
+        }
       }
-    }
 
-    await withTransaction(async (tx) => {
       await tx
         .prepare(
           `UPDATE customers SET
@@ -109,9 +107,11 @@ export async function PATCH(
         },
         newValue: body,
       });
+
+      return { status: 200 as const, body: { ok: true } };
     });
 
-    return NextResponse.json({ ok: true });
+    return NextResponse.json(result.body, { status: result.status });
   } catch (err) {
     return handleApiError(err);
   }

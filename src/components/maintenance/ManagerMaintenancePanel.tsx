@@ -17,7 +17,7 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
-import { formatMoney } from '@/lib/utils/format';
+import { formatMoney, MAX_FILE_UPLOAD_LABEL, validateClientUploadFiles } from '@/lib/utils/format';
 
 interface MaintenanceAttachment {
   id: string;
@@ -208,6 +208,14 @@ export function ManagerMaintenancePanel({
   const handleSubmitRequest = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
+    const filesToUpload = [...mediaFiles, ...(quotationFile ? [quotationFile] : [])];
+    if (filesToUpload.length > 0) {
+      const validationError = validateClientUploadFiles(filesToUpload, { allowPdf: true });
+      if (validationError) {
+        flash(validationError, true);
+        return;
+      }
+    }
     setSubmitting(true);
     try {
       const fd = new FormData();
@@ -298,6 +306,11 @@ export function ManagerMaintenancePanel({
   };
 
   const handleUploadExtraFile = async (requestId: string, file: File) => {
+    const validationError = validateClientUploadFiles([file], { allowPdf: true });
+    if (validationError) {
+      flash(validationError, true);
+      return;
+    }
     const type = extraFileType[requestId] || 'photo';
     const fd = new FormData();
     fd.set('action', 'upload_attachment');
@@ -336,7 +349,7 @@ export function ManagerMaintenancePanel({
         <div>
           <div className="font-bold text-sm text-amber-300">Mandatory CEO Maintenance Approval Policy</div>
           <p className="text-[var(--text-secondary)] mt-0.5">
-            Every maintenance issue must be submitted to the Business Owner / CEO with problem details, urgency, photos/videos,
+            Every maintenance issue must be submitted to the Business Owner / CEO with problem details, urgency, photos or PDF documents (max {MAX_FILE_UPLOAD_LABEL}),
             and vendor quotation or estimated cost. Work execution and maintenance spending are blocked until CEO approval and budget authorization.
           </p>
         </div>
@@ -544,12 +557,21 @@ export function ManagerMaintenancePanel({
           </div>
 
           <div>
-            <label className="block text-[var(--text-secondary)] mb-1">Photos / Videos / Supporting Docs</label>
+            <label className="block text-[var(--text-secondary)] mb-1">Photos / Supporting Docs (PNG, JPG, WebP, PDF — max {MAX_FILE_UPLOAD_LABEL})</label>
             <input
               type="file"
               multiple
-              accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,video/quicktime,application/pdf"
-              onChange={(e) => setMediaFiles(Array.from(e.target.files || []))}
+              accept="image/png,image/jpeg,image/webp,application/pdf"
+              onChange={(e) => {
+                const picked = Array.from(e.target.files || []);
+                const errMsg = validateClientUploadFiles([...picked, ...(quotationFile ? [quotationFile] : [])], { allowPdf: true });
+                if (errMsg) {
+                  flash(errMsg, true);
+                  e.target.value = '';
+                  return;
+                }
+                setMediaFiles(picked);
+              }}
               className="w-full text-[11px] file:mr-2 file:rounded-lg file:border-0 file:bg-sky-600 file:px-2.5 file:py-1 file:text-white"
             />
             {mediaFiles.length > 0 && (
@@ -558,11 +580,22 @@ export function ManagerMaintenancePanel({
           </div>
 
           <div>
-            <label className="block text-[var(--text-secondary)] mb-1">Vendor Quotation File (PDF / Image)</label>
+            <label className="block text-[var(--text-secondary)] mb-1">Vendor Quotation File (PDF / Image — max {MAX_FILE_UPLOAD_LABEL})</label>
             <input
               type="file"
               accept="application/pdf,image/png,image/jpeg,image/webp"
-              onChange={(e) => setQuotationFile(e.target.files?.[0] || null)}
+              onChange={(e) => {
+                const picked = e.target.files?.[0] || null;
+                if (picked) {
+                  const errMsg = validateClientUploadFiles([...mediaFiles, picked], { allowPdf: true });
+                  if (errMsg) {
+                    flash(errMsg, true);
+                    e.target.value = '';
+                    return;
+                  }
+                }
+                setQuotationFile(picked);
+              }}
               className="w-full text-[11px] file:mr-2 file:rounded-lg file:border-0 file:bg-emerald-600 file:px-2.5 file:py-1 file:text-white"
             />
           </div>
@@ -714,18 +747,18 @@ export function ManagerMaintenancePanel({
                           className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2 py-1 text-[11px]"
                         >
                           <option value="photo">Photo</option>
-                          <option value="video">Video</option>
+                          <option value="document">Document</option>
                           <option value="quotation">Quotation</option>
                           <option value="invoice">Invoice</option>
                           <option value="receipt">Receipt</option>
                           <option value="completion_report">Completion Report</option>
                         </select>
                         <label className="cursor-pointer inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] text-sky-300 font-semibold">
-                          <Upload className="w-3 h-3" /> Attach File
+                          <Upload className="w-3 h-3" /> Attach File (max {MAX_FILE_UPLOAD_LABEL})
                           <input
                             type="file"
                             className="hidden"
-                            accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,video/quicktime,application/pdf"
+                            accept="image/png,image/jpeg,image/webp,application/pdf"
                             onChange={(e) => {
                               const file = e.target.files?.[0];
                               if (file) handleUploadExtraFile(r.id, file);

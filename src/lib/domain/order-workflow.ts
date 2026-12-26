@@ -1,5 +1,6 @@
 import type { DbClient } from '@/lib/db/client';
 import { newId, nowIso, withTenantTransaction } from '@/lib/db/client';
+import { withPlatformReadOrWrite } from '@/lib/auth/pg-auth-rpc';
 import { sendTransactionalEmail } from '@/lib/email/mailer';
 import { escapeHtml, renderBrandedPlatformEmail } from '@/lib/email/templates';
 import { getBrandContactConfig } from '@/lib/config/brand-contact';
@@ -796,9 +797,11 @@ export async function runDepartmentOrderEscalationSweep(db: DbClient, businessId
   let sql = `SELECT dq.id, dq.business_id, dq.branch_id, dq.department_id, dep.name AS department_name, dq.order_id,
                     o.order_ref, o.customer_name
              FROM department_orders dq
+             JOIN businesses b ON b.id = dq.business_id
              JOIN departments dep ON dep.id = dq.department_id
              JOIN orders o ON o.id = dq.order_id
              WHERE dq.status = 'received'
+               AND b.status = 'active'
                AND dq.escalated_at IS NULL
                AND dq.response_deadline_at IS NOT NULL
                AND dq.response_deadline_at <= ?`;
@@ -808,7 +811,9 @@ export async function runDepartmentOrderEscalationSweep(db: DbClient, businessId
   }
   sql += ` LIMIT 100`;
 
-  const overdue = (await db.prepare(sql).all(...params)) as Array<{
+  const overdue = (await withPlatformReadOrWrite(db, 'gnv_escalation_cron', (exec) =>
+    exec.prepare(sql).all(...params)
+  )) as Array<{
     id: string;
     business_id: string;
     branch_id: string;
@@ -821,31 +826,38 @@ export async function runDepartmentOrderEscalationSweep(db: DbClient, businessId
 
   let escalatedCount = 0;
   for (const row of overdue) {
-    const res = await db
-      .prepare(
-        `UPDATE department_orders
-         SET escalated_at = ?, escalation_reason = 'Department response SLA elapsed without explicit confirmation', updated_at = ?
-         WHERE id = ? AND status = 'received' AND escalated_at IS NULL`
-      )
-      .run(nowStr, nowStr, row.id);
-    if (res.changes > 0) {
+    const escalated = await withTenantTransaction(row.business_id, async (tx) => {
+      const res = await tx
+        .prepare(
+          `UPDATE department_orders
+           SET escalated_at = ?, escalation_reason = 'Department response SLA elapsed without explicit confirmation', updated_at = ?
+           WHERE id = ? AND business_id = ? AND status = 'received' AND escalated_at IS NULL`
+        )
+        .run(nowStr, nowStr, row.id, row.business_id);
+      if (res.changes > 0) {
+        await notifyManagement(tx, row.business_id, {
+          category: 'escalation',
+          title: `URGENT SLA Alert: ${row.department_name} unaccepted order ${row.order_ref}`,
+          message: `Order ${row.order_ref} (${row.customer_name || 'Guest'}) is still waiting confirmation from ${row.department_name}. Not auto-cancelled — please follow up.`,
+          linkUrl: '/manager',
+        });
+        await recordAuditLog(tx, {
+          businessId: row.business_id,
+          branchId: row.branch_id,
+          departmentId: row.department_id,
+          actorName: 'SLA Escalation Monitor',
+          action: 'department_order_sla_escalated',
+          entityType: 'department_order',
+          entityId: row.id,
+          newValue: { orderRef: row.order_ref, escalatedAt: nowStr },
+        });
+        return true;
+      }
+      return false;
+    });
+
+    if (escalated) {
       escalatedCount += 1;
-      await notifyManagement(db, row.business_id, {
-        category: 'escalation',
-        title: `URGENT SLA Alert: ${row.department_name} unaccepted order ${row.order_ref}`,
-        message: `Order ${row.order_ref} (${row.customer_name || 'Guest'}) is still waiting confirmation from ${row.department_name}. Not auto-cancelled — please follow up.`,
-        linkUrl: '/manager',
-      });
-      await recordAuditLog(db, {
-        businessId: row.business_id,
-        branchId: row.branch_id,
-        departmentId: row.department_id,
-        actorName: 'SLA Escalation Monitor',
-        action: 'department_order_sla_escalated',
-        entityType: 'department_order',
-        entityId: row.id,
-        newValue: { orderRef: row.order_ref, escalatedAt: nowStr },
-      });
       emitBusinessEvent({
         type: 'order_status',
         businessId: row.business_id,

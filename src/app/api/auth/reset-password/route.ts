@@ -1,8 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, nowIso, withTenantTransaction } from '@/lib/db/client';
+import { getDb, nowIso, withPlatformAdminTransaction, withTenantTransaction } from '@/lib/db/client';
 import { notifyCeoWorkforceEvent } from '@/lib/auth/employee-authority';
 import { hashPasswordAsync, validateNewPasswordPolicy, validatePrivilegedPasswordPolicy } from '@/lib/auth/crypto';
 import { hashOtpCode, issueEmailOtp, verifyEmailOtp } from '@/lib/auth/otp';
+import {
+  lookupLoginUserByEmailRpc,
+  lookupUserForOtpRpc,
+  recordSystemAuthAuditLogRpc,
+  updateUserPasswordAndRevokeSessionsRpc,
+} from '@/lib/auth/pg-auth-rpc';
 import { recordAuditLog } from '@/lib/domain/audit';
 import {
   checkRequestRateLimit,
@@ -46,9 +52,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const user = (await db
-        .prepare(`SELECT id, email, full_name, is_active FROM users WHERE LOWER(email) = ?`)
-        .get(email)) as { id: string; email: string; full_name: string; is_active: number } | undefined;
+      const user = await lookupUserForOtpRpc(db, email);
 
       if (user && user.is_active) {
         try {
@@ -104,11 +108,7 @@ export async function POST(req: NextRequest) {
 
     const now = nowIso();
     const newHash = await hashPasswordAsync(passwordCheck.password);
-    const existingUser = (await db
-      .prepare(`SELECT full_name, portal_type, must_change_password FROM users WHERE id = ? LIMIT 1`)
-      .get(verified.userId)) as
-      | { full_name?: string; portal_type?: string; must_change_password?: number }
-      | undefined;
+    const existingUser = await lookupLoginUserByEmailRpc(db, verified.email);
     if (existingUser?.portal_type === 'platform_admin') {
       const privCheck = validatePrivilegedPasswordPolicy(body.newPassword);
       if (!privCheck.valid) {
@@ -117,18 +117,13 @@ export async function POST(req: NextRequest) {
     }
     const wasFirstLogin = Number(existingUser?.must_change_password ?? 0) === 1;
 
-    await db
-      .prepare(
-        `UPDATE users
-         SET password_hash = ?, must_change_password = 0, password_changed_at = ?, email_verified = 1, email_verified_at = COALESCE(email_verified_at, ?), updated_at = ?
-         WHERE id = ?`
-      )
-      .run(newHash, now, now, now, verified.userId);
-
-    // Revoke all existing sessions cleanly
-    await db
-      .prepare(`UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`)
-      .run(now, verified.userId);
+    await updateUserPasswordAndRevokeSessionsRpc(db, {
+      userId: verified.userId,
+      newPasswordHash: newHash,
+      clearMustChange: true,
+      revokeSessions: true,
+      markEmailVerified: true,
+    });
 
     // Clear stale failed login counters so legitimate owner can sign in immediately after recovery
     await Promise.all([
@@ -136,11 +131,14 @@ export async function POST(req: NextRequest) {
       clearRateLimitBucket(req, `login-global-acct:${email}`, 'global'),
     ]);
 
-    const emp = (await db
-      .prepare(`SELECT id, business_id, branch_id, role FROM employees WHERE user_id = ? LIMIT 1`)
-      .get(verified.userId)) as
-      | { id: string; business_id: string; branch_id: string; role: string }
-      | undefined;
+    const emp = existingUser?.business_id && existingUser?.employee_id
+      ? {
+          id: existingUser.employee_id,
+          business_id: existingUser.business_id,
+          branch_id: existingUser.branch_id || '',
+          role: existingUser.emp_role || '',
+        }
+      : undefined;
 
     if (emp?.business_id) {
       await withTenantTransaction(emp.business_id, async (tx) => {
@@ -149,7 +147,7 @@ export async function POST(req: NextRequest) {
           .run(now, emp.id, emp.business_id);
         await recordAuditLog(tx, {
           businessId: emp.business_id,
-          branchId: emp.branch_id,
+          branchId: emp.branch_id || null,
           actorUserId: verified.userId,
           actorName: existingUser?.full_name || email,
           action: 'password_reset_otp_completed',
@@ -167,9 +165,25 @@ export async function POST(req: NextRequest) {
           });
         }
       });
+    } else if (existingUser?.portal_type === 'platform_admin') {
+      const writeResetAudit = async (exec: typeof db) =>
+        recordAuditLog(exec, {
+          businessId: null,
+          actorUserId: verified.userId,
+          actorName: existingUser?.full_name || email,
+          action: 'password_reset_otp_completed',
+          entityType: 'user',
+          entityId: verified.userId,
+          ipAddress: ip,
+          newValue: { clearedMustChangePassword: wasFirstLogin },
+        });
+      if (db.dialect === 'postgres') {
+        await withPlatformAdminTransaction(verified.userId, writeResetAudit);
+      } else {
+        await writeResetAudit(db);
+      }
     } else {
-      await recordAuditLog(db, {
-        businessId: null,
+      await recordSystemAuthAuditLogRpc(db, {
         actorUserId: verified.userId,
         actorName: existingUser?.full_name || email,
         action: 'password_reset_otp_completed',

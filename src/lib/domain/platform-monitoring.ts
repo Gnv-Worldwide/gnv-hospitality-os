@@ -6,12 +6,12 @@ import { DomainError, generateRef, safeJsonParse } from '@/lib/utils/format';
 
 const MONITORED_CRON_JOBS = [
   { key: 'subscriptions', label: 'Subscription Lifecycle & Trial Sweep', auditActions: ['scheduled_maintenance_sweep_executed', 'cron_subscriptions_executed'] },
-  { key: 'emails', label: 'Scheduled Email Campaign Dispatch', auditActions: ['email_scheduler_cron_executed', 'scheduled_email_campaign_sent'] },
-  { key: 'refund-recovery', label: 'Stale Refund Reconciliation Sweep', auditActions: ['cron_refund_recovery_executed', 'refund_recovery_completed'] },
-  { key: 'closing', label: 'Daily Branch Closing Automation', auditActions: ['cron_closing_executed', 'daily_closing_report_submitted'] },
-  { key: 'menus', label: 'Scheduled Menu Publish Automation', auditActions: ['cron_menus_executed', 'menu_schedule_published'] },
+  { key: 'emails', label: 'Scheduled Email Campaign Dispatch', auditActions: ['email_scheduler_cron_executed', 'scheduled_email_campaign_sent', 'scheduled_maintenance_sweep_executed'] },
+  { key: 'refund-recovery', label: 'Stale Refund Reconciliation Sweep', auditActions: ['cron_refund_recovery_executed', 'refund_recovery_completed', 'scheduled_maintenance_sweep_executed'] },
+  { key: 'closing', label: 'Daily Branch Closing Automation', auditActions: ['cron_daily_sales_closing_executed', 'cron_closing_executed', 'daily_closing_report_submitted'] },
+  { key: 'menus', label: 'Scheduled Menu Publish Automation', auditActions: ['cron_menu_publish_executed', 'cron_menus_executed', 'menu_schedule_published'] },
   { key: 'orders-escalation', label: 'Kitchen/Bar Order Delay Escalation', auditActions: ['cron_orders_escalation_executed'] },
-  { key: 'retention', label: 'Guest Data & Compliance Retention Purge', auditActions: ['cron_retention_executed', 'guest_id_purged'] },
+  { key: 'retention', label: 'Guest Data & Compliance Retention Purge', auditActions: ['guest_id_retention_cron_executed', 'guest_id_retention_purged', 'cron_retention_executed', 'guest_id_purged'] },
 ] as const;
 
 export async function getSanitizedPlatformMonitoringOverview(db: DbClient) {

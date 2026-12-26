@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, nowIso, withTransaction } from '@/lib/db/client';
+import { getDb, nowIso, withPlatformAdminTransaction, withTransaction } from '@/lib/db/client';
 import { hashOtpCode, issueEmailOtp, verifyEmailOtp } from '@/lib/auth/otp';
+import { lookupUserForOtpRpc } from '@/lib/auth/pg-auth-rpc';
 import { createUserSession, SESSION_COOKIE_NAME, sessionCookieOptions } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { syncBusinessEmailDirectory } from '@/lib/email/centre';
@@ -45,11 +46,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const user = (await db
-        .prepare(`SELECT id, email, full_name, email_verified, is_active FROM users WHERE LOWER(email) = ?`)
-        .get(email)) as
-        | { id: string; email: string; full_name: string; email_verified: number; is_active: number }
-        | undefined;
+      const user = await lookupUserForOtpRpc(db, email);
 
       if (!user || !user.is_active || Number(user.email_verified ?? 1) === 1) {
         // Constant minimal CPU work without leaking user state
@@ -89,7 +86,7 @@ export async function POST(req: NextRequest) {
     });
     const now = nowIso();
 
-    const txResult = await withTransaction(async (tx) => {
+    const runVerifyTx = async (tx: Awaited<ReturnType<typeof getDb>>) => {
       await tx
         .prepare(`UPDATE users SET email_verified = 1, email_verified_at = ?, updated_at = ? WHERE id = ?`)
         .run(now, now, verified.userId);
@@ -151,7 +148,12 @@ export async function POST(req: NextRequest) {
       }
 
       return { userRow, currentSubStatus, deferredTrialNotice, trialActivated };
-    });
+    };
+
+    const txResult =
+      db.dialect === 'postgres'
+        ? await withPlatformAdminTransaction(verified.userId, runVerifyTx)
+        : await withTransaction(runVerifyTx);
 
     const { userRow, currentSubStatus, deferredTrialNotice, trialActivated } = txResult;
 

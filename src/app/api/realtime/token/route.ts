@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
+import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertDepartmentAccessOrAlert,
   assertSameBusinessOrAlert,
@@ -77,10 +77,11 @@ export async function GET(req: NextRequest) {
 
       const requestedDept = new URL(req.url).searchParams.get('departmentId')?.trim() || session.departmentId || '';
       if (requestedDept) {
-        const db = await getDb();
-        const dept = (await db
-          .prepare(`SELECT id, business_id, branch_id FROM departments WHERE id = ?`)
-          .get(requestedDept)) as { id: string; business_id: string; branch_id: string } | undefined;
+        const dept = (await withTenantTransaction(session.businessId, (tx) =>
+          tx
+            .prepare(`SELECT id, business_id, branch_id FROM departments WHERE id = ?`)
+            .get(requestedDept)
+        )) as { id: string; business_id: string; branch_id: string } | undefined;
         if (!dept) {
           return NextResponse.json({ error: 'Department not found' }, { status: 404 });
         }

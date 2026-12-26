@@ -136,6 +136,50 @@ export async function createEmailOtpRecord(
   const nowMs = Date.now();
   const now = new Date(nowMs).toISOString();
 
+  if (db.dialect === 'postgres' && !db.rlsContext) {
+    const code = generateSixDigitOtp();
+    const codeHash = hashOtpCode(params.userId, params.purpose, code);
+    const otpId = newId('otp');
+    const expiresAt = new Date(nowMs + OTP_TTL_MS).toISOString();
+
+    const issueRes = (await db
+      .prepare(`SELECT * FROM public.auth_issue_email_otp(?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .get(
+        otpId,
+        params.userId,
+        emailNorm,
+        params.purpose,
+        codeHash,
+        OTP_MAX_ATTEMPTS,
+        expiresAt,
+        OTP_RESEND_COOLDOWN_MS / 1000,
+        Boolean(params.bypassCooldown)
+      )) as { issued?: boolean; retry_after_seconds?: number } | undefined;
+
+    if (!issueRes?.issued) {
+      const retryAfterSeconds = Math.max(1, Number(issueRes?.retry_after_seconds || 60));
+      throw new DomainError(
+        `Please wait ${retryAfterSeconds}s before requesting a new verification code.`,
+        429,
+        'OTP_COOLDOWN'
+      );
+    }
+
+    if (testOtpObserver && (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true')) {
+      testOtpObserver({ email: emailNorm, purpose: params.purpose, code });
+    }
+
+    return {
+      otpId,
+      email: emailNorm,
+      fullName: params.fullName,
+      purpose: params.purpose,
+      code,
+      expiresAt,
+      cooldownSeconds: OTP_RESEND_COOLDOWN_MS / 1000,
+    };
+  }
+
   if (!params.bypassCooldown) {
     const recent = (await db
       .prepare(
@@ -262,14 +306,16 @@ export async function verifyEmailOtp(
     throw new DomainError('Please enter a valid 6-digit numeric verification code.', 400, 'OTP_FORMAT');
   }
 
-  const row = (await db
-    .prepare(
-      `SELECT id, user_id, email, code_hash, attempts, max_attempts, expires_at
-       FROM email_otp_codes
-       WHERE LOWER(email) = ? AND purpose = ? AND consumed_at IS NULL
-       ORDER BY created_at DESC LIMIT 1`
-    )
-    .get(emailNorm, params.purpose)) as
+  const row = (db.dialect === 'postgres' && !db.rlsContext
+    ? await db.prepare(`SELECT * FROM public.auth_get_active_email_otp(?, ?)`).get(emailNorm, params.purpose)
+    : await db
+        .prepare(
+          `SELECT id, user_id, email, code_hash, attempts, max_attempts, expires_at
+           FROM email_otp_codes
+           WHERE LOWER(email) = ? AND purpose = ? AND consumed_at IS NULL
+           ORDER BY created_at DESC LIMIT 1`
+        )
+        .get(emailNorm, params.purpose)) as
     | {
         id: string;
         user_id: string;
@@ -286,14 +332,22 @@ export async function verifyEmailOtp(
   }
 
   if (new Date(row.expires_at).getTime() <= Date.now()) {
-    await db.prepare(`UPDATE email_otp_codes SET consumed_at = ? WHERE id = ?`).run(nowIso(), row.id);
+    if (db.dialect === 'postgres' && !db.rlsContext) {
+      await db.prepare(`SELECT * FROM public.auth_consume_or_increment_otp(?, 'expire')`).get(row.id);
+    } else {
+      await db.prepare(`UPDATE email_otp_codes SET consumed_at = ? WHERE id = ?`).run(nowIso(), row.id);
+    }
     throw new DomainError('This verification code has expired. Please request a new code.', 400, 'OTP_EXPIRED');
   }
 
   const maxAttempts = Number(row.max_attempts || OTP_MAX_ATTEMPTS);
   const currentAttempts = Number(row.attempts || 0);
   if (currentAttempts >= maxAttempts) {
-    await db.prepare(`UPDATE email_otp_codes SET consumed_at = ? WHERE id = ?`).run(nowIso(), row.id);
+    if (db.dialect === 'postgres' && !db.rlsContext) {
+      await db.prepare(`SELECT * FROM public.auth_consume_or_increment_otp(?, 'expire')`).get(row.id);
+    } else {
+      await db.prepare(`UPDATE email_otp_codes SET consumed_at = ? WHERE id = ?`).run(nowIso(), row.id);
+    }
     throw new DomainError('Maximum verification attempts reached. Please request a new code.', 429, 'OTP_MAX_ATTEMPTS');
   }
 
@@ -303,6 +357,26 @@ export async function verifyEmailOtp(
   const matched = a.length === b.length && crypto.timingSafeEqual(a, b);
 
   if (!matched) {
+    if (db.dialect === 'postgres' && !db.rlsContext) {
+      const incRes = (await db
+        .prepare(`SELECT * FROM public.auth_consume_or_increment_otp(?, 'increment_attempt')`)
+        .get(row.id)) as { new_attempts?: number; max_attempts?: number; consumed?: boolean } | undefined;
+      const nextAttempts = Number(incRes?.new_attempts ?? currentAttempts + 1);
+      const effMax = Number(incRes?.max_attempts ?? maxAttempts);
+      if (incRes?.consumed || nextAttempts >= effMax) {
+        throw new DomainError(
+          'Too many incorrect verification attempts. This code has been invalidated — please request a new one.',
+          429,
+          'OTP_MAX_ATTEMPTS'
+        );
+      }
+      throw new DomainError(
+        `Incorrect verification code. ${effMax - nextAttempts} attempt(s) remaining.`,
+        400,
+        'OTP_MISMATCH'
+      );
+    }
+
     const nextAttempts = currentAttempts + 1;
     if (nextAttempts >= maxAttempts) {
       await db
@@ -324,11 +398,20 @@ export async function verifyEmailOtp(
   }
 
   // Single-use: mark consumed atomically so parallel requests cannot double-redeem the same OTP
-  const consumeRes = await db
-    .prepare(`UPDATE email_otp_codes SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL`)
-    .run(nowIso(), row.id);
-  if (Number(consumeRes.changes || 0) === 0) {
-    throw new DomainError('Verification code is invalid or expired. Please request a new code.', 400, 'OTP_INVALID');
+  if (db.dialect === 'postgres' && !db.rlsContext) {
+    const consumeRpc = (await db
+      .prepare(`SELECT * FROM public.auth_consume_or_increment_otp(?, 'consume')`)
+      .get(row.id)) as { updated?: boolean } | undefined;
+    if (!consumeRpc?.updated) {
+      throw new DomainError('Verification code is invalid or expired. Please request a new code.', 400, 'OTP_INVALID');
+    }
+  } else {
+    const consumeRes = await db
+      .prepare(`UPDATE email_otp_codes SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL`)
+      .run(nowIso(), row.id);
+    if (Number(consumeRes.changes || 0) === 0) {
+      throw new DomainError('Verification code is invalid or expired. Please request a new code.', 400, 'OTP_INVALID');
+    }
   }
   return { otpId: row.id, userId: row.user_id, email: row.email };
 }

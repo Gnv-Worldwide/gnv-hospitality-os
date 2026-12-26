@@ -23,6 +23,7 @@ import {
   Users,
   XCircle,
 } from 'lucide-react';
+import { MAX_GUEST_ID_UPLOAD_BYTES, MAX_GUEST_ID_UPLOAD_LABEL, validateClientUploadFiles } from '@/lib/utils/format';
 
 interface DirectoryEntry {
   contactId: string;
@@ -590,18 +591,44 @@ export function EmailCommunicationCentre() {
             <div className="flex flex-wrap items-center gap-3">
               <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] cursor-pointer hover:bg-[var(--bg-elevated)]">
                 <Paperclip className="w-3.5 h-3.5 text-sky-400" />
-                <span>Attach File (optional)</span>
+                <span>Attach PNG, JPG, WebP, or PDF (max {MAX_GUEST_ID_UPLOAD_LABEL} total)</span>
                 <input
                   type="file"
+                  accept="image/png,image/jpeg,image/webp,application/pdf"
                   className="hidden"
                   onChange={(e) => {
                     const file = e.target.files?.[0];
-                    if (!file || file.size > 2_000_000) return;
+                    e.target.value = '';
+                    if (!file) return;
+                    if (attachments.length >= 5) {
+                      setErr('Maximum of 5 attachments per email campaign.');
+                      return;
+                    }
+                    const existingBytes = attachments.reduce(
+                      (sum, att) => sum + Math.floor((att.contentBase64.length * 3) / 4),
+                      0
+                    );
+                    const fileErr = validateClientUploadFiles([file], {
+                      allowPdf: true,
+                      maxSingleBytes: MAX_GUEST_ID_UPLOAD_BYTES,
+                    });
+                    if (fileErr) {
+                      setErr(fileErr);
+                      return;
+                    }
+                    if (existingBytes + file.size > MAX_GUEST_ID_UPLOAD_BYTES) {
+                      setErr(`Combined email attachments cannot exceed ${MAX_GUEST_ID_UPLOAD_LABEL}.`);
+                      return;
+                    }
                     const reader = new FileReader();
                     reader.onload = () => {
                       const b64 = String(reader.result || '').split(',')[1] || '';
                       if (b64) {
-                        setAttachments((prev) => [...prev, { filename: file.name, contentBase64: b64, contentType: file.type || 'application/octet-stream' }]);
+                        setErr('');
+                        setAttachments((prev) => [
+                          ...prev,
+                          { filename: file.name, contentBase64: b64, contentType: file.type || 'application/octet-stream' },
+                        ]);
                       }
                     };
                     reader.readAsDataURL(file);
@@ -609,8 +636,16 @@ export function EmailCommunicationCentre() {
                 />
               </label>
               {attachments.map((att, idx) => (
-                <span key={`${att.filename}-${idx}`} className="px-2 py-1 rounded-lg bg-[var(--bg-elevated)] text-[11px]">
-                  {att.filename}
+                <span key={`${att.filename}-${idx}`} className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[var(--bg-elevated)] text-[11px]">
+                  <span>{att.filename}</span>
+                  <button
+                    type="button"
+                    aria-label={`Remove ${att.filename}`}
+                    onClick={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
+                    className="text-[var(--text-secondary)] hover:text-rose-400"
+                  >
+                    <XCircle className="w-3 h-3" />
+                  </button>
                 </span>
               ))}
             </div>

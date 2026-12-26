@@ -270,7 +270,7 @@ describe('Phase 6A Security Remediation: F-01, F-02 & F-07', () => {
     vi.stubEnv('NODE_ENV', 'production');
     try {
       // Initiate platform Paystack checkout with live GNV key configured
-      vi.stubEnv('PAYSTACK_SECRET_KEY', livePlatformKey);
+      vi.stubEnv('GNV_PAYSTACK_SECRET_KEY', livePlatformKey);
       vi.stubEnv('PAYSTACK_MODE', 'live');
       vi.stubEnv('ENABLE_GATEWAY_FETCH_IN_TESTS', 'true');
 

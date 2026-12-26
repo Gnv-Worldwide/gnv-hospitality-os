@@ -29,58 +29,57 @@ export async function GET(req: NextRequest) {
     const q = (searchParams.get('q') || '').trim().toLowerCase();
     const listLimit = Math.max(20, Math.min(200, Number(searchParams.get('limit') || 100)));
 
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
-
-    const scope = await resolveScopedBranchFilter(
-      session,
-      requestedBranchId,
-      'view accountant dashboard',
-      { allowCentralAccounting: centralAccess, tx: db }
-    );
-    const singleBranchId =
-      requestedBranchId || (!scope.allBranches && scope.branchIds.length === 1 ? scope.branchIds[0] : null);
-    let effectiveDepartmentId = requestedDepartmentId;
-    void assertSameBusinessOrAlert;
-
-    if (requestedDepartmentId) {
-      const dept = (await db
-        .prepare(`SELECT id, business_id, branch_id FROM departments WHERE id = ?`)
-        .get(requestedDepartmentId)) as { id: string; business_id: string; branch_id: string } | undefined;
-      if (!dept) {
-        return NextResponse.json({ error: 'Department not found' }, { status: 404 });
-      }
-      await assertSameBusinessOrAlert(session, String(dept.business_id), 'view accountant dashboard department');
-      if (!scope.allBranches && !scope.branchIds.includes(String(dept.branch_id))) {
-        return NextResponse.json(
-          { error: 'Cross-branch department financial access is prohibited.' },
-          { status: 403 }
-        );
-      }
-      if (requestedBranchId && String(dept.branch_id) !== requestedBranchId) {
-        return NextResponse.json(
-          { error: 'Department does not belong to the requested branch.' },
-          { status: 403 }
-        );
-      }
-    }
-
-    if (
-      !centralAccess &&
-      session.role !== 'branch_manager' &&
-      session.role !== 'accountant' &&
-      session.departmentId
-    ) {
-      if (requestedDepartmentId && requestedDepartmentId !== session.departmentId) {
-        return NextResponse.json(
-          { error: 'Cross-department financial access is prohibited.' },
-          { status: 403 }
-        );
-      }
-      effectiveDepartmentId = session.departmentId;
-    }
-
     const payload = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+
+      const scope = await resolveScopedBranchFilter(
+        session,
+        requestedBranchId,
+        'view accountant dashboard',
+        { allowCentralAccounting: centralAccess, tx }
+      );
+      const singleBranchId =
+        requestedBranchId || (!scope.allBranches && scope.branchIds.length === 1 ? scope.branchIds[0] : null);
+      let effectiveDepartmentId = requestedDepartmentId;
+      void assertSameBusinessOrAlert;
+
+      if (requestedDepartmentId) {
+        const dept = (await tx
+          .prepare(`SELECT id, business_id, branch_id FROM departments WHERE id = ?`)
+          .get(requestedDepartmentId)) as { id: string; business_id: string; branch_id: string } | undefined;
+        if (!dept) {
+          return { status: 404 as const, body: { error: 'Department not found' } };
+        }
+        await assertSameBusinessOrAlert(session, String(dept.business_id), 'view accountant dashboard department');
+        if (!scope.allBranches && !scope.branchIds.includes(String(dept.branch_id))) {
+          return {
+            status: 403 as const,
+            body: { error: 'Cross-branch department financial access is prohibited.' },
+          };
+        }
+        if (requestedBranchId && String(dept.branch_id) !== requestedBranchId) {
+          return {
+            status: 403 as const,
+            body: { error: 'Department does not belong to the requested branch.' },
+          };
+        }
+      }
+
+      if (
+        !centralAccess &&
+        session.role !== 'branch_manager' &&
+        session.role !== 'accountant' &&
+        session.departmentId
+      ) {
+        if (requestedDepartmentId && requestedDepartmentId !== session.departmentId) {
+          return {
+            status: 403 as const,
+            body: { error: 'Cross-department financial access is prohibited.' },
+          };
+        }
+        effectiveDepartmentId = session.departmentId;
+      }
+
       const fPlain = buildSqlBranchFilter('branch_id', scope);
       const fP = buildSqlBranchFilter('p.branch_id', scope);
       const fFc = buildSqlBranchFilter('fc.branch_id', scope);
@@ -357,6 +356,9 @@ export async function GET(req: NextRequest) {
       };
     });
 
+    if ('status' in payload && 'body' in payload) {
+      return NextResponse.json(payload.body, { status: payload.status });
+    }
     return NextResponse.json(payload);
   } catch (err) {
     return handleApiError(err);

@@ -26,6 +26,8 @@ import {
   TRIAL_DURATION_DAYS,
 } from './subscriptions';
 
+import { buildSqlBusinessScopeFilter } from '@/lib/auth/platform-rbac';
+
 export async function getSuperAdminOverview(
   db: DbClient,
   filters?: {
@@ -36,14 +38,23 @@ export async function getSuperAdminOverview(
     dateTo?: string;
     paymentMethod?: string;
     includeArchived?: boolean;
-  }
+  },
+  allowedBusinessIds?: string[] | null
 ) {
   await ensureDefaultSubscriptionPlans(db);
+  const fBiz = buildSqlBusinessScopeFilter('b.id', allowedBusinessIds);
+  const fSpBiz = buildSqlBusinessScopeFilter('sp.business_id', allowedBusinessIds);
+  const fSiBiz = buildSqlBusinessScopeFilter('si.business_id', allowedBusinessIds);
+  const fPayBiz = buildSqlBusinessScopeFilter('p.business_id', allowedBusinessIds);
+  const fLogBiz = buildSqlBusinessScopeFilter('business_id', allowedBusinessIds);
 
   // Ensure every registered business has a subscription record
   const uninitBiz = (await db
-    .prepare(`SELECT id FROM businesses b WHERE NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.business_id = b.id)`)
-    .all()) as Array<{ id: string }>;
+    .prepare(
+      `SELECT b.id FROM businesses b
+       WHERE NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.business_id = b.id) ${fBiz.clause}`
+    )
+    .all(...fBiz.args)) as Array<{ id: string }>;
   for (const b of uninitBiz) {
     await ensureBusinessSubscriptionInitialized(db, b.id);
   }
@@ -82,9 +93,10 @@ export async function getSuperAdminOverview(
        LEFT JOIN subscriptions s ON s.id = (SELECT s2.id FROM subscriptions s2 WHERE s2.business_id = b.id ORDER BY s2.created_at DESC LIMIT 1)
        LEFT JOIN licences l ON l.business_id = b.id
        LEFT JOIN trial_claims tc ON tc.business_id = b.id
+       WHERE 1 = 1 ${fBiz.clause}
        ORDER BY b.created_at DESC`
     )
-    .all()) as Array<Record<string, unknown>>;
+    .all(...fBiz.args)) as Array<Record<string, unknown>>;
 
   const nowMs = Date.now();
   const in30DaysMs = nowMs + 30 * 86_400_000;
@@ -107,11 +119,11 @@ export async function getSuperAdminOverview(
     (
       (await db
         .prepare(
-          `SELECT DISTINCT business_id FROM subscription_payments WHERE status = 'pending_verification'
+          `SELECT DISTINCT business_id FROM subscription_payments sp WHERE status = 'pending_verification' ${fSpBiz.clause}
            UNION
-           SELECT DISTINCT business_id FROM subscription_invoices WHERE status = 'pending_verification'`
+           SELECT DISTINCT business_id FROM subscription_invoices si WHERE status = 'pending_verification' ${fSiBiz.clause}`
         )
-        .all()) as Array<{ business_id: string }>
+        .all(...fSpBiz.args, ...fSiBiz.args)) as Array<{ business_id: string }>
     ).map((r) => r.business_id)
   );
 
@@ -153,6 +165,10 @@ export async function getSuperAdminOverview(
   // Revenue Analytics (strictly from verified subscription_payments — NEVER hotel customer payments!)
   const paymentWhere: string[] = ['1=1'];
   const paymentArgs: unknown[] = [];
+  if (fSpBiz.clause) {
+    paymentWhere.push(fSpBiz.clause.replace(/^\s*AND\s+/, ''));
+    paymentArgs.push(...fSpBiz.args);
+  }
   if (filters?.dateFrom) {
     paymentWhere.push('sp.created_at >= ?');
     paymentArgs.push(filters.dateFrom);
@@ -170,12 +186,15 @@ export async function getSuperAdminOverview(
     db
       .prepare(
         `SELECT
-           COALESCE(SUM(CASE WHEN sp.status = 'paid' THEN sp.amount ELSE 0 END), 0) AS gross_revenue,
-           COALESCE(SUM(CASE WHEN sp.status = 'refunded' THEN sp.amount ELSE 0 END), 0) AS refunded_amount,
+           COALESCE(SUM(CASE WHEN sp.status IN ('paid', 'refunded') THEN sp.amount ELSE 0 END), 0) AS gross_revenue,
+           COALESCE(SUM(COALESCE(
+             (SELECT SUM(ABS(l.amount)) FROM platform_subscription_ledger l WHERE l.payment_id = sp.id AND l.entry_type = 'refund'),
+             CASE WHEN sp.status = 'refunded' THEN sp.amount ELSE 0 END
+           )), 0) AS refunded_amount,
            SUM(CASE WHEN sp.status = 'failed' THEN 1 ELSE 0 END) AS failed_payments_count,
            SUM(CASE WHEN sp.status = 'pending_verification' THEN 1 ELSE 0 END) AS pending_transfers_count,
-           COALESCE(SUM(CASE WHEN sp.status = 'paid' AND si.billing_action = 'renewal' THEN sp.amount ELSE 0 END), 0) AS renewal_revenue,
-           COALESCE(SUM(CASE WHEN sp.status = 'paid' AND COALESCE(si.billing_action, 'initial') != 'renewal' THEN sp.amount ELSE 0 END), 0) AS new_sub_revenue
+           COALESCE(SUM(CASE WHEN sp.status IN ('paid', 'refunded') AND si.billing_action = 'renewal' THEN sp.amount ELSE 0 END), 0) AS renewal_revenue,
+           COALESCE(SUM(CASE WHEN sp.status IN ('paid', 'refunded') AND COALESCE(si.billing_action, 'initial') != 'renewal' THEN sp.amount ELSE 0 END), 0) AS new_sub_revenue
          FROM subscription_payments sp
          JOIN subscription_invoices si ON si.id = sp.invoice_id
          WHERE COALESCE(NULLIF(UPPER(sp.currency), ''), 'NGN') = 'NGN' AND ${paymentWhere.join(' AND ')}`
@@ -185,10 +204,13 @@ export async function getSuperAdminOverview(
       .prepare(
         `SELECT
            COALESCE(NULLIF(UPPER(sp.currency), ''), 'NGN') AS currency,
-           COALESCE(SUM(CASE WHEN sp.status = 'paid' THEN sp.amount ELSE 0 END), 0) AS gross_revenue,
-           COALESCE(SUM(CASE WHEN sp.status = 'refunded' THEN sp.amount ELSE 0 END), 0) AS refunded_amount,
-           COALESCE(SUM(CASE WHEN sp.status = 'paid' AND si.billing_action = 'renewal' THEN sp.amount ELSE 0 END), 0) AS renewal_revenue,
-           COALESCE(SUM(CASE WHEN sp.status = 'paid' AND COALESCE(si.billing_action, 'initial') != 'renewal' THEN sp.amount ELSE 0 END), 0) AS new_sub_revenue
+           COALESCE(SUM(CASE WHEN sp.status IN ('paid', 'refunded') THEN sp.amount ELSE 0 END), 0) AS gross_revenue,
+           COALESCE(SUM(COALESCE(
+             (SELECT SUM(ABS(l.amount)) FROM platform_subscription_ledger l WHERE l.payment_id = sp.id AND l.entry_type = 'refund'),
+             CASE WHEN sp.status = 'refunded' THEN sp.amount ELSE 0 END
+           )), 0) AS refunded_amount,
+           COALESCE(SUM(CASE WHEN sp.status IN ('paid', 'refunded') AND si.billing_action = 'renewal' THEN sp.amount ELSE 0 END), 0) AS renewal_revenue,
+           COALESCE(SUM(CASE WHEN sp.status IN ('paid', 'refunded') AND COALESCE(si.billing_action, 'initial') != 'renewal' THEN sp.amount ELSE 0 END), 0) AS new_sub_revenue
          FROM subscription_payments sp
          JOIN subscription_invoices si ON si.id = sp.invoice_id
          WHERE ${paymentWhere.join(' AND ')}
@@ -276,10 +298,10 @@ export async function getSuperAdminOverview(
       `SELECT si.*, b.name AS business_name
        FROM subscription_invoices si
        JOIN businesses b ON b.id = si.business_id
-       WHERE si.status IN ('unpaid', 'pending_verification')
+       WHERE si.status IN ('unpaid', 'pending_verification') ${fSiBiz.clause}
        ORDER BY si.created_at DESC LIMIT 50`
     )
-    .all()) as Array<Record<string, unknown>>;
+    .all(...fSiBiz.args)) as Array<Record<string, unknown>>;
 
   const search = (filters?.search || '').trim().toLowerCase();
   const archivedBusinessesCount = businessesRows.filter(
@@ -330,13 +352,21 @@ export async function getSuperAdminOverview(
   const [plans, promos, auditLogs, platformBank] = await Promise.all([
     listSubscriptionPlans(db, { includeArchived: true, includeInactive: true }),
     db.prepare(`SELECT * FROM promotional_offers ORDER BY created_at DESC`).all(),
-    db
-      .prepare(
-        `SELECT * FROM audit_logs
-         WHERE action LIKE 'subscription%' OR action LIKE 'licence%' OR action LIKE 'platform%' OR action LIKE 'plan%' OR business_id IS NULL
-         ORDER BY created_at DESC LIMIT 100`
-      )
-      .all(),
+    allowedBusinessIds && allowedBusinessIds.length > 0
+      ? db
+          .prepare(
+            `SELECT * FROM audit_logs
+             WHERE 1 = 1 ${fLogBiz.clause}
+             ORDER BY created_at DESC LIMIT 100`
+          )
+          .all(...fLogBiz.args)
+      : db
+          .prepare(
+            `SELECT * FROM audit_logs
+             WHERE action LIKE 'subscription%' OR action LIKE 'licence%' OR action LIKE 'platform%' OR action LIKE 'plan%' OR business_id IS NULL
+             ORDER BY created_at DESC LIMIT 100`
+          )
+          .all(),
     getPlatformBankConfig(db),
   ]);
 
@@ -357,9 +387,9 @@ export async function getSuperAdminOverview(
            COUNT(CASE WHEN p.payment_type IN ('payment','deposit') AND p.status = 'completed' THEN 1 END) AS completed_transactions_count
          FROM payments p
          JOIN businesses b ON b.id = p.business_id
-         WHERE COALESCE(NULLIF(UPPER(b.currency), ''), 'NGN') = 'NGN'`
+         WHERE COALESCE(NULLIF(UPPER(b.currency), ''), 'NGN') = 'NGN' ${fPayBiz.clause}`
       )
-      .get() as Promise<Record<string, number>>,
+      .get(...fPayBiz.args) as Promise<Record<string, number>>,
     db
       .prepare(
         `SELECT
@@ -369,9 +399,10 @@ export async function getSuperAdminOverview(
            COUNT(CASE WHEN p.payment_type IN ('payment','deposit') AND p.status = 'completed' THEN 1 END) AS tx_count
          FROM payments p
          JOIN businesses b ON b.id = p.business_id
+         WHERE 1 = 1 ${fPayBiz.clause}
          GROUP BY COALESCE(NULLIF(UPPER(b.currency), ''), 'NGN')`
       )
-      .all() as Promise<Array<Record<string, unknown>>>,
+      .all(...fPayBiz.args) as Promise<Array<Record<string, unknown>>>,
   ]);
 
   const businessOwnedVolume = {
@@ -603,22 +634,30 @@ export async function adminPerformBusinessAction(
       const newExpiresAt = addDays(base, days).toISOString();
       const graceEndsAt = addDays(newExpiresAt, Number(sub.grace_period_days || 7)).toISOString();
 
+      const currentBiz = (await tx
+        .prepare(`SELECT status, admin_status_locked FROM businesses WHERE id = ? LIMIT 1`)
+        .get(params.businessId)) as { status: string; admin_status_locked?: number } | undefined;
+      const isBusinessLockedOut =
+        Boolean(currentBiz?.admin_status_locked) ||
+        ['restricted', 'suspended', 'deactivated', 'archived'].includes(String(currentBiz?.status || ''));
+
       await tx
         .prepare(
           `UPDATE subscriptions
-           SET status = 'active', expires_at = ?, grace_ends_at = ?, last_reminder_stage = '', updated_at = ?
+           SET status = CASE WHEN ? = 1 THEN status ELSE 'active' END,
+               expires_at = ?, grace_ends_at = ?, last_reminder_stage = '', updated_at = ?
            WHERE id = ?`
         )
-        .run(newExpiresAt, graceEndsAt, nowStr, subId);
+        .run(isBusinessLockedOut ? 1 : 0, newExpiresAt, graceEndsAt, nowStr, subId);
       await tx
         .prepare(
           `UPDATE businesses
            SET status = CASE
-                 WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('deactivated', 'archived') THEN 'active'
+                 WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('restricted', 'suspended', 'deactivated', 'archived') THEN 'active'
                  ELSE status
                END,
                suspension_reason = CASE
-                 WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('deactivated', 'archived') THEN ''
+                 WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('restricted', 'suspended', 'deactivated', 'archived') THEN ''
                  ELSE suspension_reason
                END,
                updated_at = ?
@@ -630,7 +669,11 @@ export async function adminPerformBusinessAction(
         subscriptionId: subId,
         planName: String(sub.plan_name),
         expiresAt: newExpiresAt,
-        status: 'active',
+        status: isBusinessLockedOut
+          ? String(currentBiz?.status || '') === 'suspended'
+            ? 'suspended'
+            : 'cancelled'
+          : 'active',
         authorizedStaff: Number(sub.max_staff || 3),
         authorizedBranches: Number(sub.max_branches || 1),
         features: safeJsonParse<string[]>(sub.features_json, []),
@@ -691,23 +734,31 @@ export async function adminPerformBusinessAction(
           : now;
       const newExpiresAt = addDays(base, days).toISOString();
 
+      const currentBiz = (await tx
+        .prepare(`SELECT status, admin_status_locked FROM businesses WHERE id = ? LIMIT 1`)
+        .get(params.businessId)) as { status: string; admin_status_locked?: number } | undefined;
+      const isBusinessLockedOut =
+        Boolean(currentBiz?.admin_status_locked) ||
+        ['suspended', 'restricted', 'deactivated', 'archived'].includes(String(currentBiz?.status || ''));
+
       await tx
         .prepare(
           `UPDATE subscriptions
-           SET status = 'active', trial_ends_at = ?, expires_at = ?, grace_period_days = 0, grace_ends_at = ?,
+           SET status = CASE WHEN ? = 1 THEN status ELSE 'active' END,
+               trial_ends_at = ?, expires_at = ?, grace_period_days = 0, grace_ends_at = ?,
                last_reminder_stage = '', updated_at = ?
            WHERE id = ?`
         )
-        .run(newExpiresAt, newExpiresAt, newExpiresAt, nowStr, subId);
+        .run(isBusinessLockedOut ? 1 : 0, newExpiresAt, newExpiresAt, newExpiresAt, nowStr, subId);
       await tx
         .prepare(
           `UPDATE businesses
            SET status = CASE
-                 WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('suspended', 'deactivated', 'archived') THEN 'active'
+                 WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('suspended', 'restricted', 'deactivated', 'archived') THEN 'active'
                  ELSE status
                END,
                suspension_reason = CASE
-                 WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('suspended', 'deactivated', 'archived') THEN ''
+                 WHEN COALESCE(admin_status_locked, 0) = 0 AND status NOT IN ('suspended', 'restricted', 'deactivated', 'archived') THEN ''
                  ELSE suspension_reason
                END,
                trial_ends_at = ?, updated_at = ?
@@ -720,7 +771,11 @@ export async function adminPerformBusinessAction(
         subscriptionId: subId,
         planName: String(sub.plan_name),
         expiresAt: newExpiresAt,
-        status: 'active',
+        status: isBusinessLockedOut
+          ? String(currentBiz?.status || '') === 'suspended'
+            ? 'suspended'
+            : 'cancelled'
+          : 'active',
         authorizedStaff: Number(sub.max_staff || 30),
         authorizedBranches: Number(sub.max_branches || 5),
         features: safeJsonParse<string[]>(sub.features_json, []),
@@ -872,22 +927,28 @@ export async function adminRefundSubscriptionPayment(
     reason: string;
     refundAmount?: number;
     revokeLicence?: boolean;
+    executionMode?: 'gateway' | 'manual_adjustment';
     actorUserId: string;
     actorName: string;
   }
 ) {
   if (!params.reason.trim()) throw new DomainError('Refund reason is required.', 400);
-  return runAdminTx(db, params.actorUserId, (tx) =>
+  const outcome = await runAdminTx(db, params.actorUserId, (tx) =>
     createOrExecuteSubscriptionRefund(tx, {
       paymentId: params.paymentId,
       refundAmount: params.refundAmount,
       reason: params.reason,
       revokeLicence: params.revokeLicence,
       executeImmediately: true,
+      executionMode: params.executionMode,
       actorUserId: params.actorUserId,
       actorName: params.actorName,
     })
   );
+  if (outcome && 'errorStatus' in outcome && outcome.errorStatus) {
+    throw new DomainError(String(outcome.error || 'Refund execution failed'), Number(outcome.errorStatus), 'REFUND_FAILED');
+  }
+  return outcome;
 }
 
 export async function createPromoOffer(

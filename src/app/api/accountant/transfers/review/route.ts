@@ -11,7 +11,7 @@ import { PERMISSIONS } from '@/lib/auth/permissions';
 import { applyPaymentToFolio } from '@/lib/domain/folios';
 import { createNotification, recordAuditLog } from '@/lib/domain/audit';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { DomainError, handleApiError } from '@/lib/utils/format';
+import { DomainError, handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
   try {
@@ -19,7 +19,7 @@ export async function POST(req: NextRequest) {
     const session = requireAccountantSession(rawSession);
     requirePermission(session, PERMISSIONS.POS_PAYMENTS_COLLECT);
 
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
     const submissionId = String(body.submissionId || '').trim();
     const rawAction = body.action === undefined || body.action === null ? 'approve' : String(body.action);
     if (rawAction !== 'approve' && rawAction !== 'reject') {

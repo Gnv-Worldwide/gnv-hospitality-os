@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTransaction } from '@/lib/db/client';
+import { withTenantTransaction } from '@/lib/db/client';
 import { requirePermission, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import {
@@ -9,7 +9,7 @@ import {
   registerPropertyCustomer,
 } from '@/lib/domain/customers';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
@@ -21,25 +21,28 @@ export async function GET(req: NextRequest) {
     const phone = (searchParams.get('phone') || '').trim();
     const q = (searchParams.get('q') || phone).trim();
 
-    const db = await getDb();
-    const matches = await findTenantCustomers(db, session.businessId, q);
+    const payload = await withTenantTransaction(session.businessId, async (tx) => {
+      const matches = await findTenantCustomers(tx, session.businessId, q);
 
-    let exactMatch = null;
-    let history = null;
-    if (phone) {
-      const found = await findExistingCustomerByPhoneForBusiness(db, session.businessId, phone);
-      if (found) {
-        exactMatch = found;
-        history = await getCustomerHistoryForBusiness(db, {
-          businessId: session.businessId,
-          customerId: String(found.id),
-          actorUserId: session.userId,
-          actorName: session.fullName,
-        });
+      let exactMatch = null;
+      let history = null;
+      if (phone) {
+        const found = await findExistingCustomerByPhoneForBusiness(tx, session.businessId, phone);
+        if (found) {
+          exactMatch = found;
+          history = await getCustomerHistoryForBusiness(tx, {
+            businessId: session.businessId,
+            customerId: String(found.id),
+            actorUserId: session.userId,
+            actorName: session.fullName,
+          });
+        }
       }
-    }
 
-    return NextResponse.json({ matches, exactMatch, history });
+      return { matches, exactMatch, history };
+    });
+
+    return NextResponse.json(payload);
   } catch (err) {
     return handleApiError(err);
   }
@@ -51,11 +54,10 @@ export async function POST(req: NextRequest) {
     const session = requireTenantStaffSession(rawSession);
     requirePermission(session, PERMISSIONS.CUSTOMERS_MANAGE);
 
-    const body = await req.json();
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
-    const result = await withTransaction((tx) =>
-      registerPropertyCustomer(tx, {
+    const body = await parseBoundedJson<Record<string, unknown>>(req, 16 * 1024);
+    const result = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+      return registerPropertyCustomer(tx, {
         businessId: session.businessId,
         branchId: session.branchId,
         fullName: String(body.fullName || ''),
@@ -67,8 +69,8 @@ export async function POST(req: NextRequest) {
         consentMarketing: Boolean(body.consentMarketing),
         actorUserId: session.userId,
         actorName: session.fullName,
-      })
-    );
+      });
+    });
 
     return NextResponse.json(result, { status: result.alreadyExisted ? 200 : 201 });
   } catch (err) {

@@ -5,18 +5,27 @@ import { requireSession } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { createOrUpdatePlan, listSubscriptionPlans } from '@/lib/saas/plans';
 import { createPromoOffer } from '@/lib/saas/super-admin';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
     const db = await getDb();
-    await requirePlatformPermission(rawSession, PLATFORM_PERMISSIONS.SUBSCRIPTION_VIEW, { db });
-    const [plans, promos] = await Promise.all([
-      listSubscriptionPlans(db, { includeArchived: true, includeInactive: true }),
-      db.prepare(`SELECT * FROM promotional_offers ORDER BY created_at DESC`).all(),
-    ]);
-    return NextResponse.json({ plans, promos });
+    const { session: admin } = await requirePlatformPermission(
+      rawSession,
+      PLATFORM_PERMISSIONS.SUBSCRIPTION_VIEW,
+      { db }
+    );
+    const runRead = async (exec: typeof db) => {
+      const [plans, promos] = await Promise.all([
+        listSubscriptionPlans(exec, { includeArchived: true, includeInactive: true }),
+        exec.prepare(`SELECT * FROM promotional_offers ORDER BY created_at DESC`).all(),
+      ]);
+      return { plans, promos };
+    };
+    const payload =
+      db.dialect === 'postgres' ? await withPlatformAdminTransaction(admin.userId, runRead) : await runRead(db);
+    return NextResponse.json(payload);
   } catch (err) {
     return handleApiError(err);
   }
@@ -31,7 +40,7 @@ export async function POST(req: NextRequest) {
       PLATFORM_PERMISSIONS.SUBSCRIPTION_MANAGE,
       { db }
     );
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 32 * 1024);
 
     const runWrite = async (exec: typeof db) => {
       if (body.kind === 'promo') {
@@ -120,7 +129,7 @@ export async function PATCH(req: NextRequest) {
       PLATFORM_PERMISSIONS.SUBSCRIPTION_MANAGE,
       { db }
     );
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
 
     if (body.action === 'archive_plan' && body.id) {
       const runArchive = async (exec: typeof db) => {

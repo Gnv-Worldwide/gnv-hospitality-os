@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTenantTransaction } from '@/lib/db/client';
 import {
+  AuthError,
   assertBranchAccessOrAlert,
   assertSameBusinessOrAlert,
   buildSqlBranchFilter,
@@ -18,7 +19,7 @@ import {
   validateGuestRegistrationInput,
 } from '@/lib/domain/guest-registration';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError, safeJsonParse } from '@/lib/utils/format';
+import { handleApiError, MAX_GUEST_ID_JSON_REQUEST_BYTES, parseBoundedJson, safeJsonParse } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
@@ -177,20 +178,23 @@ export async function POST(req: NextRequest) {
     const session = requireTenantStaffSession(rawSession);
     requirePermission(session, PERMISSIONS.RESERVATIONS_MANAGE);
 
-    const body = await req.json();
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
-    const room = (await db.prepare(`SELECT business_id, branch_id FROM rooms WHERE id = ?`).get(String(body.roomId || ''))) as
-      | { business_id: string; branch_id: string }
-      | undefined;
-    if (!room) {
-      return NextResponse.json({ error: 'Room not found' }, { status: 404 });
-    }
-    await assertSameBusinessOrAlert(session, room.business_id, 'create walk-in reservation');
-    await assertBranchAccessOrAlert(session, room.branch_id, 'create walk-in reservation', { tx: db });
-
-    const regConfig = await getBusinessGuestRegistrationConfig(db, session.businessId);
+    const body = await parseBoundedJson<Record<string, any>>(req, MAX_GUEST_ID_JSON_REQUEST_BYTES);
     const immediateCheckIn = Boolean(body.immediateCheckIn);
+    const { regConfig, room } = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+      const foundRoom = (await tx.prepare(`SELECT business_id, branch_id FROM rooms WHERE id = ?`).get(String(body.roomId || ''))) as
+        | { business_id: string; branch_id: string }
+        | undefined;
+      if (!foundRoom) {
+        throw new AuthError('Room not found', 404, 'NOT_FOUND');
+      }
+      await assertSameBusinessOrAlert(session, foundRoom.business_id, 'create walk-in reservation');
+      await assertBranchAccessOrAlert(session, foundRoom.branch_id, 'create walk-in reservation', { tx });
+      return {
+        room: foundRoom,
+        regConfig: await getBusinessGuestRegistrationConfig(tx, session.businessId),
+      };
+    });
 
     const validation = validateGuestRegistrationInput(
       regConfig,

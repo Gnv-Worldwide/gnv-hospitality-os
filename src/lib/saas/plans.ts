@@ -158,30 +158,38 @@ export async function ensureDefaultSubscriptionPlans(db: DbClient): Promise<void
   if (countRow && Number(countRow.cnt) >= DEFAULT_PLANS.length) {
     return;
   }
-  const existing = (await db.prepare(`SELECT code FROM subscription_plans`).all()) as Array<{ code: string }>;
-  const existingCodes = new Set(existing.map((r) => r.code));
-  for (const plan of DEFAULT_PLANS) {
-    if (!existingCodes.has(plan.code)) {
-      await db
-        .prepare(
-          `INSERT INTO subscription_plans
-           (id, code, name, description, annual_price, currency, duration_days, max_staff, max_branches, features_json, promo_discount_pct, promo_label, is_custom, is_active, is_archived, sort_order)
-           VALUES (?, ?, ?, ?, ?, 'NGN', 365, ?, ?, ?, 0, '', ?, 1, 0, ?)`
-        )
-        .run(
-          plan.id,
-          plan.code,
-          plan.name,
-          plan.description,
-          plan.annual_price,
-          plan.max_staff,
-          plan.max_branches,
-          JSON.stringify(plan.features),
-          plan.is_custom,
-          plan.sort_order
-        );
+  const seedPlans = async (exec: DbClient) => {
+    const existing = (await exec.prepare(`SELECT code FROM subscription_plans`).all()) as Array<{ code: string }>;
+    const existingCodes = new Set(existing.map((r) => r.code));
+    for (const plan of DEFAULT_PLANS) {
+      if (!existingCodes.has(plan.code)) {
+        await exec
+          .prepare(
+            `INSERT INTO subscription_plans
+             (id, code, name, description, annual_price, currency, duration_days, max_staff, max_branches, features_json, promo_discount_pct, promo_label, is_custom, is_active, is_archived, sort_order)
+             VALUES (?, ?, ?, ?, ?, 'NGN', 365, ?, ?, ?, 0, '', ?, 1, 0, ?)`
+          )
+          .run(
+            plan.id,
+            plan.code,
+            plan.name,
+            plan.description,
+            plan.annual_price,
+            plan.max_staff,
+            plan.max_branches,
+            JSON.stringify(plan.features),
+            plan.is_custom,
+            plan.sort_order
+          );
+      }
     }
+  };
+  if (db.dialect === 'postgres' && !db.rlsContext) {
+    const { withPlatformAdminTransaction } = await import('@/lib/db/client');
+    await withPlatformAdminTransaction('gnv_plan_seed', seedPlans);
+    return;
   }
+  await seedPlans(db);
 }
 
 export function hydratePlanRow(row: Record<string, unknown>): SubscriptionPlanRecord {

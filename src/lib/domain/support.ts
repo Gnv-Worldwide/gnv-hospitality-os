@@ -2,11 +2,14 @@ import {
   getDb,
   newId,
   nowIso,
+  withCustomerTransaction,
   withPlatformAdminTransaction,
+  withRiderTransaction,
   withTenantTransaction,
   withTransaction,
   type DbClient,
 } from '@/lib/db/client';
+import { recordSystemAuthAuditLogRpc } from '@/lib/auth/pg-auth-rpc';
 import { AuthError } from '@/lib/auth/errors';
 import {
   assertBranchAccessOrAlert,
@@ -15,6 +18,7 @@ import {
 } from '@/lib/auth/session';
 import { isCompanyWideManagementRole, isManagementRole } from '@/lib/auth/permissions';
 import {
+  getSpecialistScopedBusinessIds,
   PLATFORM_PERMISSIONS,
   type PlatformAuthority,
 } from '@/lib/auth/platform-rbac';
@@ -549,6 +553,16 @@ export function canPlatformCallerAccessTicket(
 ): boolean {
   if (caller.isRootAdmin) return true;
 
+  // Enforce assignedBusinessIds boundary for all restricted specialists and admins
+  // before any assignee, team, tier, or role routing check can match.
+  const scopedBusinessIds = getSpecialistScopedBusinessIds(caller);
+  if (scopedBusinessIds) {
+    const ticketBusinessId = ticket.business_id ? String(ticket.business_id).trim() : '';
+    if (!ticketBusinessId || !scopedBusinessIds.includes(ticketBusinessId)) {
+      return false;
+    }
+  }
+
   const teamSaId = ticket.team_super_admin_id ? String(ticket.team_super_admin_id) : null;
   const assignedTo = ticket.assigned_to_user_id ? String(ticket.assigned_to_user_id) : null;
   const currentTier = String(ticket.current_tier || 'support_admin');
@@ -615,7 +629,13 @@ export async function runWithSessionTicketScope<T>(
   if (session.businessId) {
     return withTenantTransaction(session.businessId, fn);
   }
-  return withTransaction(fn);
+  if (session.customerId) {
+    return withCustomerTransaction(session.userId, session.customerId, fn);
+  }
+  if (session.riderId) {
+    return withRiderTransaction(session.userId, session.riderId, fn);
+  }
+  throw new AuthError('Support session scope could not be resolved safely.', 403, 'FORBIDDEN_PORTAL');
 }
 
 export function canBusinessSessionAccessTicket(
@@ -972,22 +992,40 @@ export async function createBusinessSupportTicket(
     createdAt: now,
   });
 
-  await recordAuditLog(tx, {
-    businessId: session.businessId || null,
-    branchId: resolvedBranchId,
-    actorUserId: session.userId,
-    actorName: session.fullName,
-    action: 'support_ticket_created',
-    entityType: 'support_ticket',
-    entityId: ticketId,
-    newValue: {
-      ticketRef,
-      category: routing.category,
-      priority: routing.priority,
-      severity: routing.severity,
-      targetRoleSlug: routing.targetRoleSlug,
-    },
-  });
+  if (session.businessId || session.portalType === 'platform_admin') {
+    await recordAuditLog(tx, {
+      businessId: session.businessId || null,
+      branchId: resolvedBranchId,
+      actorUserId: session.userId,
+      actorName: session.fullName,
+      action: 'support_ticket_created',
+      entityType: 'support_ticket',
+      entityId: ticketId,
+      newValue: {
+        ticketRef,
+        category: routing.category,
+        priority: routing.priority,
+        severity: routing.severity,
+        targetRoleSlug: routing.targetRoleSlug,
+      },
+    });
+  } else {
+    await recordSystemAuthAuditLogRpc(tx, {
+      branchId: resolvedBranchId,
+      actorUserId: session.userId,
+      actorName: session.fullName,
+      action: 'support_ticket_created',
+      entityType: 'support_ticket',
+      entityId: ticketId,
+      newValue: {
+        ticketRef,
+        category: routing.category,
+        priority: routing.priority,
+        severity: routing.severity,
+        targetRoleSlug: routing.targetRoleSlug,
+      },
+    });
+  }
 
   await notifyResponsibleTeam(tx, {
     targetRoleSlug: routing.targetRoleSlug,
@@ -1209,16 +1247,28 @@ export async function reopenBusinessSupportTicket(
     createdAt: now,
   });
 
-  await recordAuditLog(tx, {
-    businessId: ticket.business_id ? String(ticket.business_id) : null,
-    branchId: ticket.branch_id ? String(ticket.branch_id) : null,
-    actorUserId: session.userId,
-    actorName: session.fullName,
-    action: 'support_ticket_reopened',
-    entityType: 'support_ticket',
-    entityId: input.ticketId,
-    newValue: { reason, reopenedCount: reopenedCount + 1 },
-  });
+  if (ticket.business_id || session.portalType === 'platform_admin') {
+    await recordAuditLog(tx, {
+      businessId: ticket.business_id ? String(ticket.business_id) : null,
+      branchId: ticket.branch_id ? String(ticket.branch_id) : null,
+      actorUserId: session.userId,
+      actorName: session.fullName,
+      action: 'support_ticket_reopened',
+      entityType: 'support_ticket',
+      entityId: input.ticketId,
+      newValue: { reason, reopenedCount: reopenedCount + 1 },
+    });
+  } else {
+    await recordSystemAuthAuditLogRpc(tx, {
+      branchId: ticket.branch_id ? String(ticket.branch_id) : null,
+      actorUserId: session.userId,
+      actorName: session.fullName,
+      action: 'support_ticket_reopened',
+      entityType: 'support_ticket',
+      entityId: input.ticketId,
+      newValue: { reason, reopenedCount: reopenedCount + 1 },
+    });
+  }
 
   await notifyResponsibleTeam(tx, {
     targetRoleSlug: String(ticket.target_role_slug || 'support_admin'),
@@ -1309,16 +1359,28 @@ export async function attachFileToTicket(
     createdAt: now,
   });
 
-  await recordAuditLog(tx, {
-    businessId: isPlatform ? null : (ticket.business_id ? String(ticket.business_id) : null),
-    branchId: ticket.branch_id ? String(ticket.branch_id) : null,
-    actorUserId: caller.session.userId,
-    actorName: caller.session.fullName,
-    action: 'support_attachment_uploaded',
-    entityType: 'support_ticket_attachment',
-    entityId: attId,
-    newValue: { ticketId: input.ticketId, fileName: safeName, visibility },
-  });
+  if (isPlatform || ticket.business_id) {
+    await recordAuditLog(tx, {
+      businessId: isPlatform ? null : (ticket.business_id ? String(ticket.business_id) : null),
+      branchId: ticket.branch_id ? String(ticket.branch_id) : null,
+      actorUserId: caller.session.userId,
+      actorName: caller.session.fullName,
+      action: 'support_attachment_uploaded',
+      entityType: 'support_ticket_attachment',
+      entityId: attId,
+      newValue: { ticketId: input.ticketId, fileName: safeName, visibility },
+    });
+  } else {
+    await recordSystemAuthAuditLogRpc(tx, {
+      branchId: ticket.branch_id ? String(ticket.branch_id) : null,
+      actorUserId: caller.session.userId,
+      actorName: caller.session.fullName,
+      action: 'support_attachment_uploaded',
+      entityType: 'support_ticket_attachment',
+      entityId: attId,
+      newValue: { ticketId: input.ticketId, fileName: safeName, visibility },
+    });
+  }
 
   return {
     ok: true,
@@ -1375,11 +1437,11 @@ export async function authorizeAndReadSupportAttachment(
         target_role_slug: row.target_role_slug,
       })
     ) {
-      throw new AuthError('Forbidden: Attachment belongs to another support team.', 403, 'FORBIDDEN_CROSS_TEAM');
+      throw new AuthError('Forbidden: You are not authorized to access this attachment.', 403, 'FORBIDDEN_ATTACHMENT');
     }
   } else {
     if (String(row.visibility) === 'internal_only') {
-      throw new AuthError('Internal platform evidence is not accessible to business users.', 403, 'FORBIDDEN_INTERNAL_ATTACHMENT');
+      throw new AuthError('Forbidden: You are not authorized to access this attachment.', 403, 'FORBIDDEN_ATTACHMENT');
     }
     if (
       !canBusinessSessionAccessTicket(caller.session, {
@@ -1398,15 +1460,26 @@ export async function authorizeAndReadSupportAttachment(
     throw new DomainError('Stored attachment payload could not be located.', 404, 'ATTACHMENT_FILE_MISSING');
   }
 
-  await recordAuditLog(tx, {
-    businessId: isPlatform ? null : (row.ticket_business_id ? String(row.ticket_business_id) : null),
-    actorUserId: caller.session.userId,
-    actorName: caller.session.fullName,
-    action: 'support_attachment_downloaded',
-    entityType: 'support_ticket_attachment',
-    entityId: attachmentId,
-    newValue: { ticketId: row.ticket_id, fileName: row.file_name },
-  });
+  if (isPlatform || row.ticket_business_id) {
+    await recordAuditLog(tx, {
+      businessId: isPlatform ? null : (row.ticket_business_id ? String(row.ticket_business_id) : null),
+      actorUserId: caller.session.userId,
+      actorName: caller.session.fullName,
+      action: 'support_attachment_downloaded',
+      entityType: 'support_ticket_attachment',
+      entityId: attachmentId,
+      newValue: { ticketId: row.ticket_id, fileName: row.file_name },
+    });
+  } else {
+    await recordSystemAuthAuditLogRpc(tx, {
+      actorUserId: caller.session.userId,
+      actorName: caller.session.fullName,
+      action: 'support_attachment_downloaded',
+      entityType: 'support_ticket_attachment',
+      entityId: attachmentId,
+      newValue: { ticketId: row.ticket_id, fileName: row.file_name },
+    });
+  }
 
   return {
     bytes: fileObj.bytes,

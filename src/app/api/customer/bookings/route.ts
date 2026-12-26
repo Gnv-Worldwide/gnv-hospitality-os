@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTenantTransaction } from '@/lib/db/client';
+import { getDb, withCustomerTransaction, withTenantTransaction } from '@/lib/db/client';
 import { requireSession } from '@/lib/auth/session';
 import {
   getBusinessGuestRegistrationConfig,
@@ -11,7 +11,7 @@ import { initializePaymentWithProvider } from '@/lib/payments/providers';
 import { isBusinessPaymentMethodEnabled, PaymentMethodKey } from '@/lib/payments/business-config';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { sendBookingConfirmationEmail } from '@/lib/email/transactional-notices';
-import { generateRef, handleApiError, safeJsonParse } from '@/lib/utils/format';
+import { generateRef, handleApiError, MAX_GUEST_ID_JSON_REQUEST_BYTES, parseBoundedJson, safeJsonParse } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
@@ -22,22 +22,24 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ bookings: [] });
     }
 
-    const raw = (await db
-      .prepare(
-        `SELECT r.*, rm.room_number, rm.images_json, rc.name AS room_category, b.name AS business_name, b.slug AS business_slug, b.currency,
-                br.name AS branch_name, br.address AS branch_address,
-                gr.id AS guest_registration_id, gr.city AS guest_city, gr.country AS guest_country,
-                gr.id_type AS guest_id_type, gr.id_number_masked AS guest_id_masked
-         FROM reservations r
-         JOIN rooms rm ON rm.id = r.room_id
-         JOIN room_categories rc ON rc.id = rm.category_id
-         JOIN businesses b ON b.id = r.business_id
-         JOIN branches br ON br.id = r.branch_id
-         LEFT JOIN guest_registrations gr ON gr.reservation_id = r.id
-         WHERE r.customer_id = ?
-         ORDER BY r.created_at DESC`
-      )
-      .all(session.customerId)) as Array<Record<string, unknown>>;
+    const raw = (await withCustomerTransaction(session.userId, session.customerId, (tx) =>
+      tx
+        .prepare(
+          `SELECT r.*, rm.room_number, rm.images_json, rc.name AS room_category, b.name AS business_name, b.slug AS business_slug, b.currency,
+                  br.name AS branch_name, br.address AS branch_address,
+                  gr.id AS guest_registration_id, gr.city AS guest_city, gr.country AS guest_country,
+                  gr.id_type AS guest_id_type, gr.id_number_masked AS guest_id_masked
+           FROM reservations r
+           JOIN rooms rm ON rm.id = r.room_id
+           JOIN room_categories rc ON rc.id = rm.category_id
+           JOIN businesses b ON b.id = r.business_id
+           JOIN branches br ON br.id = r.branch_id
+           LEFT JOIN guest_registrations gr ON gr.reservation_id = r.id
+           WHERE r.customer_id = ?
+           ORDER BY r.created_at DESC`
+        )
+        .all(session.customerId)
+    )) as Array<Record<string, unknown>>;
 
     // Never leak raw identification numbers or file paths in customer bookings feed
     const bookings = raw.map((b) => ({
@@ -59,7 +61,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Customer profile required to book' }, { status: 403 });
     }
 
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, MAX_GUEST_ID_JSON_REQUEST_BYTES);
     const roomId = String(body.roomId || '');
     if (!roomId) return NextResponse.json({ error: 'A room is required to book.' }, { status: 400 });
     const db = await getDb();
@@ -98,9 +100,36 @@ export async function POST(req: NextRequest) {
       | 'online';
     const isOnlineGateway = paymentMethod === 'paystack' || paymentMethod === 'online';
 
-    await assertSubscriptionAccess(db, businessId);
+    const preflight = await withTenantTransaction(businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, businessId);
+      const regCfg = await getBusinessGuestRegistrationConfig(tx, businessId);
+      const methodKey: PaymentMethodKey =
+        paymentMethod === 'paystack' || paymentMethod === 'online'
+          ? 'paystack'
+          : paymentMethod === 'bank_transfer'
+            ? 'bank_transfer'
+            : paymentMethod === 'pos_card'
+              ? 'pos_card'
+              : 'cash';
+      const enabled = await isBusinessPaymentMethodEnabled(tx, businessId, methodKey);
+      const businessRow = (await tx
+        .prepare(
+          `SELECT b.name, b.currency, b.tax_rate, b.service_charge_rate, bp.email AS business_email
+           FROM businesses b
+           LEFT JOIN business_profiles bp ON bp.business_id = b.id
+           WHERE b.id = ?`
+        )
+        .get(businessId)) as {
+        name: string;
+        currency: string;
+        tax_rate: number;
+        service_charge_rate: number;
+        business_email?: string;
+      };
+      return { regCfg, enabled, businessRow };
+    });
 
-    const regConfig = await getBusinessGuestRegistrationConfig(db, businessId);
+    const regConfig = preflight.regCfg;
     const validation = validateGuestRegistrationInput(
       regConfig,
       {
@@ -132,37 +161,15 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const methodCheckKey: PaymentMethodKey =
-      paymentMethod === 'paystack' || paymentMethod === 'online'
-        ? 'paystack'
-        : paymentMethod === 'bank_transfer'
-          ? 'bank_transfer'
-          : paymentMethod === 'pos_card'
-            ? 'pos_card'
-            : 'cash';
-
-    if (!(await isBusinessPaymentMethodEnabled(db, businessId, methodCheckKey))) {
+    if (!preflight.enabled) {
       return NextResponse.json(
         { error: `Payment method "${paymentMethod}" is not enabled by this hotel.`, code: 'PAYMENT_METHOD_DISABLED' },
         { status: 400 }
       );
     }
 
-    const biz = (await db
-      .prepare(
-        `SELECT b.name, b.currency, b.tax_rate, b.service_charge_rate, bp.email AS business_email
-         FROM businesses b
-         LEFT JOIN business_profiles bp ON bp.business_id = b.id
-         WHERE b.id = ?`
-      )
-      .get(businessId)) as {
-      name: string;
-      currency: string;
-      tax_rate: number;
-      service_charge_rate: number;
-      business_email?: string;
-    };
-
+    const biz = preflight.businessRow;
+    const gatewayRef = generateRef('GW');
     const guestData = validation.data;
 
     const { result, registration } = await withTenantTransaction(businessId, async (tx) => {
@@ -186,6 +193,10 @@ export async function POST(req: NextRequest) {
         notes: String(body.notes || ''),
       });
 
+      await tx
+        .prepare(`UPDATE reservations SET gateway_ref = ? WHERE id = ? AND business_id = ?`)
+        .run(gatewayRef, created.reservationId, businessId);
+
       const savedReg = await saveGuestRegistrationForReservation(tx, {
         businessId,
         branchId,
@@ -200,11 +211,6 @@ export async function POST(req: NextRequest) {
 
       return { result: created, registration: savedReg };
     });
-
-    const gatewayRef = generateRef('GW');
-    await db
-      .prepare(`UPDATE reservations SET gateway_ref = ? WHERE id = ? AND business_id = ?`)
-      .run(gatewayRef, result.reservationId, businessId);
 
     const appBase = (process.env.NEXT_PUBLIC_APP_URL || '').trim().replace(/\/$/, '') || req.nextUrl.origin;
     const paymentGateway = await initializePaymentWithProvider(db, {

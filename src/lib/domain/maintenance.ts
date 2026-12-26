@@ -15,7 +15,6 @@ export type MaintenanceWorkStatus = 'open' | 'in_progress' | 'resolved' | 'close
 export type MaintenanceAssetType = 'room' | 'equipment' | 'facility' | 'general';
 export type MaintenanceAttachmentType =
   | 'photo'
-  | 'video'
   | 'document'
   | 'quotation'
   | 'invoice'
@@ -478,9 +477,16 @@ export async function attachMaintenanceFileMetadata(
     throw new DomainError('Maintenance request not found.', 404);
   }
 
+  if (String(params.attachmentType || '').toLowerCase() === 'video') {
+    throw new DomainError(
+      'Video uploads are disabled for maintenance requests. Attach PNG, JPEG, or WebP images or PDF documents up to 4 MB.',
+      400,
+      'VIDEO_UPLOADS_DISABLED'
+    );
+  }
+
   const allowedTypes: MaintenanceAttachmentType[] = [
     'photo',
-    'video',
     'document',
     'quotation',
     'invoice',

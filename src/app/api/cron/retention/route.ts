@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
+import { getDb, withPlatformAdminTransaction, withTenantTransaction } from '@/lib/db/client';
 import { authorizeCronOrSuperAdmin } from '@/lib/auth/cron';
 import { purgeExpiredGuestIdDocuments } from '@/lib/domain/guest-registration';
 import { recordAuditLog } from '@/lib/domain/audit';
-import { handleApiError } from '@/lib/utils/format';
+import { DomainError, handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 async function executeRetentionPurge(req: NextRequest, requestedBusinessId?: string) {
   const auth = await authorizeCronOrSuperAdmin(req);
@@ -15,16 +15,22 @@ async function executeRetentionPurge(req: NextRequest, requestedBusinessId?: str
   const businessScope = requestedBusinessId?.trim() || undefined;
   const result = await purgeExpiredGuestIdDocuments(db, businessScope);
 
-  if (businessScope) {
-    await recordAuditLog(db, {
-      businessId: businessScope,
+  const writeRetentionAudit = (exec: typeof db) =>
+    recordAuditLog(exec, {
+      businessId: businessScope || null,
       actorUserId: null,
       actorName: `Retention Cron (${auth.mode})`,
       action: 'guest_id_retention_cron_executed',
       entityType: 'guest_registration',
-      entityId: businessScope,
+      entityId: businessScope || 'global',
       newValue: result,
     });
+  if (businessScope) {
+    await withTenantTransaction(businessScope, writeRetentionAudit);
+  } else if (db.dialect === 'postgres') {
+    await withPlatformAdminTransaction('gnv_cron_retention', writeRetentionAudit);
+  } else {
+    await writeRetentionAudit(db);
   }
 
   return NextResponse.json({
@@ -47,7 +53,10 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json().catch(() => ({}));
+    const body = await parseBoundedJson<Record<string, any>>(req, 8 * 1024).catch((err) => {
+      if (err instanceof DomainError && err.status === 413) throw err;
+      return {} as Record<string, any>;
+    });
     const businessId = body?.businessId ? String(body.businessId) : undefined;
     return await executeRetentionPurge(req, businessId);
   } catch (err) {

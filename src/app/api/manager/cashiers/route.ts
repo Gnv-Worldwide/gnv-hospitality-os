@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
+import { withTenantTransaction } from '@/lib/db/client';
 import {
   buildSqlBranchFilter,
   hasPermission,
@@ -26,43 +26,46 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const branchId = searchParams.get('branchId') || null;
 
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
-    const scope = await resolveScopedBranchFilter(session, branchId, 'view cashier drawers and stock audits', { tx: db });
-    const fCs = buildSqlBranchFilter('cs.branch_id', scope);
-    const fSca = buildSqlBranchFilter('sca.branch_id', scope);
-    const rows = (await db
-      .prepare(
-        `SELECT cs.*, b.name AS branch_name, d.name AS department_name
-         FROM cashier_sessions cs
-         JOIN branches b ON b.id = cs.branch_id
-         JOIN departments d ON d.id = cs.department_id
-         WHERE cs.business_id = ? ${fCs.clause}
-         ORDER BY cs.opened_at DESC LIMIT 100`
-      )
-      .all(session.businessId, ...fCs.args)) as Array<Record<string, unknown>>;
+    const payload = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+      const scope = await resolveScopedBranchFilter(session, branchId, 'view cashier drawers and stock audits', { tx });
+      const fCs = buildSqlBranchFilter('cs.branch_id', scope);
+      const fSca = buildSqlBranchFilter('sca.branch_id', scope);
+      const rows = (await tx
+        .prepare(
+          `SELECT cs.*, b.name AS branch_name, d.name AS department_name
+           FROM cashier_sessions cs
+           JOIN branches b ON b.id = cs.branch_id
+           JOIN departments d ON d.id = cs.department_id
+           WHERE cs.business_id = ? ${fCs.clause}
+           ORDER BY cs.opened_at DESC LIMIT 100`
+        )
+        .all(session.businessId, ...fCs.args)) as Array<Record<string, unknown>>;
 
-    const sessions = await Promise.all(
-      rows.map(async (r) => ({
-        ...(await computeCashierDrawerMetrics(db, r)),
-        branchName: String(r.branch_name),
-        departmentName: String(r.department_name),
-      }))
-    );
+      const sessions = await Promise.all(
+        rows.map(async (r) => ({
+          ...(await computeCashierDrawerMetrics(tx, r)),
+          branchName: String(r.branch_name),
+          departmentName: String(r.department_name),
+        }))
+      );
 
-    const stockAudits = await db
-      .prepare(
-        `SELECT sca.*, p.name AS product_name, p.unit, b.name AS branch_name, d.name AS department_name
-         FROM stock_count_audits sca
-         JOIN products p ON p.id = sca.product_id
-         JOIN branches b ON b.id = sca.branch_id
-         JOIN departments d ON d.id = sca.department_id
-         WHERE sca.business_id = ? ${fSca.clause}
-         ORDER BY sca.created_at DESC LIMIT 80`
-      )
-      .all(session.businessId, ...fSca.args);
+      const stockAudits = await tx
+        .prepare(
+          `SELECT sca.*, p.name AS product_name, p.unit, b.name AS branch_name, d.name AS department_name
+           FROM stock_count_audits sca
+           JOIN products p ON p.id = sca.product_id
+           JOIN branches b ON b.id = sca.branch_id
+           JOIN departments d ON d.id = sca.department_id
+           WHERE sca.business_id = ? ${fSca.clause}
+           ORDER BY sca.created_at DESC LIMIT 80`
+        )
+        .all(session.businessId, ...fSca.args);
 
-    return NextResponse.json({ sessions, stockAudits });
+      return { sessions, stockAudits };
+    });
+
+    return NextResponse.json(payload);
   } catch (err) {
     return handleApiError(err);
   }

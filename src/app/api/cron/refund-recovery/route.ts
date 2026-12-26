@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
+import { getDb, withPlatformAdminTransaction } from '@/lib/db/client';
 import { authorizeCronOrSuperAdmin } from '@/lib/auth/cron';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { recoverStaleRefundOperations } from '@/lib/domain/refund-recovery';
@@ -35,15 +35,21 @@ async function executeRefundRecovery(req: NextRequest) {
   });
 
   const executedAt = new Date().toISOString();
-  await recordAuditLog(db, {
-    businessId: null,
-    actorUserId: null,
-    actorName: `Refund Recovery Cron (${auth.mode})`,
-    action: 'cron_refund_recovery_executed',
-    entityType: 'scheduler',
-    entityId: 'refund-recovery',
-    newValue: { ...summary, executedAt },
-  });
+  const writeRecoveryAudit = (exec: typeof db) =>
+    recordAuditLog(exec, {
+      businessId: null,
+      actorUserId: null,
+      actorName: `Refund Recovery Cron (${auth.mode})`,
+      action: 'cron_refund_recovery_executed',
+      entityType: 'scheduler',
+      entityId: 'refund-recovery',
+      newValue: { ...summary, executedAt },
+    });
+  if (db.dialect === 'postgres') {
+    await withPlatformAdminTransaction('gnv_cron_refund_recovery', writeRecoveryAudit);
+  } else {
+    await writeRecoveryAudit(db);
+  }
 
   return NextResponse.json({
     ok: true,

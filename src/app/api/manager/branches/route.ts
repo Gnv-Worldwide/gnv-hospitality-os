@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
+import { getDb, withTenantTransaction } from '@/lib/db/client';
 import {
   getTrustedEmployeeAuthority,
   requireManagementSession,
@@ -88,9 +88,9 @@ export async function PATCH(req: NextRequest) {
       return NextResponse.json(res);
     }
     if (!action && body.isActive === true) {
-      const current = (await db
-        .prepare(`SELECT status FROM branches WHERE id = ? AND business_id = ?`)
-        .get(id, session.businessId)) as { status?: string } | undefined;
+      const current = (await withTenantTransaction(session.businessId, (tx) =>
+        tx.prepare(`SELECT status FROM branches WHERE id = ? AND business_id = ?`).get(id, session.businessId)
+      )) as { status?: string } | undefined;
       if (current && current.status !== 'active') {
         const res = await reopenBranchForBusiness(session, caller, id, typeof body.reason === 'string' ? body.reason : '');
         return NextResponse.json(res);

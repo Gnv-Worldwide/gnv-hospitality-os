@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
+import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
@@ -11,7 +11,7 @@ import {
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { respondToDepartmentOrder } from '@/lib/domain/order-workflow';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function POST(
   req: NextRequest,
@@ -23,21 +23,7 @@ export async function POST(
     requirePermission(session, PERMISSIONS.POS_ORDERS_MANAGE);
 
     const { id } = await context.params;
-    const body = await req.json();
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
-
-    const deptOrder = (await db
-      .prepare(`SELECT business_id, branch_id, department_id FROM department_orders WHERE id = ?`)
-      .get(id)) as { business_id: string; branch_id: string; department_id: string } | undefined;
-
-    if (!deptOrder) {
-      return NextResponse.json({ error: 'Department order not found' }, { status: 404 });
-    }
-
-    await assertSameBusinessOrAlert(session, deptOrder.business_id, 'department order response');
-    await assertBranchAccessOrAlert(session, deptOrder.branch_id, 'department order response', { tx: db });
-    await assertDepartmentAccessOrAlert(session, deptOrder.department_id, 'order acceptance/rejection');
+    const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
 
     const action = String(body.action || '') as 'accept' | 'reject' | 'request_more_time';
     if (!['accept', 'reject', 'request_more_time'].includes(action)) {
@@ -47,18 +33,36 @@ export async function POST(
       );
     }
 
-    const result = await respondToDepartmentOrder(db, {
-      departmentOrderId: id,
-      businessId: session.businessId,
-      action,
-      estimatedPrepMinutes:
-        body.estimatedPrepMinutes !== undefined ? Number(body.estimatedPrepMinutes) : undefined,
-      reason: body.reason ? String(body.reason) : undefined,
-      actorUserId: session.userId,
-      actorName: session.fullName,
+    const outcome = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+
+      const deptOrder = (await tx
+        .prepare(`SELECT business_id, branch_id, department_id FROM department_orders WHERE id = ?`)
+        .get(id)) as { business_id: string; branch_id: string; department_id: string } | undefined;
+
+      if (!deptOrder) {
+        return { status: 404 as const, body: { error: 'Department order not found' } };
+      }
+
+      await assertSameBusinessOrAlert(session, deptOrder.business_id, 'department order response');
+      await assertBranchAccessOrAlert(session, deptOrder.branch_id, 'department order response', { tx });
+      await assertDepartmentAccessOrAlert(session, deptOrder.department_id, 'order acceptance/rejection');
+
+      const result = await respondToDepartmentOrder(tx, {
+        departmentOrderId: id,
+        businessId: session.businessId,
+        action,
+        estimatedPrepMinutes:
+          body.estimatedPrepMinutes !== undefined ? Number(body.estimatedPrepMinutes) : undefined,
+        reason: body.reason ? String(body.reason) : undefined,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+      });
+
+      return { status: 200 as const, body: { ok: true, ...result } };
     });
 
-    return NextResponse.json({ ok: true, ...result });
+    return NextResponse.json(outcome.body, { status: outcome.status });
   } catch (err) {
     return handleApiError(err);
   }

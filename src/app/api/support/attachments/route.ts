@@ -3,7 +3,13 @@ import { resolvePlatformAuthority } from '@/lib/auth/platform-rbac';
 import { requireSession } from '@/lib/auth/session';
 import { attachFileToTicket, runWithSessionTicketScope } from '@/lib/domain/support';
 import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
-import { handleApiError } from '@/lib/utils/format';
+import {
+  assertFormDataTotalWithinLimit,
+  assertMultipartPayloadWithinLimit,
+  assertUploadedFilesWithinLimits,
+  handleApiError,
+  MAX_FILE_UPLOAD_BYTES,
+} from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
   try {
@@ -13,6 +19,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Too many file uploads. Please wait.' }, { status: 429 });
     }
 
+    assertMultipartPayloadWithinLimit(req);
     const formData = await req.formData();
     const ticketId = String(formData.get('ticketId') || '').trim();
     const messageId = String(formData.get('messageId') || '').trim() || null;
@@ -27,6 +34,8 @@ export async function POST(req: NextRequest) {
     if (!(file instanceof File) || file.size <= 0) {
       return NextResponse.json({ error: 'Valid non-empty attachment file is required' }, { status: 400 });
     }
+    assertUploadedFilesWithinLimits([{ size: file.size, name: file.name }], MAX_FILE_UPLOAD_BYTES);
+    assertFormDataTotalWithinLimit(formData);
 
     const bytes = Buffer.from(await file.arrayBuffer());
     const result = await runWithSessionTicketScope(session, async (tx) => {

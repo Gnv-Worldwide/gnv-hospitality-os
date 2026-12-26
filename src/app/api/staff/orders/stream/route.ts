@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
+import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
@@ -45,61 +45,73 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
-
-    const companyWideAccess =
-      isCompanyWideManagementRole(session) || isCentralAccountingAuthority(session);
-
     const { searchParams } = new URL(req.url);
     const requestedBranchId = searchParams.get('branchId')?.trim() || '';
     const requestedDeptId = searchParams.get('departmentId')?.trim() || '';
+    const companyWideAccess =
+      isCompanyWideManagementRole(session) || isCentralAccountingAuthority(session);
 
-    // 1. Branch validation (respects delegatedBranchIds)
-    const branchScope = await resolveScopedBranchFilter(
-      session,
-      requestedBranchId || null,
-      'staff order stream branch',
-      { allowCentralAccounting: companyWideAccess, tx: db }
-    );
-    const allowedBranchSet = branchScope.allBranches ? null : new Set(branchScope.branchIds);
-    let scopedBranchId: string | null = requestedBranchId
-      ? requestedBranchId
-      : branchScope.branchIds.length === 1
-      ? branchScope.branchIds[0]
-      : null;
+    const streamScope = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
 
-    // 2. Department validation: staff assigned to a department cannot override via query params
-    const targetDeptId = requestedDeptId || (!isManagementRole(session.role) ? session.departmentId || '' : '');
-    let scopedDepartmentId = '';
+      // 1. Branch validation (respects delegatedBranchIds)
+      const branchScope = await resolveScopedBranchFilter(
+        session,
+        requestedBranchId || null,
+        'staff order stream branch',
+        { allowCentralAccounting: companyWideAccess, tx }
+      );
+      const allowedBranchSet = branchScope.allBranches ? null : new Set(branchScope.branchIds);
+      let resolvedBranchId: string | null = requestedBranchId
+        ? requestedBranchId
+        : branchScope.branchIds.length === 1
+        ? branchScope.branchIds[0]
+        : null;
 
-    if (targetDeptId) {
-      const dept = (await db
-        .prepare(`SELECT id, business_id, branch_id FROM departments WHERE id = ?`)
-        .get(targetDeptId)) as { id: string; business_id: string; branch_id: string } | undefined;
-      if (!dept) {
-        return NextResponse.json({ error: 'Department not found' }, { status: 404 });
+      // 2. Department validation: staff assigned to a department cannot override via query params
+      const targetDeptId = requestedDeptId || (!isManagementRole(session.role) ? session.departmentId || '' : '');
+      let resolvedDepartmentId = '';
+
+      if (targetDeptId) {
+        const dept = (await tx
+          .prepare(`SELECT id, business_id, branch_id FROM departments WHERE id = ?`)
+          .get(targetDeptId)) as { id: string; business_id: string; branch_id: string } | undefined;
+        if (!dept) {
+          return { errorStatus: 404 as const, error: 'Department not found' };
+        }
+        await assertSameBusinessOrAlert(session, String(dept.business_id), 'staff order stream department');
+
+        if (!companyWideAccess && !isBranchAuthorized(session, String(dept.branch_id), { allowCentralAccounting: true })) {
+          await assertBranchAccessOrAlert(session, String(dept.branch_id), 'staff order stream department', { tx });
+        }
+        if (requestedBranchId && String(dept.branch_id) !== requestedBranchId) {
+          return { errorStatus: 403 as const, error: 'Department does not belong to the requested branch.' };
+        }
+
+        await assertDepartmentAccessOrAlert(session, targetDeptId, 'staff order stream department');
+        resolvedDepartmentId = String(dept.id);
+        if (!resolvedBranchId && (!allowedBranchSet || allowedBranchSet.size <= 1)) {
+          resolvedBranchId = String(dept.branch_id);
+        }
+      } else if (session.departmentId && !isManagementRole(session.role)) {
+        resolvedDepartmentId = session.departmentId;
       }
-      await assertSameBusinessOrAlert(session, String(dept.business_id), 'staff order stream department');
 
-      if (!companyWideAccess && !isBranchAuthorized(session, String(dept.branch_id), { allowCentralAccounting: true })) {
-        await assertBranchAccessOrAlert(session, String(dept.branch_id), 'staff order stream department', { tx: db });
-      }
-      if (requestedBranchId && String(dept.branch_id) !== requestedBranchId) {
-        return NextResponse.json(
-          { error: 'Department does not belong to the requested branch.' },
-          { status: 403 }
-        );
-      }
+      return { allowedBranchSet, resolvedBranchId, resolvedDepartmentId };
+    });
 
-      await assertDepartmentAccessOrAlert(session, targetDeptId, 'staff order stream department');
-      scopedDepartmentId = String(dept.id);
-      if (!scopedBranchId && (!allowedBranchSet || allowedBranchSet.size <= 1)) {
-        scopedBranchId = String(dept.branch_id);
-      }
-    } else if (session.departmentId && !isManagementRole(session.role)) {
-      scopedDepartmentId = session.departmentId;
+    if ('errorStatus' in streamScope && streamScope.errorStatus) {
+      return NextResponse.json({ error: streamScope.error }, { status: streamScope.errorStatus });
     }
+    const {
+      allowedBranchSet,
+      resolvedBranchId: scopedBranchId,
+      resolvedDepartmentId: scopedDepartmentId,
+    } = streamScope as {
+      allowedBranchSet: Set<string> | null;
+      resolvedBranchId: string | null;
+      resolvedDepartmentId: string;
+    };
     void getAuthorizedBranchIds;
 
     const encoder = new TextEncoder();

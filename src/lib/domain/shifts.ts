@@ -563,17 +563,23 @@ export async function closeShift(
 
 export async function runAutoShiftClosingSweep(db: DbClient): Promise<number> {
   const now = nowIso();
-  const overdueShifts = (await db
-    .prepare(
-      `SELECT id FROM shifts
-       WHERE status = 'open' AND scheduled_close_at <= ?`
-    )
-    .all(now)) as Array<{ id: string }>;
+  const { withTenantTransaction } = await import('@/lib/db/client');
+  const { withPlatformReadOrWrite } = await import('@/lib/auth/pg-auth-rpc');
+  const overdueShifts = (await withPlatformReadOrWrite(db, 'gnv_shift_closing_cron', (exec) =>
+    exec
+      .prepare(
+        `SELECT s.id, s.business_id
+         FROM shifts s
+         JOIN businesses b ON b.id = s.business_id
+         WHERE s.status = 'open' AND s.scheduled_close_at <= ? AND b.status = 'active'`
+      )
+      .all(now)
+  )) as Array<{ id: string; business_id: string }>;
 
   let closedCount = 0;
   for (const s of overdueShifts) {
     try {
-      await withTransaction(async (tx) => {
+      await withTenantTransaction(s.business_id, async (tx) => {
         await closeShift(tx, {
           shiftId: s.id,
           closeType: 'automatically_closed',

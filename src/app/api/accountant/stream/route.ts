@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
+import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertSameBusinessOrAlert,
   requireAccountantSession,
@@ -19,21 +19,27 @@ export async function GET(req: NextRequest) {
     const session = requireAccountantSession(rawSession);
     const centralAccess = isCentralAccountingAuthority(session);
 
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
-
     const { searchParams } = new URL(req.url);
     const requestedBranchId = searchParams.get('branchId')?.trim() || null;
 
-    const scope = await resolveScopedBranchFilter(
-      session,
-      requestedBranchId,
-      'subscribe accountant stream',
-      { allowCentralAccounting: centralAccess, tx: db }
+    const { scopedBranchId, allowedSet } = await withTenantTransaction(
+      session.businessId,
+      async (db) => {
+        await assertSubscriptionAccess(db, session.businessId);
+        const scope = await resolveScopedBranchFilter(
+          session,
+          requestedBranchId,
+          'subscribe accountant stream',
+          { allowCentralAccounting: centralAccess, tx: db }
+        );
+        return {
+          scopedBranchId:
+            requestedBranchId ||
+            (scope.allBranches ? null : scope.branchIds.length === 1 ? scope.branchIds[0] : null),
+          allowedSet: scope.allBranches ? null : new Set(scope.branchIds),
+        };
+      }
     );
-    const scopedBranchId =
-      requestedBranchId || (scope.allBranches ? null : scope.branchIds.length === 1 ? scope.branchIds[0] : null);
-    const allowedSet = scope.allBranches ? null : new Set(scope.branchIds);
     void assertSameBusinessOrAlert;
 
     const encoder = new TextEncoder();

@@ -1,24 +1,34 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withPlatformAdminTransaction } from '@/lib/db/client';
-import { PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
+import {
+  assertBusinessInSpecialistScope,
+  PLATFORM_PERMISSIONS,
+  requirePlatformPermission,
+} from '@/lib/auth/platform-rbac';
 import { requireSession } from '@/lib/auth/session';
 import { savePlatformGatewayConfig, updatePlatformBankConfig } from '@/lib/saas/subscriptions';
 import { adminRefundSubscriptionPayment, adminReviewSubscriptionTransfer } from '@/lib/saas/super-admin';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
     const db = await getDb();
-    const { session: admin } = await requirePlatformPermission(
+    const { session: admin, authority } = await requirePlatformPermission(
       rawSession,
       PLATFORM_PERMISSIONS.BILLING_MANAGE,
       { db }
     );
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
     const action = String(body.action || '');
 
     if (action === 'review_transfer') {
+      const paymentRow = (await db
+        .prepare(`SELECT business_id FROM subscription_payments WHERE id = ? LIMIT 1`)
+        .get(String(body.paymentId || ''))) as { business_id: string } | undefined;
+      if (paymentRow) {
+        assertBusinessInSpecialistScope(authority, paymentRow.business_id, 'review transfers for this business');
+      }
       const res = await adminReviewSubscriptionTransfer(db, {
         paymentId: String(body.paymentId || ''),
         decision: body.decision === 'reject' ? 'reject' : 'approve',
@@ -30,9 +40,16 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === 'refund_payment') {
+      const paymentRow = (await db
+        .prepare(`SELECT business_id FROM subscription_payments WHERE id = ? LIMIT 1`)
+        .get(String(body.paymentId || ''))) as { business_id: string } | undefined;
+      if (paymentRow) {
+        assertBusinessInSpecialistScope(authority, paymentRow.business_id, 'refund payments for this business');
+      }
       const res = await adminRefundSubscriptionPayment(db, {
         paymentId: String(body.paymentId || ''),
         reason: String(body.reason || ''),
+        executionMode: body.executionMode === 'manual_adjustment' ? 'manual_adjustment' : body.executionMode === 'gateway' ? 'gateway' : undefined,
         actorUserId: admin.userId,
         actorName: admin.fullName,
       });

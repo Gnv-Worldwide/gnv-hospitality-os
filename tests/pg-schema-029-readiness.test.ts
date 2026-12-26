@@ -1,0 +1,566 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
+
+const TEST_DB_PATH = path.join(os.tmpdir(), `hos-schema-029-readiness-${Date.now()}.db`);
+process.env.HOSPITALITY_DB_PATH = TEST_DB_PATH;
+
+import {
+  closeDbForTest,
+  evaluatePgReadiness,
+  inspectPgRuntimeRole,
+  verifyProductionSchema020To029,
+  type PgQueryable,
+} from '@/lib/db/client';
+
+interface SimulatedCatalog {
+  tables: Map<string, { rlsEnabled: boolean; forceRls: boolean }>;
+  columns: Set<string>;
+  functions: Map<string, { isSecDef: boolean; hosAppPoolExec: boolean; rlsRoleExec: boolean }>;
+  policies: Set<string>;
+  roles: Map<
+    string,
+    {
+      isSuperuser: boolean;
+      hasBypassRls: boolean;
+      inheritEnabled: boolean;
+      canLogin: boolean;
+      hasRlsMember: boolean;
+      hasRlsAmbientUsage: boolean;
+    }
+  >;
+}
+
+const VALID_STRICT_EXPR =
+  "(business_id = NULLIF(current_setting('app.current_business_id'::text, true), ''::text))";
+
+const ALL_TABLES = [
+  'employee_invitations',
+  'ownership_transfers',
+  'security_logs',
+  'maintenance_requests',
+  'maintenance_attachments',
+  'maintenance_expenses',
+  'maintenance_events',
+  'platform_roles',
+  'platform_staff_profiles',
+  'platform_mfa_credentials',
+  'platform_staff_invitations',
+  'platform_staff_team_transfers',
+  'business_restrictions',
+  'support_ticket_escalations',
+  'support_ticket_internal_notes',
+  'support_ticket_attachments',
+  'business_risk_assessments',
+  'business_compliance_cases',
+  'support_access_grants',
+  'business_deletion_requests',
+  'support_ticket_events',
+  'support_sla_policies',
+  'business_verification_documents',
+  'business_verification_history',
+  'subscription_refund_requests',
+  'gnv_reconciliation_records',
+  'platform_health_snapshots',
+  'platform_incidents',
+  'platform_incident_events',
+  'platform_alerts',
+  'audit_logs',
+  'subscriptions',
+  'users',
+  'sessions',
+  'email_otp_codes',
+  'support_tickets',
+  'support_ticket_messages',
+  'business_email_contacts',
+  'subscription_notifications',
+  'email_delivery_logs',
+];
+
+const FORCE_RLS_TABLES = new Set([
+  'maintenance_requests',
+  'maintenance_attachments',
+  'maintenance_expenses',
+  'maintenance_events',
+  'platform_roles',
+  'platform_staff_profiles',
+  'platform_mfa_credentials',
+  'platform_staff_invitations',
+  'platform_staff_team_transfers',
+  'business_restrictions',
+  'support_ticket_escalations',
+  'support_ticket_internal_notes',
+  'support_ticket_attachments',
+  'business_risk_assessments',
+  'business_compliance_cases',
+  'support_access_grants',
+  'business_deletion_requests',
+  'support_ticket_events',
+  'support_sla_policies',
+  'subscription_notifications',
+  'email_delivery_logs',
+  'business_verification_documents',
+  'business_verification_history',
+  'subscription_refund_requests',
+  'gnv_reconciliation_records',
+  'platform_health_snapshots',
+  'platform_incidents',
+  'platform_incident_events',
+  'platform_alerts',
+  'audit_logs',
+  'employee_invitations',
+  'subscriptions',
+  'users',
+  'sessions',
+  'email_otp_codes',
+  'support_tickets',
+  'support_ticket_messages',
+  'business_email_contacts',
+]);
+
+const ALL_COLUMNS = [
+  'businesses.owner_user_id',
+  'branches.status',
+  'departments.status',
+  'branches.manager_user_id',
+  'branches.settings_json',
+  'users.must_change_password',
+  'employees.created_by_user_id',
+  'employees.activated_at',
+  'sessions.last_active_at',
+  'sessions.absolute_expires_at',
+  'sessions.mfa_verified_at',
+  'sessions.portal_scope',
+  'businesses.admin_status_locked',
+  'support_tickets.current_tier',
+  'support_tickets.team_super_admin_id',
+  'support_tickets.severity',
+  'support_tickets.target_role_slug',
+  'support_tickets.sla_response_due_at',
+  'support_tickets.client_tx_id',
+  'support_ticket_attachments.storage_provider',
+  'businesses.verification_submitted_at',
+  'subscription_plans.billing_interval',
+  'subscription_plans.upgrade_policy',
+  'licences.revoked_at',
+  'platform_subscription_ledger.reconciliation_status',
+];
+
+const ALL_FUNCTIONS: Array<[string, { isSecDef: boolean; hosAppPoolExec: boolean; rlsRoleExec: boolean }]> = [
+  ['prevent_audit_log_mutation()', { isSecDef: false, hosAppPoolExec: false, rlsRoleExec: false }],
+  ['prevent_support_ticket_event_mutation()', { isSecDef: false, hosAppPoolExec: false, rlsRoleExec: false }],
+  ['prevent_biz_verification_history_mutation()', { isSecDef: false, hosAppPoolExec: false, rlsRoleExec: false }],
+  ['prevent_platform_ledger_delete()', { isSecDef: false, hosAppPoolExec: false, rlsRoleExec: false }],
+  ['lookup_employee_invitation_by_token_hash(text)', { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: true }],
+  ['rls_rider_owns_order_delivery(text)', { isSecDef: true, hosAppPoolExec: false, rlsRoleExec: true }],
+  ['auth_check_email_exists(text)', { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false }],
+  ['auth_lookup_login_user_by_email(text)', { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false }],
+  ['auth_lookup_user_for_otp(text)', { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false }],
+  [
+    'auth_issue_email_otp(text, text, text, text, text, integer, timestamp with time zone, integer, boolean)',
+    { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false },
+  ],
+  ['auth_get_active_email_otp(text, text)', { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false }],
+  ['auth_consume_or_increment_otp(text, text)', { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false }],
+  ['auth_resolve_session_by_token_hash(text)', { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false }],
+  ['auth_get_user_session_ttl_meta(text)', { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false }],
+  [
+    'auth_create_user_session(text, text, text, text, text, text, text, timestamp with time zone, timestamp with time zone, timestamp with time zone, timestamp with time zone, text)',
+    { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false },
+  ],
+  [
+    'auth_touch_or_revoke_session(text, text, text, timestamp with time zone, timestamp with time zone)',
+    { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false },
+  ],
+  ['auth_get_user_password_state(text)', { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false }],
+  [
+    'auth_update_user_password(text, text, boolean, boolean)',
+    { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false },
+  ],
+  ['auth_mark_user_email_verified(text)', { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false }],
+  [
+    'auth_register_customer_account(text, text, text, text, text, text, text, integer)',
+    { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false },
+  ],
+  ['auth_lookup_platform_mfa_user(text)', { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false }],
+  [
+    'auth_record_system_audit_log(text, text, text, text, text, text, text, text, text, text, text, text)',
+    { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false },
+  ],
+  [
+    'auth_record_system_email_delivery_log(text, text, text, text, text, text, text, text, text, text, text, text, timestamp with time zone, timestamp with time zone)',
+    { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false },
+  ],
+  ['onboarding_lookup_registration_receipt(text)', { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false }],
+  ['public_get_platform_qr_domain()', { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false }],
+  ['public_lookup_email_contact_by_token(text)', { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false }],
+  [
+    'public_update_email_preference_by_token(text, integer, integer)',
+    { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false },
+  ],
+  ['public_resolve_qr_target(text)', { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false }],
+];
+
+const ALL_POLICIES = [
+  'audit_logs.tenant_isolation_audit_logs',
+  'platform_roles.platform_admin_only_platform_roles',
+  'platform_staff_profiles.platform_admin_only_platform_staff_profiles',
+  'platform_mfa_credentials.platform_admin_only_platform_mfa_credentials',
+  'support_sla_policies.sla_policies_read_all',
+  'support_sla_policies.sla_policies_admin_write',
+  'email_delivery_logs.tenant_isolation_email_delivery_logs',
+  'subscription_notifications.tenant_isolation_sub_notifications',
+  'subscriptions.tenant_isolation_subscriptions',
+  'gnv_reconciliation_records.platform_admin_only_gnv_reconciliation_records',
+  'platform_subscription_ledger.tenant_or_platform_platform_subscription_ledger',
+  'subscription_plans.hos_app_pool_read_subscription_plans',
+  'businesses.hos_app_pool_read_active_businesses',
+  'businesses.rls_enforced_businesses_access',
+  'users.users_rls_isolation',
+  'sessions.sessions_rls_isolation',
+  'email_otp_codes.email_otp_codes_rls_isolation',
+  'deliveries.customer_self_deliveries_select',
+  'deliveries.rider_assigned_deliveries',
+  'orders.rider_assigned_orders_select',
+  'support_tickets.tenant_isolation_support_tickets',
+  'support_ticket_messages.tenant_isolation_support_ticket_messages',
+  'support_ticket_attachments.tenant_or_platform_support_ticket_attachments',
+  'support_ticket_events.tenant_or_platform_support_ticket_events',
+];
+
+function buildComplete029Catalog(): SimulatedCatalog {
+  const tables = new Map<string, { rlsEnabled: boolean; forceRls: boolean }>();
+  for (const t of ALL_TABLES) {
+    tables.set(t, { rlsEnabled: true, forceRls: FORCE_RLS_TABLES.has(t) });
+  }
+  const functions = new Map<string, { isSecDef: boolean; hosAppPoolExec: boolean; rlsRoleExec: boolean }>();
+  for (const [sig, meta] of ALL_FUNCTIONS) {
+    functions.set(sig, { ...meta });
+  }
+  const roles = new Map<
+    string,
+    {
+      isSuperuser: boolean;
+      hasBypassRls: boolean;
+      inheritEnabled: boolean;
+      canLogin: boolean;
+      hasRlsMember: boolean;
+      hasRlsAmbientUsage: boolean;
+    }
+  >();
+  roles.set('hospitality_rls_enforced', {
+    isSuperuser: false,
+    hasBypassRls: false,
+    inheritEnabled: true,
+    canLogin: false,
+    hasRlsMember: false,
+    hasRlsAmbientUsage: false,
+  });
+  roles.set('hos_app_pool', {
+    isSuperuser: false,
+    hasBypassRls: false,
+    inheritEnabled: false,
+    canLogin: true,
+    hasRlsMember: true,
+    hasRlsAmbientUsage: false,
+  });
+
+  return {
+    tables,
+    columns: new Set(ALL_COLUMNS),
+    functions,
+    policies: new Set(ALL_POLICIES),
+    roles,
+  };
+}
+
+function makeCatalogRunner(catalog: SimulatedCatalog): PgQueryable {
+  return {
+    async query(sql: string) {
+      if (sql.includes('AS rls_019_service_role_cnt')) {
+        return {
+          rows: [
+            {
+              table_cnt: 6,
+              col_cnt: 1,
+              rls_cnt: 1,
+              perf_idx_cnt: 1,
+              integrity_cnt: 1,
+              reg_stage_cnt: 1,
+              deliv_cnt: 1,
+              ent_013_cnt: 1,
+              rls_014_cnt: 1,
+              rate_limit_016_cnt: 1,
+              trial_017_cnt: 1,
+              rls_018_pol_cnt: 1,
+              rls_018_legacy_cnt: 0,
+              rls_018_enabled_cnt: 1,
+              rls_018_unwanted_cnt: 0,
+              rls_019_service_role_cnt: 0,
+              rls_018_grants_cnt: 4,
+            },
+          ],
+        };
+      }
+      if (sql.includes('FROM pg_tables') && sql.includes("tablename = 'trial_claims'")) {
+        return { rows: [{ rowsecurity: true }] };
+      }
+      if (sql.includes('FROM pg_policies')) {
+        return {
+          rows: [
+            {
+              policyname: 'trial_claims_tenant_isolation',
+              permissive: 'PERMISSIVE',
+              roles_arr: ['hospitality_rls_enforced'],
+              cmd: 'ALL',
+              qual: VALID_STRICT_EXPR,
+              with_check: VALID_STRICT_EXPR,
+            },
+          ],
+        };
+      }
+      if (sql.includes('FROM information_schema.role_table_grants')) {
+        return {
+          rows: [
+            { grantee: 'hospitality_rls_enforced', privilege_type: 'SELECT' },
+            { grantee: 'hospitality_rls_enforced', privilege_type: 'INSERT' },
+            { grantee: 'hospitality_rls_enforced', privilege_type: 'UPDATE' },
+            { grantee: 'hospitality_rls_enforced', privilege_type: 'DELETE' },
+          ],
+        };
+      }
+      if (sql.includes('c.relforcerowsecurity AS force_rls')) {
+        return {
+          rows: Array.from(catalog.tables.entries()).map(([table_name, meta]) => ({
+            table_name,
+            rls_enabled: meta.rlsEnabled,
+            force_rls: meta.forceRls,
+          })),
+        };
+      }
+      if (sql.includes('FROM pg_catalog.pg_attribute a')) {
+        return {
+          rows: Array.from(catalog.columns).map((pair) => {
+            const [table_name, column_name] = pair.split('.');
+            return { table_name, column_name };
+          }),
+        };
+      }
+      if (sql.includes('FROM pg_catalog.pg_proc p')) {
+        return {
+          rows: Array.from(catalog.functions.entries()).map(([sig, meta]) => {
+            const idx = sig.indexOf('(');
+            return {
+              function_name: sig.slice(0, idx),
+              arg_types: sig.slice(idx + 1, -1),
+              is_secdef: meta.isSecDef,
+              hos_app_pool_exec: meta.hosAppPoolExec,
+              rls_role_exec: meta.rlsRoleExec,
+            };
+          }),
+        };
+      }
+      if (sql.includes('FROM pg_catalog.pg_policies')) {
+        return {
+          rows: Array.from(catalog.policies).map((pair) => {
+            const [table_name, policy_name] = pair.split('.');
+            return { table_name, policy_name };
+          }),
+        };
+      }
+      if (sql.includes("WHERE r.rolname IN ('hos_app_pool', 'hospitality_rls_enforced')")) {
+        return {
+          rows: Array.from(catalog.roles.entries()).map(([role_name, meta]) => ({
+            role_name,
+            is_superuser: meta.isSuperuser,
+            has_bypass_rls: meta.hasBypassRls,
+            inherit_enabled: meta.inheritEnabled,
+            can_login: meta.canLogin,
+            has_rls_member: meta.hasRlsMember,
+            has_rls_ambient_usage: meta.hasRlsAmbientUsage,
+          })),
+        };
+      }
+      return { rows: [] };
+    },
+  };
+}
+
+describe('Schema 020-029 Readiness Verification & Fail-Closed Diagnostics', () => {
+  afterAll(async () => {
+    await closeDbForTest();
+    try {
+      fs.unlinkSync(TEST_DB_PATH);
+    } catch {
+      // ignore
+    }
+  });
+
+  it('1. Accepts a complete Migration 029 schema cleanly via verifyProductionSchema020To029 and evaluatePgReadiness', async () => {
+    const runner = makeCatalogRunner(buildComplete029Catalog());
+    const diag = await verifyProductionSchema020To029(runner);
+    expect(diag.valid).toBe(true);
+    expect(diag.reasons).toEqual([]);
+    expect(diag.failedChecks).toEqual([]);
+
+    const evalRes = await evaluatePgReadiness(runner);
+    expect(evalRes.ready).toBe(true);
+    expect(evalRes.ready019).toBe(true);
+    expect(evalRes.reasons).toEqual([]);
+  });
+
+  it('2. Rejects Migration 024 baseline schema when Migrations 025-029 are missing', async () => {
+    const cat = buildComplete029Catalog();
+    // Keep only <= 024 objects
+    for (const t of [...cat.tables.keys()]) {
+      if (
+        !['employee_invitations', 'ownership_transfers', 'security_logs', 'maintenance_requests', 'maintenance_attachments', 'maintenance_expenses', 'maintenance_events', 'audit_logs', 'subscriptions', 'users', 'sessions', 'email_otp_codes', 'support_tickets', 'support_ticket_messages', 'business_email_contacts', 'subscription_notifications', 'email_delivery_logs'].includes(t)
+      ) {
+        cat.tables.delete(t);
+      }
+    }
+    for (const forceTbl of ['audit_logs', 'employee_invitations', 'subscriptions', 'users', 'sessions', 'email_otp_codes']) {
+      cat.tables.set(forceTbl, { rlsEnabled: true, forceRls: false });
+    }
+    for (const col of [...cat.columns]) {
+      if (
+        col.startsWith('sessions.') ||
+        col.startsWith('support_tickets.') ||
+        col.startsWith('subscription_plans.') ||
+        col.startsWith('licences.') ||
+        col.startsWith('platform_subscription_ledger.') ||
+        col === 'businesses.admin_status_locked' ||
+        col === 'businesses.verification_submitted_at' ||
+        col === 'support_ticket_attachments.storage_provider'
+      ) {
+        cat.columns.delete(col);
+      }
+    }
+    for (const sig of [...cat.functions.keys()]) {
+      if (!sig.startsWith('prevent_audit_log_mutation')) {
+        cat.functions.delete(sig);
+      }
+    }
+    cat.policies.clear();
+    cat.roles.delete('hos_app_pool');
+
+    const res = await evaluatePgReadiness(makeCatalogRunner(cat));
+    expect(res.ready019).toBe(true);
+    expect(res.ready).toBe(false);
+    expect(res.extendedSchemaDiag?.failedChecks).toContain('table:025:platform_roles');
+    expect(res.extendedSchemaDiag?.failedChecks).toContain('table:026:support_ticket_events');
+    expect(res.extendedSchemaDiag?.failedChecks).toContain('table:027:business_verification_documents');
+    expect(res.extendedSchemaDiag?.failedChecks).toContain('force_rls:028:audit_logs');
+    expect(res.extendedSchemaDiag?.failedChecks).toContain('role:029:hos_app_pool');
+  });
+
+  it('3. Rejects incomplete Migration 025, 026, 027, 028, and 029 states individually', async () => {
+    // 025 incomplete: missing sessions.mfa_verified_at & platform_mfa_credentials
+    const c025 = buildComplete029Catalog();
+    c025.columns.delete('sessions.mfa_verified_at');
+    c025.tables.delete('platform_mfa_credentials');
+    const r025 = await evaluatePgReadiness(makeCatalogRunner(c025));
+    expect(r025.ready).toBe(false);
+    expect(r025.extendedSchemaDiag?.failedChecks).toContain('table:025:platform_mfa_credentials');
+    expect(r025.extendedSchemaDiag?.failedChecks).toContain('column:025:sessions.mfa_verified_at');
+
+    // 026 incomplete: missing support_sla_policies & sla_response_due_at
+    const c026 = buildComplete029Catalog();
+    c026.tables.delete('support_sla_policies');
+    c026.columns.delete('support_tickets.sla_response_due_at');
+    c026.policies.delete('email_delivery_logs.tenant_isolation_email_delivery_logs');
+    const r026 = await evaluatePgReadiness(makeCatalogRunner(c026));
+    expect(r026.ready).toBe(false);
+    expect(r026.extendedSchemaDiag?.failedChecks).toContain('table:026:support_sla_policies');
+    expect(r026.extendedSchemaDiag?.failedChecks).toContain('column:026:support_tickets.sla_response_due_at');
+    expect(r026.extendedSchemaDiag?.failedChecks).toContain('policy:026:email_delivery_logs.tenant_isolation_email_delivery_logs');
+
+    // 027 incomplete: missing gnv_reconciliation_records & prevent_platform_ledger_delete
+    const c027 = buildComplete029Catalog();
+    c027.tables.delete('gnv_reconciliation_records');
+    c027.functions.delete('prevent_platform_ledger_delete()');
+    const r027 = await evaluatePgReadiness(makeCatalogRunner(c027));
+    expect(r027.ready).toBe(false);
+    expect(r027.extendedSchemaDiag?.failedChecks).toContain('table:027:gnv_reconciliation_records');
+    expect(r027.extendedSchemaDiag?.failedChecks).toContain('function:027:prevent_platform_ledger_delete()');
+
+    // 028 incomplete: missing invitation lookup RPC or FORCE RLS on subscriptions
+    const c028 = buildComplete029Catalog();
+    c028.functions.delete('lookup_employee_invitation_by_token_hash(text)');
+    c028.tables.set('subscriptions', { rlsEnabled: true, forceRls: false });
+    const r028 = await evaluatePgReadiness(makeCatalogRunner(c028));
+    expect(r028.ready).toBe(false);
+    expect(r028.extendedSchemaDiag?.failedChecks).toContain('force_rls:028:subscriptions');
+    expect(r028.extendedSchemaDiag?.failedChecks).toContain(
+      'function:028:lookup_employee_invitation_by_token_hash(text)'
+    );
+
+    // 029 incomplete: missing rider policy, missing EXECUTE grant on auth_lookup_login_user_by_email, and ambient USAGE inheritance
+    const c029 = buildComplete029Catalog();
+    c029.policies.delete('deliveries.rider_assigned_deliveries');
+    c029.functions.set('auth_lookup_login_user_by_email(text)', {
+      isSecDef: true,
+      hosAppPoolExec: false,
+      rlsRoleExec: false,
+    });
+    c029.roles.set('hos_app_pool', {
+      isSuperuser: false,
+      hasBypassRls: false,
+      inheritEnabled: false,
+      canLogin: true,
+      hasRlsMember: true,
+      hasRlsAmbientUsage: true,
+    });
+    const r029 = await evaluatePgReadiness(makeCatalogRunner(c029));
+    expect(r029.ready).toBe(false);
+    expect(r029.extendedSchemaDiag?.failedChecks).toContain('policy:029:deliveries.rider_assigned_deliveries');
+    expect(r029.extendedSchemaDiag?.failedChecks).toContain(
+      'function_grant_hos_app_pool:029:auth_lookup_login_user_by_email'
+    );
+    expect(r029.extendedSchemaDiag?.failedChecks).toContain(
+      'role_membership:029:hos_app_pool_to_hospitality_rls_enforced'
+    );
+  });
+
+  it('4. Rejects missing SECURITY DEFINER flag, missing FORCE RLS, and privileged database identity', async () => {
+    const missingSecDef = buildComplete029Catalog();
+    missingSecDef.functions.set('public_resolve_qr_target(text)', {
+      isSecDef: false,
+      hosAppPoolExec: true,
+      rlsRoleExec: false,
+    });
+    const resSecDef = await evaluatePgReadiness(makeCatalogRunner(missingSecDef));
+    expect(resSecDef.ready).toBe(false);
+    expect(resSecDef.extendedSchemaDiag?.failedChecks).toContain('function_secdef:029:public_resolve_qr_target');
+
+    const missingForceRls = buildComplete029Catalog();
+    missingForceRls.tables.set('users', { rlsEnabled: true, forceRls: false });
+    const resForce = await evaluatePgReadiness(makeCatalogRunner(missingForceRls));
+    expect(resForce.ready).toBe(false);
+    expect(resForce.extendedSchemaDiag?.failedChecks).toContain('force_rls:029:users');
+
+    const wrongRoleDiag = await inspectPgRuntimeRole({
+      async query() {
+        return {
+          rows: [
+            {
+              current_user: 'postgres',
+              session_user: 'postgres',
+              role_name: 'postgres',
+              is_superuser: false,
+              has_bypass_rls: true,
+              can_create_db: true,
+              can_create_role: true,
+              inherit_enabled: true,
+              member_of_rls_role: true,
+            },
+          ],
+        };
+      },
+    });
+    expect(wrongRoleDiag.restrictedRuntimeCompliant).toBe(false);
+    expect(wrongRoleDiag.reasons.some((r) => r.includes('postgres'))).toBe(true);
+    expect(wrongRoleDiag.reasons.some((r) => r.includes('BYPASSRLS'))).toBe(true);
+  });
+});

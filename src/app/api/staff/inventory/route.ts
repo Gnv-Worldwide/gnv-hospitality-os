@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTransaction } from '@/lib/db/client';
+import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
@@ -15,7 +15,7 @@ import { MovementType, recordStockMovement } from '@/lib/domain/inventory';
 import { createLossPreventionAlert } from '@/lib/domain/loss-prevention';
 import { getOrCreateOpenShift } from '@/lib/domain/shifts';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
@@ -30,32 +30,35 @@ export async function GET(req: NextRequest) {
     }
     await assertDepartmentAccessOrAlert(session, departmentId, 'view department inventory');
 
-    const db = await getDb();
-    const deptRow = (await db
-      .prepare(`SELECT id, branch_id FROM departments WHERE id = ? AND business_id = ?`)
-      .get(departmentId, session.businessId)) as { id: string; branch_id: string } | undefined;
-    if (!deptRow) {
-      return NextResponse.json({ error: 'Department not found' }, { status: 404 });
-    }
-    await assertBranchAccessOrAlert(session, deptRow.branch_id, 'view department inventory', { tx: db });
-    const products = await db
-      .prepare(
-        `SELECT * FROM products WHERE business_id = ? AND department_id = ? AND is_active = 1 ORDER BY name ASC`
-      )
-      .all(session.businessId, departmentId);
+    const outcome = await withTenantTransaction(session.businessId, async (tx) => {
+      const deptRow = (await tx
+        .prepare(`SELECT id, branch_id FROM departments WHERE id = ? AND business_id = ?`)
+        .get(departmentId, session.businessId)) as { id: string; branch_id: string } | undefined;
+      if (!deptRow) {
+        return { status: 404 as const, body: { error: 'Department not found' } };
+      }
+      await assertBranchAccessOrAlert(session, deptRow.branch_id, 'view department inventory', { tx });
+      const products = await tx
+        .prepare(
+          `SELECT * FROM products WHERE business_id = ? AND department_id = ? AND is_active = 1 ORDER BY name ASC`
+        )
+        .all(session.businessId, departmentId);
 
-    const movements = await db
-      .prepare(
-        `SELECT sm.*, p.name AS product_name, p.unit, u.full_name AS performed_by_name
-         FROM stock_movements sm
-         JOIN products p ON p.id = sm.product_id
-         LEFT JOIN users u ON u.id = sm.performed_by_user_id
-         WHERE sm.business_id = ? AND sm.department_id = ?
-         ORDER BY sm.created_at DESC LIMIT 80`
-      )
-      .all(session.businessId, departmentId);
+      const movements = await tx
+        .prepare(
+          `SELECT sm.*, p.name AS product_name, p.unit, u.full_name AS performed_by_name
+           FROM stock_movements sm
+           JOIN products p ON p.id = sm.product_id
+           LEFT JOIN users u ON u.id = sm.performed_by_user_id
+           WHERE sm.business_id = ? AND sm.department_id = ?
+           ORDER BY sm.created_at DESC LIMIT 80`
+        )
+        .all(session.businessId, departmentId);
 
-    return NextResponse.json({ products, movements });
+      return { status: 200 as const, body: { products, movements } };
+    });
+
+    return NextResponse.json(outcome.body, { status: outcome.status });
   } catch (err) {
     return handleApiError(err);
   }
@@ -65,81 +68,78 @@ export async function POST(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
     const session = requireTenantStaffSession(rawSession);
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
 
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
-    const product = (await db
-      .prepare(`SELECT id, business_id, branch_id, department_id, name FROM products WHERE id = ?`)
-      .get(String(body.productId || ''))) as
-      | { id: string; business_id: string; branch_id: string; department_id: string; name: string }
-      | undefined;
+    const outcome = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+      const product = (await tx
+        .prepare(`SELECT id, business_id, branch_id, department_id, name FROM products WHERE id = ?`)
+        .get(String(body.productId || ''))) as
+        | { id: string; business_id: string; branch_id: string; department_id: string; name: string }
+        | undefined;
 
-    if (!product) {
-      return NextResponse.json({ error: 'Product not found' }, { status: 404 });
-    }
-
-    await assertSameBusinessOrAlert(session, product.business_id, 'staff inventory movement');
-    await assertBranchAccessOrAlert(session, product.branch_id, 'staff inventory movement', { tx: db });
-    await assertBranchOperational(db, session.businessId, product.branch_id, 'staff inventory movement', {
-      allowTemporarilyClosed: true,
-    });
-    await assertDepartmentAccessOrAlert(session, product.department_id, 'staff inventory movement');
-
-    if (body.action === 'toggle_availability') {
-      requirePermission(session, PERMISSIONS.POS_ORDERS_MANAGE);
-      const isAvail = body.isAvailable ? 1 : 0;
-      await db.prepare(`UPDATE products SET is_available = ?, updated_at = datetime('now') WHERE id = ? AND business_id = ?`).run(
-        isAvail,
-        product.id,
-        session.businessId
-      );
-      return NextResponse.json({ ok: true, isAvailable: Boolean(isAvail) });
-    }
-
-    const movementType = String(body.movementType || 'wastage') as MovementType;
-    const rawQty = Number(body.quantity || 0);
-    if (rawQty <= 0) {
-      return NextResponse.json({ error: 'Quantity must be positive' }, { status: 400 });
-    }
-
-    if (movementType === 'received') {
-      if (!hasPermission(session, PERMISSIONS.INVENTORY_RECEIVE)) {
-        await createLossPreventionAlert(db, {
-          businessId: session.businessId,
-          branchId: product.branch_id,
-          departmentId: product.department_id,
-          employeeUserId: session.userId,
-          alertType: 'unauthorized_stock_change_attempt',
-          riskLevel: 'high',
-          explanation: `${session.fullName} attempted to record stock received for ${product.name} without INVENTORY_RECEIVE permission.`,
-        });
-        return NextResponse.json({ error: 'You are not authorized to receive stock' }, { status: 403 });
+      if (!product) {
+        return { status: 404 as const, body: { error: 'Product not found' } };
       }
-    } else if (movementType === 'adjusted') {
-      if (!hasPermission(session, PERMISSIONS.INVENTORY_ADJUST) && !hasPermission(session, PERMISSIONS.INVENTORY_APPROVE)) {
-        await createLossPreventionAlert(db, {
-          businessId: session.businessId,
-          branchId: product.branch_id,
-          departmentId: product.department_id,
-          employeeUserId: session.userId,
-          alertType: 'unauthorized_stock_change_attempt',
-          riskLevel: 'high',
-          explanation: `${session.fullName} attempted an unauthorized stock adjustment on ${product.name}.`,
-        });
-        return NextResponse.json({ error: 'Management authorization required to adjust stock' }, { status: 403 });
+
+      await assertSameBusinessOrAlert(session, product.business_id, 'staff inventory movement');
+      await assertBranchAccessOrAlert(session, product.branch_id, 'staff inventory movement', { tx });
+      await assertBranchOperational(tx, session.businessId, product.branch_id, 'staff inventory movement', {
+        allowTemporarilyClosed: true,
+      });
+      await assertDepartmentAccessOrAlert(session, product.department_id, 'staff inventory movement');
+
+      if (body.action === 'toggle_availability') {
+        requirePermission(session, PERMISSIONS.POS_ORDERS_MANAGE);
+        const isAvail = body.isAvailable ? 1 : 0;
+        await tx
+          .prepare(`UPDATE products SET is_available = ?, updated_at = datetime('now') WHERE id = ? AND business_id = ?`)
+          .run(isAvail, product.id, session.businessId);
+        return { status: 200 as const, body: { ok: true, isAvailable: Boolean(isAvail) } };
       }
-    } else {
-      requirePermission(session, PERMISSIONS.INVENTORY_WASTAGE);
-    }
 
-    const isPositive =
-      movementType === 'received' ||
-      movementType === 'returned' ||
-      (movementType === 'adjusted' && body.direction === 'increase');
-    const quantityDelta = isPositive ? rawQty : -rawQty;
+      const movementType = String(body.movementType || 'wastage') as MovementType;
+      const rawQty = Number(body.quantity || 0);
+      if (rawQty <= 0) {
+        return { status: 400 as const, body: { error: 'Quantity must be positive' } };
+      }
 
-    const result = await withTransaction(async (tx) => {
+      if (movementType === 'received') {
+        if (!hasPermission(session, PERMISSIONS.INVENTORY_RECEIVE)) {
+          await createLossPreventionAlert(tx, {
+            businessId: session.businessId,
+            branchId: product.branch_id,
+            departmentId: product.department_id,
+            employeeUserId: session.userId,
+            alertType: 'unauthorized_stock_change_attempt',
+            riskLevel: 'high',
+            explanation: `${session.fullName} attempted to record stock received for ${product.name} without INVENTORY_RECEIVE permission.`,
+          });
+          return { status: 403 as const, body: { error: 'You are not authorized to receive stock' } };
+        }
+      } else if (movementType === 'adjusted') {
+        if (!hasPermission(session, PERMISSIONS.INVENTORY_ADJUST) && !hasPermission(session, PERMISSIONS.INVENTORY_APPROVE)) {
+          await createLossPreventionAlert(tx, {
+            businessId: session.businessId,
+            branchId: product.branch_id,
+            departmentId: product.department_id,
+            employeeUserId: session.userId,
+            alertType: 'unauthorized_stock_change_attempt',
+            riskLevel: 'high',
+            explanation: `${session.fullName} attempted an unauthorized stock adjustment on ${product.name}.`,
+          });
+          return { status: 403 as const, body: { error: 'Management authorization required to adjust stock' } };
+        }
+      } else {
+        requirePermission(session, PERMISSIONS.INVENTORY_WASTAGE);
+      }
+
+      const isPositive =
+        movementType === 'received' ||
+        movementType === 'returned' ||
+        (movementType === 'adjusted' && body.direction === 'increase');
+      const quantityDelta = isPositive ? rawQty : -rawQty;
+
       const shift = await getOrCreateOpenShift(tx, {
         businessId: session.businessId,
         branchId: product.branch_id,
@@ -147,7 +147,7 @@ export async function POST(req: NextRequest) {
         openedByUserId: session.userId,
       });
 
-      return recordStockMovement(tx, {
+      const movement = await recordStockMovement(tx, {
         businessId: session.businessId,
         branchId: product.branch_id,
         departmentId: product.department_id,
@@ -161,9 +161,11 @@ export async function POST(req: NextRequest) {
         approvedByUserId: hasPermission(session, PERMISSIONS.INVENTORY_APPROVE) ? session.userId : null,
         clientTxId: body.clientTxId || null,
       });
+
+      return { status: 201 as const, body: movement };
     });
 
-    return NextResponse.json(result, { status: 201 });
+    return NextResponse.json(outcome.body, { status: outcome.status });
   } catch (err) {
     return handleApiError(err);
   }

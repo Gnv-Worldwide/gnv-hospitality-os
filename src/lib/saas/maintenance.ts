@@ -1,5 +1,5 @@
 import type { DbClient } from '@/lib/db/client';
-import { nowIso, withTenantTransaction } from '@/lib/db/client';
+import { nowIso, withPlatformAdminTransaction, withTenantTransaction } from '@/lib/db/client';
 import { recordAuditLog } from '@/lib/domain/audit';
 import {
   getPlatformEmailSettings,
@@ -54,14 +54,19 @@ export async function runSubscriptionLifecycleSweep(
   const emailSettings = await getPlatformEmailSettings(db);
   const configuredIntervals = [...emailSettings.reminderIntervals].sort((a, b) => a - b); // ascending: e.g. [0, 1, 3, 7, 14, 30]
 
-  const rows = (await db
-    .prepare(
-      `SELECT s.*, b.name AS business_name, b.timezone AS business_timezone
-       FROM subscriptions s
-       JOIN businesses b ON b.id = s.business_id
-       WHERE s.status IN ('active', 'expiring_soon', 'grace_period', 'expired') AND s.expires_at IS NOT NULL`
-    )
-    .all()) as Array<Record<string, unknown>>;
+  const { withPlatformReadOrWrite } = await import('@/lib/auth/pg-auth-rpc');
+  const rows = (await withPlatformReadOrWrite(db, 'gnv_subscription_cron', (exec) =>
+    exec
+      .prepare(
+        `SELECT s.*, b.name AS business_name, b.timezone AS business_timezone, b.status AS business_status
+         FROM subscriptions s
+         JOIN businesses b ON b.id = s.business_id
+         WHERE s.status IN ('active', 'expiring_soon', 'grace_period', 'expired')
+           AND COALESCE(b.status, 'active') NOT IN ('archived', 'deactivated')
+           AND s.expires_at IS NOT NULL`
+      )
+      .all()
+  )) as Array<Record<string, unknown>>;
 
   const result: LifecycleSweepResult = {
     checked: rows.length,
@@ -87,6 +92,7 @@ export async function runSubscriptionLifecycleSweep(
     const businessId = String(sub.business_id);
     const bizName = String(sub.business_name);
     const bizTz = String(sub.business_timezone || 'Africa/Lagos');
+    const bizStatus = String(sub.business_status || 'active');
     const planName = String(sub.plan_name);
     const status = String(sub.status);
     const isTrial = Number(sub.is_trial || 0) === 1;
@@ -106,42 +112,53 @@ export async function runSubscriptionLifecycleSweep(
     if (isTrial) {
       if (nowMs >= expMs) {
         if (status !== 'expired' || lastStage !== 'trial_expired') {
-          const deferredTrialExpiredNotice = await withTenantTransaction(businessId, async (tx) => {
-            await tx
-              .prepare(
-                `UPDATE subscriptions
-                 SET status = 'expired', grace_period_days = 0, grace_ends_at = ?, last_reminder_stage = 'trial_expired', updated_at = ?
-                 WHERE id = ?`
-              )
-              .run(expiresAtStr, nowStr, subId);
-            await tx
-              .prepare(`UPDATE licences SET status = 'expired', updated_at = ? WHERE subscription_id = ?`)
-              .run(nowStr, subId);
+      const deferredTrialExpiredNotice = await withTenantTransaction(businessId, async (tx) => {
+        const lockedSub = (await tx
+          .prepare(
+            `SELECT status, last_reminder_stage FROM subscriptions WHERE id = ? AND business_id = ? LIMIT 1${
+              tx.dialect === 'postgres' ? ' FOR UPDATE' : ''
+            }`
+          )
+          .get(subId, businessId)) as { status: string; last_reminder_stage: string | null } | undefined;
+        if (!lockedSub || (lockedSub.status === 'expired' && lockedSub.last_reminder_stage === 'trial_expired')) {
+          return null;
+        }
+        const liveStatus = lockedSub.status;
+        await tx
+          .prepare(
+            `UPDATE subscriptions
+             SET status = 'expired', grace_period_days = 0, grace_ends_at = ?, last_reminder_stage = 'trial_expired', updated_at = ?
+             WHERE id = ?`
+          )
+          .run(expiresAtStr, nowStr, subId);
+        await tx
+          .prepare(`UPDATE licences SET status = 'expired', updated_at = ? WHERE subscription_id = ?`)
+          .run(nowStr, subId);
 
-            if (status !== 'expired') {
-              await recordAuditLog(tx, {
-                businessId,
-                actorName: 'GNV Subscription Scheduler',
-                action: 'trial_auto_expired',
-                entityType: 'subscription',
-                entityId: subId,
-                previousValue: { status },
-                newValue: { status: 'expired', trialEndsAt: expiresAtStr },
-              });
-            }
-
-            return dispatchSubscriptionNotification(tx, {
-              businessId,
-              subscriptionId: subId,
-              milestone: 'trial_expired',
-              title: `Your 7-Day Free Trial Has Expired (${bizName})`,
-              message: `Your 7-day Enterprise trial ended on ${expiresAtStr.slice(0, 10)}. All business records, guest profiles, inventory, and reports remain safely preserved—select Essential, Professional, or Enterprise to unlock operations.`,
-              notifyPlatformAdmins: true,
-              adminTitle: `7-Day Free Trial Expired: ${bizName}`,
-              adminMessage: `${bizName} completed its 7-day trial without converting yet (data preserved, operations restricted).`,
-              deferExternalDispatch: true,
-            });
+        if (liveStatus !== 'expired') {
+          await recordAuditLog(tx, {
+            businessId,
+            actorName: 'GNV Subscription Scheduler',
+            action: 'trial_auto_expired',
+            entityType: 'subscription',
+            entityId: subId,
+            previousValue: { status: liveStatus },
+            newValue: { status: 'expired', trialEndsAt: expiresAtStr },
           });
+        }
+
+        return dispatchSubscriptionNotification(tx, {
+          businessId,
+          subscriptionId: subId,
+          milestone: 'trial_expired',
+          title: `Your 7-Day Free Trial Has Expired (${bizName})`,
+          message: `Your 7-day Enterprise trial ended on ${expiresAtStr.slice(0, 10)}. All business records, guest profiles, inventory, and reports remain safely preserved—select Essential, Professional, or Enterprise to unlock operations.`,
+          notifyPlatformAdmins: true,
+          adminTitle: `7-Day Free Trial Expired: ${bizName}`,
+          adminMessage: `${bizName} completed its 7-day trial without converting yet (data preserved, operations restricted).`,
+          deferExternalDispatch: true,
+        });
+      });
           if (deferredTrialExpiredNotice) {
             await deliverDeferredSubscriptionNotice(db, deferredTrialExpiredNotice);
           }
@@ -234,10 +251,21 @@ export async function runSubscriptionLifecycleSweep(
       continue;
     }
 
-    // 1. Expired past grace period -> LOCKED ('expired') + post-expiry renewal email
+      // 1. Expired past grace period -> LOCKED ('expired') + post-expiry renewal email
     if (nowMs >= graceMs) {
       if (status !== 'expired') {
         const deferredExpiredNotice = await withTenantTransaction(businessId, async (tx) => {
+          const lockedSub = (await tx
+            .prepare(
+              `SELECT status FROM subscriptions WHERE id = ? AND business_id = ? LIMIT 1${
+                tx.dialect === 'postgres' ? ' FOR UPDATE' : ''
+              }`
+            )
+            .get(subId, businessId)) as { status: string } | undefined;
+          if (!lockedSub || lockedSub.status === 'expired') {
+            return null;
+          }
+          const liveStatus = lockedSub.status;
           await tx
             .prepare(
               `UPDATE subscriptions SET status = 'expired', last_reminder_stage = 'expired', updated_at = ? WHERE id = ?`
@@ -253,7 +281,7 @@ export async function runSubscriptionLifecycleSweep(
             action: 'subscription_auto_expired',
             entityType: 'subscription',
             entityId: subId,
-            previousValue: { status },
+            previousValue: { status: liveStatus },
             newValue: { status: 'expired', expiredAt: expiresAtStr, graceEndedAt: graceEndsAtStr },
           });
 
@@ -271,11 +299,11 @@ export async function runSubscriptionLifecycleSweep(
         });
         if (deferredExpiredNotice) {
           await deliverDeferredSubscriptionNotice(db, deferredExpiredNotice);
+          result.movedToExpired += 1;
         }
-        result.movedToExpired += 1;
       }
 
-      if (emailSettings.sendPostExpiryReminder) {
+      if (emailSettings.sendPostExpiryReminder && bizStatus !== 'suspended') {
         const postRes = await sendSubscriptionReminderEmail(db, {
           businessId,
           businessName: bizName,
@@ -298,6 +326,17 @@ export async function runSubscriptionLifecycleSweep(
     // 2. Past expiry date, inside grace period -> 'grace_period'
     if (nowMs >= expMs && nowMs < graceMs && status !== 'grace_period') {
       const deferredGraceNotice = await withTenantTransaction(businessId, async (tx) => {
+        const lockedSub = (await tx
+          .prepare(
+            `SELECT status FROM subscriptions WHERE id = ? AND business_id = ? LIMIT 1${
+              tx.dialect === 'postgres' ? ' FOR UPDATE' : ''
+            }`
+          )
+          .get(subId, businessId)) as { status: string } | undefined;
+        if (!lockedSub || lockedSub.status === 'grace_period' || lockedSub.status === 'expired') {
+          return null;
+        }
+        const liveStatus = lockedSub.status;
         await tx
           .prepare(
             `UPDATE subscriptions SET status = 'grace_period', grace_ends_at = ?, last_reminder_stage = 'grace', updated_at = ? WHERE id = ?`
@@ -313,7 +352,7 @@ export async function runSubscriptionLifecycleSweep(
           action: 'subscription_entered_grace_period',
           entityType: 'subscription',
           entityId: subId,
-          previousValue: { status },
+          previousValue: { status: liveStatus },
           newValue: { status: 'grace_period', graceEndsAt: graceEndsAtStr },
         });
 
@@ -329,26 +368,28 @@ export async function runSubscriptionLifecycleSweep(
       });
       if (deferredGraceNotice) {
         await deliverDeferredSubscriptionNotice(db, deferredGraceNotice);
+        if (bizStatus !== 'suspended') {
+          await sendSubscriptionReminderEmail(db, {
+            businessId,
+            businessName: bizName,
+            subscriptionId: subId,
+            planName,
+            expiryDateIso: expiresAtStr,
+            daysRemaining: 0,
+            intervalKey: '0d',
+            subject: `Urgent: Your HOSPITALITY OS Subscription Expired Today (${graceDays}-Day Grace Active)`,
+            heading: `Subscription Grace Period Active — {{business_name}}`,
+            bodyHtml: `<p>Dear <strong>{{business_name}}</strong>,</p><p>Your <strong>{{plan_name}}</strong> annual subscription reached its expiry date (<strong>{{expiry_date}}</strong>). You are currently inside a ${graceDays}-day grace period ending ${graceEndsAtStr.slice(0, 10)}.</p><p>Please renew now via Paystack or Bank Transfer to avoid any operational disruption.</p>`,
+          });
+        }
+        result.movedToGrace += 1;
       }
-
-      await sendSubscriptionReminderEmail(db, {
-        businessId,
-        businessName: bizName,
-        subscriptionId: subId,
-        planName,
-        expiryDateIso: expiresAtStr,
-        daysRemaining: 0,
-        intervalKey: '0d',
-        subject: `Urgent: Your HOSPITALITY OS Subscription Expired Today (${graceDays}-Day Grace Active)`,
-        heading: `Subscription Grace Period Active — {{business_name}}`,
-        bodyHtml: `<p>Dear <strong>{{business_name}}</strong>,</p><p>Your <strong>{{plan_name}}</strong> annual subscription reached its expiry date (<strong>{{expiry_date}}</strong>). You are currently inside a ${graceDays}-day grace period ending ${graceEndsAtStr.slice(0, 10)}.</p><p>Please renew now via Paystack or Bank Transfer to avoid any operational disruption.</p>`,
-      });
-      result.movedToGrace += 1;
       continue;
     }
 
     // 3. Proactive configurable reminders (default: 30d, 14d, 7d, 3d, 1d, 0d) before expiry
-    if (nowMs < expMs || daysLeft === 0) {
+    //    Do not issue proactive renewal invoices or reminder emails for suspended businesses
+    if (bizStatus !== 'suspended' && (nowMs < expMs || daysLeft === 0)) {
       // Find the tightest matching configured interval threshold (e.g. if daysLeft=2, tightest interval >= 2 is 3d)
       const matchedInterval = configuredIntervals.find((threshold) => daysLeft <= threshold);
       if (matchedInterval === undefined) continue;
@@ -373,6 +414,19 @@ export async function runSubscriptionLifecycleSweep(
       const milestone: SubscriptionMilestone = milestoneMap[matchedInterval] || 'reminder_7d';
 
       const deferredReminderNotice: DeferredSubscriptionNotice | null = await withTenantTransaction(businessId, async (tx) => {
+        const lockedSub = (await tx
+          .prepare(
+            `SELECT status, last_reminder_stage FROM subscriptions WHERE id = ? AND business_id = ? LIMIT 1${
+              tx.dialect === 'postgres' ? ' FOR UPDATE' : ''
+            }`
+          )
+          .get(subId, businessId)) as { status: string; last_reminder_stage: string | null } | undefined;
+        if (!lockedSub) return null;
+        const liveLast = String(lockedSub.last_reminder_stage || '');
+        if (liveLast === stageKey) return null;
+        const liveNum = liveLast.match(/^(\d+)d$/);
+        if (liveNum && Number(liveNum[1]) < matchedInterval) return null;
+
         await tx
           .prepare(
             `UPDATE subscriptions SET status = 'expiring_soon', last_reminder_stage = ?, updated_at = ? WHERE id = ?`
@@ -455,14 +509,20 @@ export async function runScheduledMaintenance(db: DbClient, referenceDate: Date 
   const guestIdRetention = await purgeExpiredGuestIdDocuments(db);
   const autoClosedShifts = await runAutoShiftClosingSweep(db);
   const timestamp = nowIso();
-  await recordAuditLog(db, {
-    businessId: null,
-    actorUserId: null,
-    actorName: 'Platform Scheduled Maintenance',
-    action: 'scheduled_maintenance_sweep_executed',
-    entityType: 'scheduler',
-    entityId: 'maintenance',
-    newValue: { timestamp, lifecycle, emailQueue, guestIdRetention, autoClosedShifts },
-  });
+  const writeMaintenanceAudit = async (exec: DbClient) =>
+    recordAuditLog(exec, {
+      businessId: null,
+      actorUserId: null,
+      actorName: 'Platform Scheduled Maintenance',
+      action: 'scheduled_maintenance_sweep_executed',
+      entityType: 'scheduler',
+      entityId: 'maintenance',
+      newValue: { timestamp, lifecycle, emailQueue, guestIdRetention, autoClosedShifts },
+    });
+  if (db.dialect === 'postgres') {
+    await withPlatformAdminTransaction('gnv_platform_scheduler', writeMaintenanceAudit);
+  } else {
+    await writeMaintenanceAudit(db);
+  }
   return { timestamp, lifecycle, emailQueue, guestIdRetention, autoClosedShifts };
 }

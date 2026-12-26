@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/db/client';
 import { authorizeCronOrSuperAdmin } from '@/lib/auth/cron';
 import { runScheduledMaintenance } from '@/lib/saas/maintenance';
-import { handleApiError } from '@/lib/utils/format';
+import { DomainError, handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
@@ -25,7 +25,10 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: auth.reason || 'Unauthorized' }, { status: 401 });
     }
 
-    const body = await req.json().catch(() => ({}));
+    const body = await parseBoundedJson<Record<string, any>>(req, 8 * 1024).catch((err) => {
+      if (err instanceof DomainError && err.status === 413) throw err;
+      return {} as Record<string, any>;
+    });
     const refDate = body?.referenceDate ? new Date(String(body.referenceDate)) : new Date();
     const db = await getDb();
     const summary = await runScheduledMaintenance(db, refDate);

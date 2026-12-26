@@ -10,7 +10,7 @@ import {
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { performReservationAction } from '@/lib/domain/reservations';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, MAX_GUEST_ID_JSON_REQUEST_BYTES, parseBoundedJson } from '@/lib/utils/format';
 
 export async function POST(
   req: NextRequest,
@@ -22,18 +22,7 @@ export async function POST(
     requirePermission(session, PERMISSIONS.CHECKIN_CHECKOUT);
 
     const { id } = await context.params;
-    const body = await req.json();
-
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
-    const res = (await db.prepare(`SELECT business_id, branch_id FROM reservations WHERE id = ?`).get(id)) as
-      | { business_id: string; branch_id: string }
-      | undefined;
-    if (!res) {
-      return NextResponse.json({ error: 'Reservation not found' }, { status: 404 });
-    }
-    await assertSameBusinessOrAlert(session, res.business_id, `reservation ${body.action}`);
-    await assertBranchAccessOrAlert(session, res.branch_id, `reservation ${body.action}`, { tx: db });
+    const body = await parseBoundedJson<Record<string, any>>(req, MAX_GUEST_ID_JSON_REQUEST_BYTES);
 
     const hasIdPayload = Boolean(
       body.idDetails &&
@@ -43,8 +32,18 @@ export async function POST(
       requirePermission(session, PERMISSIONS.GUEST_ID_MANAGE);
     }
 
-    const result = await withTenantTransaction(session.businessId, (tx) =>
-      performReservationAction(tx, {
+    const result = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+      const res = (await tx.prepare(`SELECT business_id, branch_id FROM reservations WHERE id = ?`).get(id)) as
+        | { business_id: string; branch_id: string }
+        | undefined;
+      if (!res) {
+        return null;
+      }
+      await assertSameBusinessOrAlert(session, res.business_id, `reservation ${body.action}`);
+      await assertBranchAccessOrAlert(session, res.branch_id, `reservation ${body.action}`, { tx });
+
+      return performReservationAction(tx, {
         businessId: session.businessId,
         reservationId: id,
         action: body.action,
@@ -54,9 +53,12 @@ export async function POST(
         paymentAmount: body.paymentAmount !== undefined ? Number(body.paymentAmount) : undefined,
         paymentMethod: body.paymentMethod,
         idDetails: body.idDetails,
-      })
-    );
+      });
+    });
 
+    if (!result) {
+      return NextResponse.json({ error: 'Reservation not found' }, { status: 404 });
+    }
     return NextResponse.json(result);
   } catch (err) {
     return handleApiError(err);

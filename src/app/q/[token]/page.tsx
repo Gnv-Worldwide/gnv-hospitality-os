@@ -38,6 +38,13 @@ export default function QrScanRedirectPage() {
         orderType: String(data.orderType),
         label: String(data.label),
       });
+      if (typeof window !== 'undefined') {
+        const currentParams = new URLSearchParams(window.location.search);
+        for (const key of ['gatewayRef', 'trxref', 'reference', 'orderId']) {
+          const val = currentParams.get(key);
+          if (val) qs.set(key, val);
+        }
+      }
       router.replace(`/b/${data.businessSlug}?${qs.toString()}`);
     } catch {
       setLoadError('Unable to reach the server to resolve this QR code. Please check your connection and retry.');

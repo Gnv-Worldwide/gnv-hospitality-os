@@ -33,16 +33,15 @@ export async function GET(req: NextRequest) {
     const session = requireTenantStaffSession(rawSession);
     assertSecurityOrManagementAccess(session);
 
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
     const requestedBranchId = req.nextUrl.searchParams.get('branchId')?.trim() || null;
-    const scope = await resolveScopedBranchFilter(session, requestedBranchId, 'view security logs', { tx: db });
-    const fSec = buildSqlBranchFilter('sl.branch_id', scope);
-    const fRes = buildSqlBranchFilter('r.branch_id', scope);
-    const fAlert = buildSqlBranchFilter('lpa.branch_id', scope);
+    const { logs, checkedInGuests, alerts } = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+      const scope = await resolveScopedBranchFilter(session, requestedBranchId, 'view security logs', { tx });
+      const fSec = buildSqlBranchFilter('sl.branch_id', scope);
+      const fRes = buildSqlBranchFilter('r.branch_id', scope);
+      const fAlert = buildSqlBranchFilter('lpa.branch_id', scope);
 
-    const [logs, checkedInGuests, alerts] = await Promise.all([
-      withTenantTransaction(session.businessId, (tx) =>
+      const [secLogs, guests, lpAlerts] = await Promise.all([
         tx
           .prepare(
             `SELECT sl.*, br.name AS branch_name
@@ -51,31 +50,32 @@ export async function GET(req: NextRequest) {
              WHERE sl.business_id = ? ${fSec.clause}
              ORDER BY sl.created_at DESC LIMIT 80`
           )
-          .all(session.businessId, ...fSec.args)
-      ),
-      db
-        .prepare(
-          `SELECT r.id, r.booking_ref AS reservation_ref, r.status, r.check_in_date, r.check_out_date,
-                  rm.room_number, c.full_name AS guest_name, br.name AS branch_name
-           FROM reservations r
-           LEFT JOIN rooms rm ON rm.id = r.room_id
-           LEFT JOIN customers c ON c.id = r.customer_id
-           JOIN branches br ON br.id = r.branch_id
-           WHERE r.business_id = ? AND r.status IN ('confirmed', 'checked_in') ${fRes.clause}
-           ORDER BY r.check_in_date ASC LIMIT 40`
-        )
-        .all(session.businessId, ...fRes.args),
-      db
-        .prepare(
-          `SELECT lpa.id, lpa.alert_type, lpa.risk_level, lpa.explanation, lpa.investigation_status, lpa.created_at,
-                  br.name AS branch_name
-           FROM loss_prevention_alerts lpa
-           LEFT JOIN branches br ON br.id = lpa.branch_id
-           WHERE lpa.business_id = ? ${fAlert.clause}
-           ORDER BY lpa.created_at DESC LIMIT 20`
-        )
-        .all(session.businessId, ...fAlert.args),
-    ]);
+          .all(session.businessId, ...fSec.args),
+        tx
+          .prepare(
+            `SELECT r.id, r.booking_ref AS reservation_ref, r.status, r.check_in_date, r.check_out_date,
+                    rm.room_number, c.full_name AS guest_name, br.name AS branch_name
+             FROM reservations r
+             LEFT JOIN rooms rm ON rm.id = r.room_id
+             LEFT JOIN customers c ON c.id = r.customer_id
+             JOIN branches br ON br.id = r.branch_id
+             WHERE r.business_id = ? AND r.status IN ('confirmed', 'checked_in') ${fRes.clause}
+             ORDER BY r.check_in_date ASC LIMIT 40`
+          )
+          .all(session.businessId, ...fRes.args),
+        tx
+          .prepare(
+            `SELECT lpa.id, lpa.alert_type, lpa.risk_level, lpa.explanation, lpa.investigation_status, lpa.created_at,
+                    br.name AS branch_name
+             FROM loss_prevention_alerts lpa
+             LEFT JOIN branches br ON br.id = lpa.branch_id
+             WHERE lpa.business_id = ? ${fAlert.clause}
+             ORDER BY lpa.created_at DESC LIMIT 20`
+          )
+          .all(session.businessId, ...fAlert.args),
+      ]);
+      return { logs: secLogs, checkedInGuests: guests, alerts: lpAlerts };
+    });
 
     return NextResponse.json({ logs, checkedInGuests, alerts });
   } catch (err) {
@@ -90,15 +90,10 @@ export async function POST(req: NextRequest) {
     assertSecurityOrManagementAccess(session);
 
     const body = await parseBoundedJson<Record<string, unknown>>(req, 16 * 1024);
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
-
     const branchId = String(body.branchId || session.branchId || '').trim();
     if (!branchId) {
       return NextResponse.json({ error: 'Branch ID is required for security logs.' }, { status: 400 });
     }
-    await assertBranchAccessOrAlert(session, branchId, 'create security log', { tx: db });
-    await assertBranchOperational(db, session.businessId, branchId, 'security operations');
 
     const logType = String(body.logType || 'gate_entry').trim();
     const severity = String(body.severity || 'low').trim();
@@ -119,6 +114,9 @@ export async function POST(req: NextRequest) {
     const logId = newId('sec');
     const now = nowIso();
     await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+      await assertBranchAccessOrAlert(session, branchId, 'create security log', { tx });
+      await assertBranchOperational(tx, session.businessId, branchId, 'security operations');
       await tx
         .prepare(
           `INSERT INTO security_logs

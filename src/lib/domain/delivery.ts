@@ -1,5 +1,5 @@
 import type { DbClient } from '@/lib/db/client';
-import { newId, nowIso, withTenantTransaction, withTransaction } from '@/lib/db/client';
+import { newId, nowIso, withPlatformAdminTransaction, withTenantTransaction, withTransaction } from '@/lib/db/client';
 import { hashPasswordAsync, validateNewPasswordPolicy } from '@/lib/auth/crypto';
 import { ROLE_DEFAULT_PERMISSIONS } from '@/lib/auth/permissions';
 import { revokeAllSessionsForUser } from '@/lib/auth/session';
@@ -730,15 +730,19 @@ export async function registerRider(
         newValue: { riderType: params.riderType, riderRef, fullName: params.fullName, vehicleType: params.vehicleType || 'motorcycle' },
       });
     }
+    return tx.prepare(`SELECT * FROM riders WHERE id = ?`).get(riderId);
   };
 
-  if (params.riderType === 'business_owned' && params.businessId) {
-    await withTenantTransaction(params.businessId, runInsert);
-  } else {
-    await withTransaction(runInsert);
+  if (db.rlsContext) {
+    return runInsert(db);
   }
-
-  return db.prepare(`SELECT * FROM riders WHERE id = ?`).get(riderId);
+  if (params.riderType === 'business_owned' && params.businessId) {
+    return withTenantTransaction(params.businessId, runInsert);
+  }
+  if (db.dialect === 'postgres') {
+    return withPlatformAdminTransaction(params.actorUserId || 'gnv_rider_ops', runInsert);
+  }
+  return withTransaction(runInsert);
 }
 
 export async function listBusinessRiders(
@@ -912,15 +916,19 @@ export async function updateRiderAdminStatus(
         newValue: { branchId: nextBranchId, accountStatus: nextStatus, isApproved: nextApproved, availabilityStatus: nextAvail },
       });
     }
+    return tx.prepare(`SELECT * FROM riders WHERE id = ?`).get(params.riderId);
   };
 
-  if (rider.rider_type === 'business_owned' && rider.business_id) {
-    await withTenantTransaction(String(rider.business_id), runUpdate);
-  } else {
-    await withTransaction(runUpdate);
+  if (db.rlsContext) {
+    return runUpdate(db);
   }
-
-  return db.prepare(`SELECT * FROM riders WHERE id = ?`).get(params.riderId);
+  if (rider.rider_type === 'business_owned' && rider.business_id) {
+    return withTenantTransaction(String(rider.business_id), runUpdate);
+  }
+  if (db.dialect === 'postgres') {
+    return withPlatformAdminTransaction(params.actorUserId || 'gnv_rider_ops', runUpdate);
+  }
+  return withTransaction(runUpdate);
 }
 
 export async function listExternalPoolForSuperAdmin(db: DbClient) {

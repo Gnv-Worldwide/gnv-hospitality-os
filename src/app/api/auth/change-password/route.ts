@@ -9,6 +9,11 @@ import {
 } from '@/lib/auth/crypto';
 import { notifyCeoWorkforceEvent } from '@/lib/auth/employee-authority';
 import {
+  getUserPasswordStateRpc,
+  recordSystemAuthAuditLogRpc,
+  updateUserPasswordAndRevokeSessionsRpc,
+} from '@/lib/auth/pg-auth-rpc';
+import {
   createUserSession,
   requireSession,
   SESSION_COOKIE_NAME,
@@ -77,11 +82,7 @@ export async function POST(req: NextRequest) {
     }
 
     const db = await getDb();
-    const userRow = (await db
-      .prepare(`SELECT id, password_hash, must_change_password, is_active FROM users WHERE id = ? LIMIT 1`)
-      .get(session.userId)) as
-      | { id: string; password_hash: string; must_change_password: number; is_active: number }
-      | undefined;
+    const userRow = await getUserPasswordStateRpc(db, session.userId);
 
     if (!userRow || Number(userRow.is_active) !== 1) {
       return NextResponse.json({ error: 'Account is unavailable or inactive.' }, { status: 403 });
@@ -106,18 +107,12 @@ export async function POST(req: NextRequest) {
     const now = nowIso();
     const wasFirstLogin = Number(userRow.must_change_password ?? 0) === 1;
 
-    await db
-      .prepare(
-        `UPDATE users
-         SET password_hash = ?, must_change_password = 0, password_changed_at = ?, updated_at = ?
-         WHERE id = ?`
-      )
-      .run(newHash, now, now, session.userId);
-
-    // Revoke prior sessions including the pre-activation temporary session, then issue a fresh active session.
-    await db
-      .prepare(`UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`)
-      .run(now, session.userId);
+    await updateUserPasswordAndRevokeSessionsRpc(db, {
+      userId: session.userId,
+      newPasswordHash: newHash,
+      clearMustChange: true,
+      revokeSessions: true,
+    });
 
     const freshSession = await createUserSession({
       userId: session.userId,
@@ -185,8 +180,7 @@ export async function POST(req: NextRequest) {
         await writePlatformAudit(db);
       }
     } else {
-      await recordAuditLog(db, {
-        businessId: null,
+      await recordSystemAuthAuditLogRpc(db, {
         actorUserId: session.userId,
         actorName: session.fullName,
         action: wasFirstLogin ? 'employee_password_activated' : 'user_password_changed',

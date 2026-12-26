@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTransaction } from '@/lib/db/client';
+import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   buildSqlBranchFilter,
@@ -11,7 +11,7 @@ import {
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { reviewApprovalRequest } from '@/lib/domain/approvals';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
@@ -29,31 +29,32 @@ export async function GET(req: NextRequest) {
     const branchId = searchParams.get('branchId') || null;
     const status = searchParams.get('status') || null;
 
-    const db = await getDb();
-    const scope = await resolveScopedBranchFilter(session, branchId, 'view approval requests', { tx: db });
-    const fAr = buildSqlBranchFilter('ar.branch_id', scope);
-    const conditions = ['ar.business_id = ?'];
-    const args: string[] = [session.businessId];
-    if (fAr.clause) {
-      conditions.push(fAr.clause.replace(/^\s*AND\s+/, ''));
-      args.push(...fAr.args);
-    }
-    if (status) {
-      conditions.push('ar.status = ?');
-      args.push(status);
-    }
+    const requests = await withTenantTransaction(session.businessId, async (tx) => {
+      const scope = await resolveScopedBranchFilter(session, branchId, 'view approval requests', { tx });
+      const fAr = buildSqlBranchFilter('ar.branch_id', scope);
+      const conditions = ['ar.business_id = ?'];
+      const args: string[] = [session.businessId];
+      if (fAr.clause) {
+        conditions.push(fAr.clause.replace(/^\s*AND\s+/, ''));
+        args.push(...fAr.args);
+      }
+      if (status) {
+        conditions.push('ar.status = ?');
+        args.push(status);
+      }
 
-    const requests = await db
-      .prepare(
-        `SELECT ar.*, b.name AS branch_name, d.name AS department_name
-         FROM approval_requests ar
-         JOIN branches b ON b.id = ar.branch_id
-         LEFT JOIN departments d ON d.id = ar.department_id
-         WHERE ${conditions.join(' AND ')}
-         ORDER BY CASE ar.status WHEN 'pending' THEN 1 ELSE 2 END, ar.created_at DESC
-         LIMIT 100`
-      )
-      .all(...args);
+      return tx
+        .prepare(
+          `SELECT ar.*, b.name AS branch_name, d.name AS department_name
+           FROM approval_requests ar
+           JOIN branches b ON b.id = ar.branch_id
+           LEFT JOIN departments d ON d.id = ar.department_id
+           WHERE ${conditions.join(' AND ')}
+           ORDER BY CASE ar.status WHEN 'pending' THEN 1 ELSE 2 END, ar.created_at DESC
+           LIMIT 100`
+        )
+        .all(...args);
+    });
 
     return NextResponse.json({ requests });
   } catch (err) {
@@ -72,26 +73,25 @@ export async function POST(req: NextRequest) {
     ) {
       return NextResponse.json({ error: 'Approval decision permission is required.' }, { status: 403 });
     }
-    const body = await req.json();
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
-    const existingReq = (await db
-      .prepare(`SELECT id, branch_id FROM approval_requests WHERE id = ? AND business_id = ?`)
-      .get(String(body.requestId || ''), session.businessId)) as { id: string; branch_id: string } | undefined;
-    if (existingReq) {
-      await assertBranchAccessOrAlert(session, existingReq.branch_id, 'review approval request', { tx: db });
-    }
+    const body = await parseBoundedJson<Record<string, unknown>>(req, 16 * 1024);
+    const result = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+      const existingReq = (await tx
+        .prepare(`SELECT id, branch_id FROM approval_requests WHERE id = ? AND business_id = ?`)
+        .get(String(body.requestId || ''), session.businessId)) as { id: string; branch_id: string } | undefined;
+      if (existingReq) {
+        await assertBranchAccessOrAlert(session, existingReq.branch_id, 'review approval request', { tx });
+      }
 
-    const result = await withTransaction((tx) =>
-      reviewApprovalRequest(tx, {
+      return reviewApprovalRequest(tx, {
         businessId: session.businessId,
         requestId: String(body.requestId || ''),
         decision: body.decision === 'approved' ? 'approved' : 'rejected',
         reviewedByUserId: session.userId,
         reviewedByName: session.fullName,
         reviewNotes: String(body.reviewNotes || ''),
-      })
-    );
+      });
+    });
 
     return NextResponse.json(result);
   } catch (err) {

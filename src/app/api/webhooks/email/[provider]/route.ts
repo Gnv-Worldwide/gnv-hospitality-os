@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
+import { getDb, withPlatformAdminTransaction } from '@/lib/db/client';
 import { processEmailWebhookEvent } from '@/lib/email/centre';
-import { handleApiError } from '@/lib/utils/format';
+import { DEFAULT_WEBHOOK_MAX_BODY_BYTES, handleApiError, readBoundedRawBody } from '@/lib/utils/format';
 
 const PLACEHOLDER_PREFIXES = ['replace-with-', 'paste-your-', 'changeme', 'example-'];
 const SVIX_TOLERANCE_SECONDS = 300; // 5-minute replay window per Svix standard
@@ -71,7 +71,7 @@ export async function POST(
   try {
     const { provider } = await context.params;
     const normalizedProvider = provider.trim().toLowerCase();
-    const rawBody = await req.text();
+    const rawBody = await readBoundedRawBody(req, DEFAULT_WEBHOOK_MAX_BODY_BYTES);
     let externalEventId: string | undefined;
 
     if (normalizedProvider === 'resend') {
@@ -128,15 +128,28 @@ export async function POST(
     );
 
     const db = await getDb();
-    const res = await processEmailWebhookEvent(db, {
-      provider: normalizedProvider,
-      eventType,
-      externalEventId,
-      providerMessageId,
-      recipientEmail,
-      reason,
-      payload,
-    });
+    const res =
+      db.dialect === 'postgres'
+        ? await withPlatformAdminTransaction('gnv_email_webhook', (tx) =>
+            processEmailWebhookEvent(tx, {
+              provider: normalizedProvider,
+              eventType,
+              externalEventId,
+              providerMessageId,
+              recipientEmail,
+              reason,
+              payload,
+            })
+          )
+        : await processEmailWebhookEvent(db, {
+            provider: normalizedProvider,
+            eventType,
+            externalEventId,
+            providerMessageId,
+            recipientEmail,
+            reason,
+            payload,
+          });
 
     return NextResponse.json({ ok: true, ...res });
   } catch (err) {

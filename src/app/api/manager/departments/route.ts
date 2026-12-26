@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, newId, withTenantTransaction } from '@/lib/db/client';
+import { newId, withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   buildSqlBranchFilter,
@@ -12,7 +12,7 @@ import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { assertBranchOperational } from '@/lib/domain/branches';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
@@ -20,29 +20,30 @@ export async function GET(req: NextRequest) {
     const session = requireManagementSession(rawSession);
     const { searchParams } = new URL(req.url);
     const branchId = searchParams.get('branchId') || null;
-    const db = await getDb();
-    const scope = await resolveScopedBranchFilter(session, branchId, 'view departments', { tx: db });
-    const fD = buildSqlBranchFilter('d.branch_id', scope);
-    const departments = await db
-      .prepare(
-        `SELECT d.*, b.name AS branch_name,
-                (SELECT COUNT(*) FROM employees e
-                 JOIN businesses bx ON bx.id = e.business_id
-                 LEFT JOIN users ux ON ux.id = e.user_id
-                 WHERE e.department_id = d.id
-                   AND e.status = 'active'
-                   AND NOT (
-                     bx.owner_user_id IS NOT NULL
-                     AND e.user_id = bx.owner_user_id
-                     AND e.role = 'ceo'
-                     AND COALESCE(ux.portal_type, '') = 'ceo'
-                   )) AS staff_count
-         FROM departments d
-         JOIN branches b ON b.id = d.branch_id
-         WHERE d.business_id = ? ${fD.clause}
-         ORDER BY d.is_active DESC, b.name ASC, d.name ASC`
-      )
-      .all(session.businessId, ...fD.args);
+    const departments = await withTenantTransaction(session.businessId, async (tx) => {
+      const scope = await resolveScopedBranchFilter(session, branchId, 'view departments', { tx });
+      const fD = buildSqlBranchFilter('d.branch_id', scope);
+      return tx
+        .prepare(
+          `SELECT d.*, b.name AS branch_name,
+                  (SELECT COUNT(*) FROM employees e
+                   JOIN businesses bx ON bx.id = e.business_id
+                   LEFT JOIN users ux ON ux.id = e.user_id
+                   WHERE e.department_id = d.id
+                     AND e.status = 'active'
+                     AND NOT (
+                       bx.owner_user_id IS NOT NULL
+                       AND e.user_id = bx.owner_user_id
+                       AND e.role = 'ceo'
+                       AND COALESCE(ux.portal_type, '') = 'ceo'
+                     )) AS staff_count
+           FROM departments d
+           JOIN branches b ON b.id = d.branch_id
+           WHERE d.business_id = ? ${fD.clause}
+           ORDER BY d.is_active DESC, b.name ASC, d.name ASC`
+        )
+        .all(session.businessId, ...fD.args);
+    });
     return NextResponse.json({ departments });
   } catch (err) {
     return handleApiError(err);
@@ -55,7 +56,7 @@ export async function POST(req: NextRequest) {
     const session = requireManagementSession(rawSession);
     requirePermission(session, PERMISSIONS.DEPARTMENTS_MANAGE);
 
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
     const branchId = String(body.branchId || session.branchId || '');
     const name = String(body.name || '').trim();
     const type = String(body.type || 'custom').trim().toLowerCase();
@@ -65,7 +66,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Branch and department name are required' }, { status: 400 });
     }
 
-    const db = await getDb();
     const id = newId('dept');
     await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
@@ -113,9 +113,8 @@ export async function PATCH(req: NextRequest) {
     const session = requireManagementSession(rawSession);
     requirePermission(session, PERMISSIONS.DEPARTMENTS_MANAGE);
 
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
     const id = String(body.id || '');
-    await getDb();
     await withTenantTransaction(session.businessId, async (tx) => {
       const existing = (await tx
         .prepare(`SELECT * FROM departments WHERE id = ? AND business_id = ?`)

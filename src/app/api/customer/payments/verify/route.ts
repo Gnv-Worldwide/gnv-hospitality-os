@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, newId, nowIso, withTenantTransaction } from '@/lib/db/client';
+import { getDb, newId, nowIso, withCustomerTransaction, withTenantTransaction } from '@/lib/db/client';
 import { requireSession } from '@/lib/auth/session';
+import { withPlatformReadOrWrite } from '@/lib/auth/pg-auth-rpc';
 import { verifyPaymentWithProvider } from '@/lib/payments/providers';
 import { applyPaymentToFolio } from '@/lib/domain/folios';
 import { createNotification, recordAuditLog } from '@/lib/domain/audit';
 import { sendPaymentConfirmationEmail } from '@/lib/email/transactional-notices';
-import { handleApiError, safeJsonParse } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson, safeJsonParse } from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
   try {
@@ -14,7 +15,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Customer profile required' }, { status: 403 });
     }
 
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
     const orderId = body.orderId ? String(body.orderId) : null;
     const reservationId = body.reservationId ? String(body.reservationId) : null;
     const rawProvider = String(body.provider || 'paystack');
@@ -44,170 +45,205 @@ export async function POST(req: NextRequest) {
     let storedGatewayRef = '';
     let folioChargeId: string | null = null;
 
-    if (orderId) {
-      const ord = (await db
-        .prepare(`SELECT * FROM orders WHERE id = ? AND customer_id = ?`)
-        .get(orderId, session.customerId)) as Record<string, unknown> | undefined;
-      if (!ord) {
-        return NextResponse.json({ error: 'Order not found' }, { status: 404 });
+    const targetMeta = await withCustomerTransaction(session.userId, session.customerId, async (tx) => {
+      if (orderId) {
+        const ord = (await tx
+          .prepare(`SELECT * FROM orders WHERE id = ? AND customer_id = ?`)
+          .get(orderId, session.customerId)) as Record<string, unknown> | undefined;
+        if (!ord) {
+          return { error: 'Order not found', status: 404 as const };
+        }
+        if (ord.payment_status === 'paid') {
+          return {
+            alreadyPaidPayload: {
+              ok: true,
+              verified: true,
+              status: 'successful',
+              alreadyPaid: true,
+              orderRef: ord.order_ref,
+              amountPaid: ord.amount_paid,
+            },
+          };
+        }
+        return {
+          ok: true as const,
+          businessId: String(ord.business_id),
+          folioId: String(ord.folio_id || ''),
+          storedGatewayRef: String(ord.gateway_ref || '').trim(),
+          expectedAmount: Math.max(0, Number(ord.total_amount) - Number(ord.amount_paid || 0)),
+          entityRef: String(ord.order_ref),
+          folioChargeId: null as string | null,
+        };
       }
-      if (ord.payment_status === 'paid') {
-        return NextResponse.json({
-          ok: true,
-          verified: true,
-          status: 'successful',
-          alreadyPaid: true,
-          orderRef: ord.order_ref,
-          amountPaid: ord.amount_paid,
-        });
-      }
-      businessId = String(ord.business_id);
-      folioId = String(ord.folio_id || '');
-      storedGatewayRef = String(ord.gateway_ref || '').trim();
-      expectedAmount = Math.max(0, Number(ord.total_amount) - Number(ord.amount_paid || 0));
-      entityRef = String(ord.order_ref);
-    } else if (reservationId) {
-      const resv = (await db
+      const resv = (await tx
         .prepare(`SELECT * FROM reservations WHERE id = ? AND customer_id = ?`)
         .get(reservationId, session.customerId)) as Record<string, unknown> | undefined;
       if (!resv) {
-        return NextResponse.json({ error: 'Reservation not found' }, { status: 404 });
+        return { error: 'Reservation not found', status: 404 as const };
       }
       if (Number(resv.balance_due) <= 0.01) {
-        return NextResponse.json({
-          ok: true,
-          verified: true,
-          status: 'successful',
-          alreadyPaid: true,
-          bookingRef: resv.booking_ref,
-          amountPaid: resv.amount_paid,
-        });
+        return {
+          alreadyPaidPayload: {
+            ok: true,
+            verified: true,
+            status: 'successful',
+            alreadyPaid: true,
+            bookingRef: resv.booking_ref,
+            amountPaid: resv.amount_paid,
+          },
+        };
       }
-      businessId = String(resv.business_id);
-      folioId = String(resv.folio_id || '');
-      storedGatewayRef = String(resv.gateway_ref || '').trim();
-      expectedAmount = Number(resv.balance_due);
-      entityRef = String(resv.booking_ref);
-      const resCharge = (await db
+      const fId = String(resv.folio_id || '');
+      const resCharge = (await tx
         .prepare(`SELECT id FROM folio_charges WHERE folio_id = ? AND source_type = 'reservation' AND source_id = ? LIMIT 1`)
-        .get(folioId, reservationId)) as { id: string } | undefined;
-      folioChargeId = resCharge?.id || null;
-    }
+        .get(fId, reservationId)) as { id: string } | undefined;
+      return {
+        ok: true as const,
+        businessId: String(resv.business_id),
+        folioId: fId,
+        storedGatewayRef: String(resv.gateway_ref || '').trim(),
+        expectedAmount: Number(resv.balance_due),
+        entityRef: String(resv.booking_ref),
+        folioChargeId: resCharge?.id || null,
+      };
+    });
 
-    // F-01A: Enforce strict gateway reference binding to this exact order/reservation and business
-    const matchingVa = (await db
-      .prepare(
-        `SELECT id FROM virtual_payment_accounts
-         WHERE transaction_ref = ? AND business_id = ?
-           AND ((CAST(? AS TEXT) IS NOT NULL AND order_id = ?) OR (CAST(? AS TEXT) IS NOT NULL AND reservation_id = ?))
-         LIMIT 1`
-      )
-      .get(gatewayRef, businessId, orderId, orderId, reservationId, reservationId)) as { id: string } | undefined;
-
-    if (storedGatewayRef) {
-      if (storedGatewayRef !== gatewayRef && !matchingVa) {
-        return NextResponse.json(
-          { error: 'Gateway reference does not match the transaction initialized for this record.' },
-          { status: 403 }
-        );
+    if (!('ok' in targetMeta) || !targetMeta.ok) {
+      if ('alreadyPaidPayload' in targetMeta && targetMeta.alreadyPaidPayload) {
+        return NextResponse.json(targetMeta.alreadyPaidPayload);
       }
-    } else if (!matchingVa) {
-      return NextResponse.json(
-        { error: 'No online gateway reference is initialized for this order or reservation.' },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: targetMeta.error }, { status: targetMeta.status });
     }
+    businessId = targetMeta.businessId;
+    folioId = targetMeta.folioId;
+    storedGatewayRef = targetMeta.storedGatewayRef;
+    expectedAmount = targetMeta.expectedAmount;
+    entityRef = targetMeta.entityRef;
+    folioChargeId = targetMeta.folioChargeId;
 
-    // Reject reference reuse across any other order, reservation, virtual account, payment, or subscription
-    const foreignOrder = (await db
-      .prepare(
-        `SELECT id, business_id FROM orders
-         WHERE (gateway_ref = ? OR order_ref = ?) AND (id != ? OR business_id != ?)
-         LIMIT 1`
-      )
-      .get(gatewayRef, gatewayRef, orderId || '', businessId)) as { id: string; business_id: string } | undefined;
-    if (foreignOrder) {
-      return NextResponse.json(
-        { error: 'Gateway reference belongs to another order and cannot be reused.' },
-        { status: 409 }
-      );
-    }
-
-    const foreignResv = (await db
-      .prepare(
-        `SELECT id, business_id FROM reservations
-         WHERE (gateway_ref = ? OR booking_ref = ?) AND (id != ? OR business_id != ?)
-         LIMIT 1`
-      )
-      .get(gatewayRef, gatewayRef, reservationId || '', businessId)) as { id: string; business_id: string } | undefined;
-    if (foreignResv) {
-      return NextResponse.json(
-        { error: 'Gateway reference belongs to another reservation and cannot be reused.' },
-        { status: 409 }
-      );
-    }
-
-    const foreignSub = await db
-      .prepare(`SELECT id FROM subscription_payments WHERE payment_ref = ? LIMIT 1`)
-      .get(gatewayRef);
-    if (foreignSub) {
-      return NextResponse.json(
-        { error: 'Gateway reference belongs to a platform subscription and cannot settle customer orders.' },
-        { status: 403 }
-      );
-    }
-
-    // F-01B: Unified idempotency pre-check across both verify route and webhook settlement
     const canonicalSyncKey = `gw-${provider}-${gatewayRef}`;
     const settlementEventKey = `bus_cust:${provider}:${gatewayRef}`;
 
-    const existingEvent = (await db
-      .prepare(`SELECT business_id, payload_json FROM payment_webhook_events WHERE event_key = ? LIMIT 1`)
-      .get(settlementEventKey)) as { business_id: string | null; payload_json: string } | undefined;
-    if (existingEvent) {
-      const evMeta = safeJsonParse<Record<string, unknown>>(existingEvent.payload_json, {});
-      const evData = (evMeta.data || evMeta) as Record<string, unknown>;
-      const evSubMeta = (evData.metadata || evMeta) as Record<string, unknown>;
-      const evFolioId = String(evSubMeta.folioId || evMeta.folioId || '');
-      if (
-        (existingEvent.business_id && existingEvent.business_id !== businessId) ||
-        (evFolioId && folioId && evFolioId !== folioId)
-      ) {
-        return NextResponse.json(
-          { error: 'Idempotency collision: gateway reference already belongs to another folio or business.' },
-          { status: 409 }
-        );
-      }
-      const existingSync = (await db
-        .prepare(`SELECT server_entity_id, response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`)
-        .get(businessId, canonicalSyncKey)) as { server_entity_id: string; response_json: string } | undefined;
-      if (existingSync) {
-        if (existingSync.server_entity_id !== folioId) {
-          return NextResponse.json(
-            { error: 'Idempotency collision: gateway reference already settled a different folio.' },
-            { status: 409 }
-          );
+    const tenantPreCheck = await withTenantTransaction(businessId, async (tx) => {
+      const matchingVa = (await tx
+        .prepare(
+          `SELECT id FROM virtual_payment_accounts
+           WHERE transaction_ref = ? AND business_id = ?
+             AND ((CAST(? AS TEXT) IS NOT NULL AND order_id = ?) OR (CAST(? AS TEXT) IS NOT NULL AND reservation_id = ?))
+           LIMIT 1`
+        )
+        .get(gatewayRef, businessId, orderId, orderId, reservationId, reservationId)) as { id: string } | undefined;
+
+      if (storedGatewayRef) {
+        if (storedGatewayRef !== gatewayRef && !matchingVa) {
+          return {
+            error: 'Gateway reference does not match the transaction initialized for this record.',
+            status: 403 as const,
+          };
         }
-        const prev = safeJsonParse<Record<string, unknown>>(existingSync.response_json, {});
-        return NextResponse.json({
-          verified: true,
-          deduplicated: true,
-          transactionStatus: 'successful',
-          providerRef: gatewayRef,
-          entityRef,
-          ...prev,
-        });
+      } else if (!matchingVa) {
+        return {
+          error: 'No online gateway reference is initialized for this order or reservation.',
+          status: 400 as const,
+        };
       }
+
+      const existingEvent = (await tx
+        .prepare(`SELECT business_id, payload_json FROM payment_webhook_events WHERE event_key = ? LIMIT 1`)
+        .get(settlementEventKey)) as { business_id: string | null; payload_json: string } | undefined;
+      if (existingEvent) {
+        const evMeta = safeJsonParse<Record<string, unknown>>(existingEvent.payload_json, {});
+        const evData = (evMeta.data || evMeta) as Record<string, unknown>;
+        const evSubMeta = (evData.metadata || evMeta) as Record<string, unknown>;
+        const evFolioId = String(evSubMeta.folioId || evMeta.folioId || '');
+        if (
+          (existingEvent.business_id && existingEvent.business_id !== businessId) ||
+          (evFolioId && folioId && evFolioId !== folioId)
+        ) {
+          return {
+            error: 'Idempotency collision: gateway reference already belongs to another folio or business.',
+            status: 409 as const,
+          };
+        }
+        const existingSync = (await tx
+          .prepare(`SELECT server_entity_id, response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`)
+          .get(businessId, canonicalSyncKey)) as { server_entity_id: string; response_json: string } | undefined;
+        if (existingSync) {
+          if (existingSync.server_entity_id !== folioId) {
+            return {
+              error: 'Idempotency collision: gateway reference already settled a different folio.',
+              status: 409 as const,
+            };
+          }
+          const prev = safeJsonParse<Record<string, unknown>>(existingSync.response_json, {});
+          return {
+            dedupPayload: {
+              verified: true,
+              deduplicated: true,
+              transactionStatus: 'successful',
+              providerRef: gatewayRef,
+              entityRef,
+              ...prev,
+            },
+          };
+        }
+      }
+
+      const businessRow = (await tx
+        .prepare(
+          `SELECT b.name, b.currency, bp.email AS business_email
+           FROM businesses b
+           LEFT JOIN business_profiles bp ON bp.business_id = b.id
+           WHERE b.id = ?`
+        )
+        .get(businessId)) as { name?: string; currency?: string; business_email?: string } | undefined;
+
+      return { biz: businessRow };
+    });
+
+    if ('error' in tenantPreCheck && tenantPreCheck.error) {
+      return NextResponse.json({ error: tenantPreCheck.error }, { status: tenantPreCheck.status });
+    }
+    if ('dedupPayload' in tenantPreCheck && tenantPreCheck.dedupPayload) {
+      return NextResponse.json(tenantPreCheck.dedupPayload);
     }
 
-    const biz = (await db
-      .prepare(
-        `SELECT b.name, b.currency, bp.email AS business_email
-         FROM businesses b
-         LEFT JOIN business_profiles bp ON bp.business_id = b.id
-         WHERE b.id = ?`
-      )
-      .get(businessId)) as { name?: string; currency?: string; business_email?: string } | undefined;
+    // Validate gateway reference uniqueness and idempotency cleanly across tenants & inside target tenant
+    const foreignCheck = await withPlatformReadOrWrite(db, session.userId, async (pTx) => {
+      const foreignOrder = (await pTx
+        .prepare(
+          `SELECT id, business_id FROM orders
+           WHERE (gateway_ref = ? OR order_ref = ?) AND (id != ? OR business_id != ?)
+           LIMIT 1`
+        )
+        .get(gatewayRef, gatewayRef, orderId || '', businessId)) as { id: string; business_id: string } | undefined;
+      if (foreignOrder) {
+        return { error: 'Gateway reference belongs to another order and cannot be reused.', status: 409 as const };
+      }
+
+      const foreignResv = (await pTx
+        .prepare(
+          `SELECT id, business_id FROM reservations
+           WHERE (gateway_ref = ? OR booking_ref = ?) AND (id != ? OR business_id != ?)
+           LIMIT 1`
+        )
+        .get(gatewayRef, gatewayRef, reservationId || '', businessId)) as { id: string; business_id: string } | undefined;
+      if (foreignResv) {
+        return { error: 'Gateway reference belongs to another reservation and cannot be reused.', status: 409 as const };
+      }
+
+      const foreignSub = await pTx
+        .prepare(`SELECT id FROM subscription_payments WHERE payment_ref = ? LIMIT 1`)
+        .get(gatewayRef);
+      if (foreignSub) {
+        return { error: 'Gateway reference belongs to a platform subscription and cannot settle customer orders.', status: 403 as const };
+      }
+      return null;
+    });
+    if (foreignCheck) {
+      return NextResponse.json({ error: foreignCheck.error }, { status: foreignCheck.status });
+    }
+    const biz = tenantPreCheck.biz;
 
     const verification = await verifyPaymentWithProvider(db, {
       businessId,

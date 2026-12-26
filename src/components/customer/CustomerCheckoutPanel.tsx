@@ -365,10 +365,15 @@ export function CustomerCheckoutPanel({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ orderId: json.orderId }),
         });
-        if (vaRes.ok) {
-          const vaJson = await vaRes.json();
-          setVirtualAccountInfo(vaJson.virtualAccount);
+        const vaJson = await vaRes.json().catch(() => ({}));
+        if (!vaRes.ok || !vaJson.virtualAccount) {
+          setError(
+            vaJson.error ||
+              `Order ${json.orderRef} was created, but virtual bank account generation failed. Complete payment from My Orders.`
+          );
+          return;
         }
+        setVirtualAccountInfo(vaJson.virtualAccount);
         setSubmittedBanner(`Order ${json.orderRef} submitted! Transfer exact amount to your dedicated virtual account below.`);
       } else {
         setSubmittedBanner(

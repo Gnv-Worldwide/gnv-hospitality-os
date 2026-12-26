@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, nowIso, withPlatformAdminTransaction } from '@/lib/db/client';
-import { PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
+import {
+  assertBusinessInSpecialistScope,
+  buildSqlBusinessScopeFilter,
+  getSpecialistScopedBusinessIds,
+  PLATFORM_PERMISSIONS,
+  requirePlatformPermission,
+} from '@/lib/auth/platform-rbac';
 import { requireSession } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { createSubscriptionInvoice } from '@/lib/saas/subscriptions';
@@ -19,13 +25,18 @@ export async function GET(req: NextRequest) {
     const offset = (page - 1) * pageSize;
 
     const load = async (exec: typeof db) => {
-      await requirePlatformPermission(
+      const { authority } = await requirePlatformPermission(
         rawSession,
         [PLATFORM_PERMISSIONS.BILLING_VIEW, PLATFORM_PERMISSIONS.SUBSCRIPTION_VIEW],
         { db: exec }
       );
       const clauses: string[] = ['1 = 1'];
       const args: unknown[] = [];
+      const fBiz = buildSqlBusinessScopeFilter('si.business_id', getSpecialistScopedBusinessIds(authority));
+      if (fBiz.clause) {
+        clauses.push(fBiz.clause.replace(/^\s*AND\s+/, ''));
+        args.push(...fBiz.args);
+      }
       if (status && status !== 'all') {
         clauses.push(`si.status = ?`);
         args.push(status);
@@ -93,7 +104,7 @@ export async function POST(req: NextRequest) {
     const action = body.action || 'create_invoice';
 
     const run = async (exec: typeof db) => {
-      const { session: admin } = await requirePlatformPermission(
+      const { session: admin, authority } = await requirePlatformPermission(
         rawSession,
         [PLATFORM_PERMISSIONS.BILLING_MANAGE, PLATFORM_PERMISSIONS.SUBSCRIPTION_MANAGE],
         { db: exec, targetBusinessId: body.businessId }
@@ -109,6 +120,7 @@ export async function POST(req: NextRequest) {
           .prepare(`SELECT id, business_id, invoice_number, status FROM subscription_invoices WHERE id = ?`)
           .get(invoiceId)) as { id: string; business_id: string; invoice_number: string; status: string } | undefined;
         if (!inv) return NextResponse.json({ error: 'Invoice not found.' }, { status: 404 });
+        assertBusinessInSpecialistScope(authority, inv.business_id, 'void invoices for this business');
         if (inv.status === 'paid' || inv.status === 'refunded') {
           return NextResponse.json({ error: 'Paid or refunded invoices cannot be voided; issue a refund instead.' }, { status: 400 });
         }

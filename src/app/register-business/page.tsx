@@ -83,12 +83,19 @@ export default function RegisterBusinessPage() {
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > 4 * 1024 * 1024) {
+      setError('Business logo must be 4 MB or smaller (PNG, JPEG, or WebP).');
+      return;
+    }
     const fd = new FormData();
     fd.append('file', file);
     const res = await fetch('/api/upload', { method: 'POST', body: fd });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (res.ok && data.url) {
+      setError('');
       setForm((prev) => ({ ...prev, logoUrl: data.url }));
+    } else if (!res.ok) {
+      setError(data.error || 'Logo upload failed (PNG, JPEG, or WebP up to 4 MB).');
     }
   };
 
@@ -216,8 +223,8 @@ export default function RegisterBusinessPage() {
                 <label className="block text-xs text-[var(--text-secondary)] mb-1">Business Logo</label>
                 <label className="flex items-center gap-2 rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 cursor-pointer text-xs">
                   <Upload className="w-4 h-4 text-sky-400" />
-                  <span>{form.logoUrl ? 'Logo uploaded ✓' : 'Upload PNG/JPG/WebP logo'}</span>
-                  <input type="file" accept="image/*" onChange={handleLogoUpload} className="hidden" />
+                  <span>{form.logoUrl ? 'Logo uploaded ✓' : 'Upload PNG/JPG/WebP logo (max 4 MB)'}</span>
+                  <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handleLogoUpload} className="hidden" />
                 </label>
               </div>
               <div>

@@ -360,6 +360,27 @@ export async function recordTransactionalEmailDeliveryLog(params: {
 
     if (!params.context?.db && params.context?.businessId && db.dialect === 'postgres') {
       await dbMod.withTenantTransaction(params.context.businessId, runInsert);
+    } else if (db.dialect === 'postgres' && !db.rlsContext && !params.context?.businessId) {
+      await db
+        .prepare(
+          `SELECT public.auth_record_system_email_delivery_log(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .get(
+          logId,
+          params.context?.subscriptionId ?? null,
+          idempotencyKey,
+          category,
+          params.to.trim().toLowerCase(),
+          params.context?.recipientName || '',
+          params.subject.slice(0, 240),
+          status,
+          params.result.channel,
+          params.result.messageId || '',
+          params.result.error ? params.result.error.slice(0, 400) : '',
+          params.context?.actorName || 'HOSPITALITY OS System',
+          status === 'accepted' ? now : null,
+          status === 'failed' ? now : null
+        );
     } else {
       await runInsert(db);
     }

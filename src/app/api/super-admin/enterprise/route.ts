@@ -1,12 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, nowIso, withPlatformAdminTransaction } from '@/lib/db/client';
-import { PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
+import {
+  buildSqlBusinessScopeFilter,
+  getSpecialistScopedBusinessIds,
+  PLATFORM_PERMISSIONS,
+  requirePlatformPermission,
+} from '@/lib/auth/platform-rbac';
 import { requireSession } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { reviewBusinessVerification, type BusinessVerificationStatus } from '@/lib/domain/business-verification';
 import { executePlatformTicketAction } from '@/lib/domain/platform-governance';
 import { canPlatformCallerAccessTicket } from '@/lib/domain/support';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
@@ -18,6 +23,8 @@ export async function GET(req: NextRequest) {
         db: exec,
       });
       const canViewBusinesses = authority.permissionsSet.has(PLATFORM_PERMISSIONS.BUSINESS_VIEW) || authority.isRootAdmin;
+      const allowedBusinessIds = getSpecialistScopedBusinessIds(authority);
+      const fBiz = buildSqlBusinessScopeFilter('id', allowedBusinessIds);
 
       const [rawTickets, articles, announcements, businesses] = await Promise.all([
         exec
@@ -36,14 +43,18 @@ export async function GET(req: NextRequest) {
               .prepare(
                 `SELECT id, name, slug, category, status, verification_status, is_marketplace_published
                  FROM businesses
-                 WHERE COALESCE(status, 'active') != 'archived'
+                 WHERE COALESCE(status, 'active') != 'archived' ${fBiz.clause}
                  ORDER BY created_at DESC LIMIT 100`
               )
-              .all()
+              .all(...fBiz.args)
           : Promise.resolve([]),
       ]);
 
-      const tickets = rawTickets.filter((t) => canPlatformCallerAccessTicket(authority, t));
+      const tickets = rawTickets.filter(
+        (t) =>
+          canPlatformCallerAccessTicket(authority, t) &&
+          (!allowedBusinessIds || (t.business_id && allowedBusinessIds.includes(String(t.business_id))))
+      );
       return { tickets, articles, announcements, businesses };
     };
 
@@ -64,7 +75,7 @@ export async function POST(req: NextRequest) {
       PLATFORM_PERMISSIONS.SUPPORT_KB_MANAGE,
       { db }
     );
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 32 * 1024);
     const now = nowIso();
     const kind = String(body.kind || '');
 
@@ -107,7 +118,7 @@ export async function POST(req: NextRequest) {
 export async function PATCH(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 32 * 1024);
     const db = await getDb();
     const now = nowIso();
     const kind = String(body.kind || '');

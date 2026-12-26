@@ -240,7 +240,8 @@ export function SettingsPanel({ onSaved }: { onSaved: () => void }) {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    await fetch('/api/manager/settings', {
+    setMsg('');
+    const res1 = await fetch('/api/manager/settings', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -273,19 +274,35 @@ export function SettingsPanel({ onSaved }: { onSaved: () => void }) {
         guestRegistrationConfig: guestRegConfig,
       }),
     });
+    const j1 = await res1.json().catch(() => ({}));
+    if (!res1.ok) {
+      setMsg(`Error: ${j1.error || 'Failed to save business settings.'}`);
+      return;
+    }
     if (form.paystackPublicKey || form.paystackSecretKey) {
-      await fetch('/api/manager/settings', {
+      const inferredMode =
+        form.paystackPublicKey.trim().startsWith('pk_live_') ||
+        form.paystackSecretKey.trim().startsWith('sk_live_')
+          ? 'live'
+          : 'test';
+      const res2 = await fetch('/api/manager/settings', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           paymentProvider: {
             provider: 'paystack',
+            mode: inferredMode,
             publicKey: form.paystackPublicKey,
             secretKey: form.paystackSecretKey || undefined,
             isEnabled: form.paystackEnabled,
           },
         }),
       });
+      const j2 = await res2.json().catch(() => ({}));
+      if (!res2.ok) {
+        setMsg(`Error: ${j2.error || 'Paystack gateway validation failed.'}`);
+        return;
+      }
     }
     setMsg('Business settings & payment gateway saved.');
     onSaved();
@@ -297,7 +314,11 @@ export function SettingsPanel({ onSaved }: { onSaved: () => void }) {
         <h3 className="text-base font-bold flex items-center gap-2">
           <Settings className="w-4 h-4 text-sky-400" /> Business Configuration & Payment Gateways
         </h3>
-        {msg && <span className="text-emerald-400 font-semibold">{msg}</span>}
+        {msg && (
+          <span className={`font-semibold ${msg.startsWith('Error:') ? 'text-rose-400' : 'text-emerald-400'}`}>
+            {msg}
+          </span>
+        )}
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

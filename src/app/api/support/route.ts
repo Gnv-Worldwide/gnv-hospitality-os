@@ -10,7 +10,14 @@ import {
   runWithSessionTicketScope,
 } from '@/lib/domain/support';
 import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
-import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
+import {
+  assertFormDataTotalWithinLimit,
+  assertMultipartPayloadWithinLimit,
+  assertUploadedFilesWithinLimits,
+  handleApiError,
+  MAX_FILE_UPLOAD_BYTES,
+  parseBoundedJson,
+} from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
@@ -73,19 +80,33 @@ export async function POST(req: NextRequest) {
     const uploadedFiles: Array<{ filename: string; mimeType: string; bytes: Buffer }> = [];
 
     if (contentType.includes('multipart/form-data')) {
+      assertMultipartPayloadWithinLimit(req);
       const formData = await req.formData();
+      const rawFiles: File[] = [];
       for (const [key, val] of formData.entries()) {
         if (val instanceof File) {
           if (val.size > 0) {
-            uploadedFiles.push({
-              filename: val.name || 'attachment',
-              mimeType: val.type || '',
-              bytes: Buffer.from(await val.arrayBuffer()),
-            });
+            rawFiles.push(val);
           }
         } else if (typeof val === 'string') {
           body[key] = val;
         }
+      }
+      if (rawFiles.length > 0) {
+        assertUploadedFilesWithinLimits(
+          rawFiles.map((f) => ({ size: f.size, name: f.name })),
+          MAX_FILE_UPLOAD_BYTES
+        );
+        assertFormDataTotalWithinLimit(formData);
+        for (const val of rawFiles) {
+          uploadedFiles.push({
+            filename: val.name || 'attachment',
+            mimeType: val.type || '',
+            bytes: Buffer.from(await val.arrayBuffer()),
+          });
+        }
+      } else {
+        assertFormDataTotalWithinLimit(formData);
       }
     } else {
       body = await parseBoundedJson<Record<string, unknown>>(req, 64 * 1024);

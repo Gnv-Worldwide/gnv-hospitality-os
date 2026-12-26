@@ -154,6 +154,7 @@ function PublicBusinessContent() {
   const [qrOrderTypeState, setQrOrderTypeState] = useState<'dine_in' | 'room_service'>(qrOrderType || 'dine_in');
   const [qrTableLabel, setQrTableLabel] = useState(qrLabel);
   const [qrInstructions, setQrInstructions] = useState('');
+  const [qrPayMethod, setQrPayMethod] = useState<'cash' | 'paystack'>('cash');
   const [orderFeedback, setOrderFeedback] = useState<{ ok?: boolean; message: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -198,6 +199,56 @@ function PublicBusinessContent() {
   useEffect(() => {
     loadBusiness();
   }, [loadBusiness]);
+
+  useEffect(() => {
+    if (!qrToken) return;
+    const returnedRef = (
+      searchParams.get('gatewayRef') ||
+      searchParams.get('trxref') ||
+      searchParams.get('reference') ||
+      ''
+    ).trim();
+    if (!returnedRef) return;
+
+    let orderId = (searchParams.get('orderId') || '').trim();
+    if (!orderId && typeof window !== 'undefined') {
+      try {
+        const stored = sessionStorage.getItem(`hos_qr_pay_${returnedRef}`);
+        if (stored) orderId = String(JSON.parse(stored).orderId || '');
+      } catch {
+        // ignore storage errors
+      }
+    }
+    if (!orderId) return;
+
+    (async () => {
+      const res = await fetch('/api/public/qr/order/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ qrToken, orderId, gatewayRef: returnedRef }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json.verified) {
+        setOrderFeedback({
+          ok: true,
+          message: `QR Order ${json.entityRef || ''} paid & verified! Receipt: ${json.receiptNumber || returnedRef}.`,
+        });
+      } else {
+        setOrderFeedback({
+          ok: false,
+          message: json.error || 'Could not confirm Paystack payment for this QR order yet.',
+        });
+      }
+      if (typeof window !== 'undefined') {
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.delete('gatewayRef');
+        nextUrl.searchParams.delete('trxref');
+        nextUrl.searchParams.delete('reference');
+        nextUrl.searchParams.delete('orderId');
+        router.replace(nextUrl.pathname + nextUrl.search);
+      }
+    })();
+  }, [qrToken, router, searchParams]);
 
   useEffect(() => {
     fetch('/api/auth/me')
@@ -407,8 +458,8 @@ function PublicBusinessContent() {
           orderType: qrOrderTypeState,
           tableOrRoomLabel: qrTableLabel,
           specialInstructions: qrInstructions,
-          paymentMethod: 'cash',
-          payNow: false,
+          paymentMethod: qrPayMethod,
+          payNow: qrPayMethod === 'paystack',
           items: visibleCartItems.map((c) => ({
             productId: c.product.id,
             quantity: c.quantity,
@@ -424,12 +475,43 @@ function PublicBusinessContent() {
       const routedNames = (json.departmentOrders || [])
         .map((d: { departmentName: string }) => d.departmentName)
         .join(' & ');
-      setOrderFeedback({
-        ok: true,
-        message: `QR Order ${json.orderRef} submitted cleanly and routed to ${routedNames}!`,
-      });
       clearCart();
       setQrInstructions('');
+      if (json.requiresPaymentVerification && json.paymentGateway) {
+        if (typeof window !== 'undefined' && json.orderId) {
+          try {
+            sessionStorage.setItem(
+              `hos_qr_pay_${json.paymentGateway.reference}`,
+              JSON.stringify({
+                orderId: json.orderId,
+                orderRef: json.orderRef,
+                amount: json.totalAmount,
+              })
+            );
+          } catch {
+            // ignore storage limits
+          }
+        }
+        setGatewaySession({
+          orderId: json.orderId,
+          qrToken,
+          entityRef: json.orderRef,
+          businessName: String(data.business.name),
+          amount: json.totalAmount,
+          currency,
+          provider: 'paystack',
+          gatewayRef: json.paymentGateway.reference,
+          mode: json.paymentGateway.mode,
+          authorizationUrl: json.paymentGateway.authorizationUrl,
+          requiresExternalRedirect: json.paymentGateway.requiresExternalRedirect,
+          instructions: json.paymentGateway.instructions,
+        });
+      } else {
+        setOrderFeedback({
+          ok: true,
+          message: `QR Order ${json.orderRef} submitted cleanly and routed to ${routedNames}!`,
+        });
+      }
     } catch {
       setOrderFeedback({ ok: false, message: 'Network error while submitting QR order. Please try again.' });
     } finally {
@@ -687,15 +769,18 @@ function PublicBusinessContent() {
           >
             <UtensilsCrossed className="w-4 h-4" /> Food, Drinks & Services ({data.menuItems.length})
           </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('rooms')}
-            className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold ${
-              activeTab === 'rooms' ? 'bg-sky-600 text-white' : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]'
-            }`}
-          >
-            <BedDouble className="w-4 h-4" /> Hotel Rooms ({data.rooms.length})
-          </button>
+          {(data.rooms.length > 0 ||
+            !['Restaurants', 'Bars & Clubs', 'Lounges'].includes(String(biz.category || ''))) && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('rooms')}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold ${
+                activeTab === 'rooms' ? 'bg-sky-600 text-white' : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface)]'
+              }`}
+            >
+              <BedDouble className="w-4 h-4" /> Hotel Rooms ({data.rooms.length})
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setActiveTab('reviews')}
@@ -1021,13 +1106,28 @@ function PublicBusinessContent() {
                         onChange={(e) => setQrInstructions(e.target.value)}
                         className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 disabled:opacity-50"
                       />
+                      <select
+                        value={qrPayMethod}
+                        disabled={Boolean(data.branchUnavailable)}
+                        onChange={(e) => setQrPayMethod(e.target.value as 'cash' | 'paystack')}
+                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 disabled:opacity-50"
+                      >
+                        <option value="cash">Pay at Venue / Later</option>
+                        <option value="paystack">Pay Online with Paystack Now</option>
+                      </select>
                       <button
                         type="button"
                         disabled={submitting || Boolean(data.branchUnavailable)}
                         onClick={handleQrSubmitOrder}
                         className="w-full rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:text-slate-400 text-white py-2.5 text-sm font-semibold"
                       >
-                        {data.branchUnavailable ? 'Branch Unavailable' : submitting ? 'Routing QR Order...' : 'Submit QR Order Now'}
+                        {data.branchUnavailable
+                          ? 'Branch Unavailable'
+                          : submitting
+                            ? 'Routing QR Order...'
+                            : qrPayMethod === 'paystack'
+                              ? 'Submit & Pay with Paystack'
+                              : 'Submit QR Order Now'}
                       </button>
                     </div>
                   ) : (
@@ -1269,18 +1369,32 @@ function PublicBusinessContent() {
         <PaymentVerificationModal
           session={gatewaySession}
           onVerified={(receiptNo) => {
-            setBookingStatus({
-              ok: true,
-              message: `Reservation ${gatewaySession.entityRef} confirmed and paid! Receipt: ${receiptNo}.`,
-            });
+            if (gatewaySession.qrToken) {
+              setOrderFeedback({
+                ok: true,
+                message: `QR Order ${gatewaySession.entityRef} paid & verified! Receipt: ${receiptNo}.`,
+              });
+            } else {
+              setBookingStatus({
+                ok: true,
+                message: `Reservation ${gatewaySession.entityRef} confirmed and paid! Receipt: ${receiptNo}.`,
+              });
+            }
             setGatewaySession(null);
             loadBusiness();
           }}
           onClose={() => {
-            setBookingStatus({
-              ok: true,
-              message: `Reservation ${gatewaySession.entityRef} confirmed! Complete payment at Reception or via My Bookings.`,
-            });
+            if (gatewaySession.qrToken) {
+              setOrderFeedback({
+                ok: true,
+                message: `QR Order ${gatewaySession.entityRef} sent to kitchen/bar. You can pay at your table/bar.`,
+              });
+            } else {
+              setBookingStatus({
+                ok: true,
+                message: `Reservation ${gatewaySession.entityRef} confirmed! Complete payment at Reception or via My Bookings.`,
+              });
+            }
             setGatewaySession(null);
           }}
         />

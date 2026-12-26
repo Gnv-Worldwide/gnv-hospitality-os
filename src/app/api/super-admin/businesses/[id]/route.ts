@@ -4,7 +4,7 @@ import { PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/plat
 import { requireSession } from '@/lib/auth/session';
 import { verifyBusinessLicenceServerSide } from '@/lib/saas/licensing';
 import { adminPerformBusinessAction, getSuperAdminBusinessDetail } from '@/lib/saas/super-admin';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function GET(
   req: NextRequest,
@@ -51,7 +51,7 @@ export async function PATCH(
   try {
     const rawSession = await requireSession(req);
     const { id } = await context.params;
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 32 * 1024);
     const action = String(body.action || '') as
       | 'activate'
       | 'suspend'
@@ -81,20 +81,21 @@ export async function PATCH(
       db,
       targetBusinessId: id,
     });
-    await adminPerformBusinessAction(db, {
-      businessId: id,
-      action,
-      planCodeOrId: body.planCode ? String(body.planCode) : body.planId ? String(body.planId) : undefined,
-      extendDays: body.extendDays !== undefined ? Number(body.extendDays) : undefined,
-      reviewDecision: body.reviewDecision === 'reject' ? 'reject' : body.reviewDecision === 'approve' ? 'approve' : undefined,
-      reason: String(body.reason || ''),
-      actorUserId: admin.userId,
-      actorName: admin.fullName,
-    });
+    const runAction = async (exec: typeof db) => {
+      await adminPerformBusinessAction(exec, {
+        businessId: id,
+        action,
+        planCodeOrId: body.planCode ? String(body.planCode) : body.planId ? String(body.planId) : undefined,
+        extendDays: body.extendDays !== undefined ? Number(body.extendDays) : undefined,
+        reviewDecision: body.reviewDecision === 'reject' ? 'reject' : body.reviewDecision === 'approve' ? 'approve' : undefined,
+        reason: String(body.reason || ''),
+        actorUserId: admin.userId,
+        actorName: admin.fullName,
+      });
+      return getSuperAdminBusinessDetail(exec, id);
+    };
     const detail =
-      db.dialect === 'postgres'
-        ? await withPlatformAdminTransaction(admin.userId, (tx) => getSuperAdminBusinessDetail(tx, id))
-        : await getSuperAdminBusinessDetail(db, id);
+      db.dialect === 'postgres' ? await withPlatformAdminTransaction(admin.userId, runAction) : await runAction(db);
 
     return NextResponse.json({ ok: true, detail });
   } catch (err) {

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
+import { getDb, withPlatformAdminTransaction } from '@/lib/db/client';
 import { authorizeCronOrSuperAdmin } from '@/lib/auth/cron';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { runAutoShiftClosingSweep } from '@/lib/domain/shifts';
@@ -23,15 +23,22 @@ async function executeClosingSweep(req: NextRequest) {
   });
   const executedAt = new Date().toISOString();
 
-  await recordAuditLog(db, {
-    businessId: null,
-    actorUserId: null,
-    actorName: `Daily Closing Cron (${auth.mode})`,
-    action: 'cron_daily_sales_closing_executed',
-    entityType: 'scheduler',
-    entityId: 'closing',
-    newValue: { closedShiftsCount, escalatedDeptOrdersCount, refundRecovery, executedAt },
-  });
+  const recordCronAudit = (exec: typeof db) =>
+    recordAuditLog(exec, {
+      businessId: null,
+      actorUserId: null,
+      actorName: `Daily Closing Cron (${auth.mode})`,
+      action: 'cron_daily_sales_closing_executed',
+      entityType: 'scheduler',
+      entityId: 'closing',
+      newValue: { closedShiftsCount, escalatedDeptOrdersCount, refundRecovery, executedAt },
+    });
+
+  if (db.dialect === 'postgres') {
+    await withPlatformAdminTransaction('gnv_cron_closing', recordCronAudit);
+  } else {
+    await recordCronAudit(db);
+  }
 
   return NextResponse.json({
     ok: true,

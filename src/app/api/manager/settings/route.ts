@@ -1,52 +1,56 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, newId, withTransaction } from '@/lib/db/client';
+import { getDb, newId, withTenantTransaction } from '@/lib/db/client';
 import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
-import { encryptSecret } from '@/lib/auth/crypto';
 import { syncBusinessEmailDirectory } from '@/lib/email/centre';
 import { normalizeGuestRegistrationConfig } from '@/lib/domain/guest-registration';
+import { saveGatewayConfiguration } from '@/lib/payments/business-config';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError, safeJsonParse } from '@/lib/utils/format';
+import { SAAS_FEATURES } from '@/lib/saas/plans';
+import { DomainError, handleApiError, parseBoundedJson, safeJsonParse } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
     const rawSession = await requireSession(req);
     const session = requireManagementSession(rawSession);
     requirePermission(session, PERMISSIONS.BUSINESS_SETTINGS_MANAGE);
-    const db = await getDb();
 
-    const business = (await db
-      .prepare(
-        `SELECT b.*, bp.logo_url, bp.cover_url, bp.gallery_json, bp.description, bp.phone, bp.email, bp.website,
-                bp.operating_hours, bp.services_json, bp.tax_id, bp.receipt_footer, bp.receipt_prefix,
-                bp.brand_primary_color, bp.brand_accent_color, bp.custom_domain, bp.social_links_json,
-                bp.show_powered_by_footer, bp.ordering_preferences_json, bp.guest_registration_config_json
-         FROM businesses b
-         LEFT JOIN business_profiles bp ON bp.business_id = b.id
-         WHERE b.id = ?`
-      )
-      .get(session.businessId)) as Record<string, unknown>;
+    const payload = await withTenantTransaction(session.businessId, async (tx) => {
+      const business = (await tx
+        .prepare(
+          `SELECT b.*, bp.logo_url, bp.cover_url, bp.gallery_json, bp.description, bp.phone, bp.email, bp.website,
+                  bp.operating_hours, bp.services_json, bp.tax_id, bp.receipt_footer, bp.receipt_prefix,
+                  bp.brand_primary_color, bp.brand_accent_color, bp.custom_domain, bp.social_links_json,
+                  bp.show_powered_by_footer, bp.ordering_preferences_json, bp.guest_registration_config_json
+           FROM businesses b
+           LEFT JOIN business_profiles bp ON bp.business_id = b.id
+           WHERE b.id = ?`
+        )
+        .get(session.businessId)) as Record<string, unknown>;
 
-    const providers = await db
-      .prepare(
-        `SELECT provider, public_key, is_enabled, mode, updated_at,
-                CASE WHEN secret_key_encrypted != '' THEN 1 ELSE 0 END AS has_secret
-         FROM payment_provider_configs WHERE business_id = ?`
-      )
-      .all(session.businessId);
+      const providers = await tx
+        .prepare(
+          `SELECT provider, public_key, is_enabled, mode, updated_at,
+                  CASE WHEN secret_key_encrypted != '' THEN 1 ELSE 0 END AS has_secret
+           FROM payment_provider_configs WHERE business_id = ?`
+        )
+        .all(session.businessId);
 
-    return NextResponse.json({
-      business: {
-        ...business,
-        services: safeJsonParse<string[]>(business?.services_json, []),
-        gallery: safeJsonParse<string[]>(business?.gallery_json, []),
-        socialLinks: safeJsonParse<Record<string, string>>(business?.social_links_json, {}),
-        orderingPreferences: safeJsonParse<Record<string, unknown>>(business?.ordering_preferences_json, {}),
-        guestRegistrationConfig: normalizeGuestRegistrationConfig(business?.guest_registration_config_json),
-      },
-      paymentProviders: providers,
+      return {
+        business: {
+          ...business,
+          services: safeJsonParse<string[]>(business?.services_json, []),
+          gallery: safeJsonParse<string[]>(business?.gallery_json, []),
+          socialLinks: safeJsonParse<Record<string, string>>(business?.social_links_json, {}),
+          orderingPreferences: safeJsonParse<Record<string, unknown>>(business?.ordering_preferences_json, {}),
+          guestRegistrationConfig: normalizeGuestRegistrationConfig(business?.guest_registration_config_json),
+        },
+        paymentProviders: providers,
+      };
     });
+
+    return NextResponse.json(payload);
   } catch (err) {
     return handleApiError(err);
   }
@@ -58,11 +62,10 @@ export async function PATCH(req: NextRequest) {
     const session = requireManagementSession(rawSession);
     requirePermission(session, PERMISSIONS.BUSINESS_SETTINGS_MANAGE);
 
-    const body = await req.json();
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
+    const body = await parseBoundedJson<Record<string, any>>(req, 64 * 1024);
 
-    await withTransaction(async (tx) => {
+    await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
       await tx
         .prepare(
           `UPDATE businesses SET
@@ -150,50 +153,11 @@ export async function PATCH(req: NextRequest) {
 
       if (body.paymentProvider) {
         if (body.paymentProvider.provider !== 'paystack') {
-          return NextResponse.json(
-            { error: 'Unsupported payment provider. Only Paystack is supported.' },
-            { status: 400 }
-          );
+          throw new DomainError('Unsupported payment provider. Only Paystack is supported.', 400);
         }
-        const p = body.paymentProvider;
-        const existing = await tx
-          .prepare(`SELECT id FROM payment_provider_configs WHERE business_id = ? AND provider = ?`)
-          .get(session.businessId, p.provider);
-        if (existing) {
-          await tx
-            .prepare(
-              `UPDATE payment_provider_configs
-               SET public_key = COALESCE(?, public_key),
-                   secret_key_encrypted = COALESCE(?, secret_key_encrypted),
-                   is_enabled = COALESCE(?, is_enabled),
-                   mode = COALESCE(?, mode),
-                   updated_at = datetime('now')
-               WHERE business_id = ? AND provider = ?`
-            )
-            .run(
-              p.publicKey ?? null,
-              p.secretKey ? encryptSecret(String(p.secretKey)) : null,
-              p.isEnabled !== undefined ? (p.isEnabled ? 1 : 0) : null,
-              p.mode ?? null,
-              session.businessId,
-              p.provider
-            );
-        } else {
-          await tx
-            .prepare(
-              `INSERT INTO payment_provider_configs (id, business_id, provider, public_key, secret_key_encrypted, is_enabled, mode)
-               VALUES (?, ?, ?, ?, ?, ?, ?)`
-            )
-            .run(
-              newId('ppc'),
-              session.businessId,
-              p.provider,
-              String(p.publicKey || ''),
-              p.secretKey ? encryptSecret(String(p.secretKey)) : '',
-              p.isEnabled ? 1 : 0,
-              String(p.mode || 'test')
-            );
-        }
+        await assertSubscriptionAccess(tx, session.businessId, {
+          feature: SAAS_FEATURES.PAYMENT_INTEGRATIONS,
+        });
       }
 
       await recordAuditLog(tx, {
@@ -205,9 +169,23 @@ export async function PATCH(req: NextRequest) {
         entityId: session.businessId,
         newValue: { ...body, paymentProvider: body.paymentProvider ? { provider: body.paymentProvider.provider } : undefined },
       });
+
+      await syncBusinessEmailDirectory(tx, session.businessId);
     });
 
-    await syncBusinessEmailDirectory(db, session.businessId);
+    if (body.paymentProvider) {
+      const p = body.paymentProvider;
+      await saveGatewayConfiguration(await getDb(), {
+        businessId: session.businessId,
+        provider: 'paystack',
+        mode: p.mode === 'live' ? 'live' : 'test',
+        publicKey: String(p.publicKey || ''),
+        secretKey: p.secretKey ? String(p.secretKey) : undefined,
+        isEnabled: p.isEnabled !== undefined ? Boolean(p.isEnabled) : true,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+      });
+    }
 
     return NextResponse.json({ ok: true });
   } catch (err) {

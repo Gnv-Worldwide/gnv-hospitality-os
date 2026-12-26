@@ -260,6 +260,10 @@ export async function assessTrialEligibilityForRegistration(
 }
 
 export async function getPlatformBankConfig(db: DbClient): Promise<PlatformBankConfig> {
+  if (db.dialect === 'postgres' && !db.rlsContext) {
+    const { withPlatformAdminTransaction } = await import('@/lib/db/client');
+    return withPlatformAdminTransaction('gnv_platform_config', (tx) => getPlatformBankConfig(tx));
+  }
   const row = (await db
     .prepare(`SELECT value_json FROM platform_settings WHERE key = 'gnv_billing_config'`)
     .get()) as { value_json: string } | undefined;
@@ -324,6 +328,10 @@ interface StoredPlatformGatewayEntry {
 type StoredPlatformGatewaysMap = Partial<Record<'paystack', StoredPlatformGatewayEntry>>;
 
 async function getStoredPlatformGatewaysMap(db: DbClient): Promise<StoredPlatformGatewaysMap> {
+  if (db.dialect === 'postgres' && !db.rlsContext) {
+    const { withPlatformAdminTransaction } = await import('@/lib/db/client');
+    return withPlatformAdminTransaction('gnv_platform_config', (tx) => getStoredPlatformGatewaysMap(tx));
+  }
   const row = (await db
     .prepare(`SELECT value_json FROM platform_settings WHERE key = 'gnv_gateway_config'`)
     .get()) as { value_json: string } | undefined;
@@ -338,6 +346,7 @@ export async function resolvePlatformGatewayCredentials(
   secretKey: string;
   webhookSecret: string;
   mode: 'test' | 'live';
+  hasModeMismatch: boolean;
   source: 'env' | 'platform_settings' | 'none';
 }> {
   if ((provider as string) !== 'paystack') {
@@ -348,24 +357,41 @@ export async function resolvePlatformGatewayCredentials(
   const dbWebhook = decryptSecret(stored?.webhookSecretEncrypted);
   const dbPublic = stored?.publicKey || '';
 
-  const envSecret = process.env.GNV_PAYSTACK_SECRET_KEY || process.env.PAYSTACK_SECRET_KEY || '';
+  const envSecret = process.env.GNV_PAYSTACK_SECRET_KEY || '';
   const envPublic = process.env.GNV_PAYSTACK_PUBLIC_KEY || process.env.NEXT_PUBLIC_GNV_PAYSTACK_PUBLIC_KEY || '';
   const envWebhook = process.env.GNV_PAYSTACK_WEBHOOK_SECRET || '';
 
   const secretKey = dbSecret || envSecret;
   const publicKey = dbPublic || envPublic;
-  const webhookSecret = dbWebhook || envWebhook || secretKey;
+  const rawWebhookSecret = dbWebhook || envWebhook;
+  // Paystack signs webhooks with the account secret key; ignore accidental Stripe-style placeholders in production.
+  const sanitizedWebhook =
+    process.env.NODE_ENV === 'production' && rawWebhookSecret.startsWith('whsec_')
+      ? ''
+      : rawWebhookSecret;
+  const webhookSecret = sanitizedWebhook || secretKey;
 
-  const isLive = secretKey.startsWith('sk_live_') || publicKey.startsWith('pk_live_');
+  const secretIsLive = secretKey.startsWith('sk_live_');
+  const publicIsLive = publicKey.startsWith('pk_live_');
+  const hasModeMismatch =
+    Boolean(secretKey && publicKey) &&
+    ((secretKey.startsWith('sk_live_') && publicKey.startsWith('pk_test_')) ||
+      (secretKey.startsWith('sk_test_') && publicKey.startsWith('pk_live_')));
+  const isLive = secretKey ? secretIsLive : publicIsLive;
 
-  const mode: 'test' | 'live' =
-    stored?.mode || (isLive ? 'live' : 'test');
+  const resolvedMode: 'test' | 'live' =
+    stored?.mode && !(stored.mode === 'test' && isLive) && !(stored.mode === 'live' && secretKey.startsWith('sk_test_'))
+      ? stored.mode
+      : isLive
+        ? 'live'
+        : 'test';
 
   return {
-    publicKey,
-    secretKey,
-    webhookSecret,
-    mode,
+    publicKey: hasModeMismatch ? '' : publicKey,
+    secretKey: hasModeMismatch ? '' : secretKey,
+    webhookSecret: hasModeMismatch ? '' : webhookSecret,
+    mode: resolvedMode,
+    hasModeMismatch,
     source: dbSecret ? 'platform_settings' : envSecret ? 'env' : 'none',
   };
 }
@@ -1673,46 +1699,57 @@ export async function initiateGnvSubscriptionGatewayPayment(
   if ((params.provider as string) !== 'paystack') {
     throw new DomainError('Only Paystack is supported for subscription gateway payments.', 400);
   }
-  const invoice = (await db
-    .prepare(`SELECT * FROM subscription_invoices WHERE id = ? AND business_id = ?`)
-    .get(params.invoiceId, params.businessId)) as Record<string, unknown> | undefined;
-  if (!invoice) throw new DomainError('Subscription invoice not found.', 404);
-  if (String(invoice.status) === 'paid') throw new DomainError('Invoice is already paid.', 400);
-
-  const { secretKey, publicKey, mode } = await resolvePlatformGatewayCredentials(db, params.provider);
-
+  const platCreds = await resolvePlatformGatewayCredentials(db, params.provider);
+  if (platCreds.hasModeMismatch) {
+    throw new DomainError(
+      'GNV Paystack public and secret keys have mismatched test/live modes. Align GNV_PAYSTACK_PUBLIC_KEY and GNV_PAYSTACK_SECRET_KEY before charging.',
+      500,
+      'GATEWAY_CONFIG_MISMATCH'
+    );
+  }
   const platformBank = await getPlatformBankConfig(db);
+  const { secretKey, publicKey, mode } = platCreds;
+
   const paymentId = newId('spay');
   const paymentRef = generateRef('GNV-SUB');
 
-  await db
-    .prepare(
-      `INSERT INTO subscription_payments
-       (id, payment_ref, invoice_id, business_id, subscription_id, provider, amount, currency, status, payer_email, metadata_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'initiated', ?, ?, ?)`
-    )
-    .run(
-      paymentId,
-      paymentRef,
-      params.invoiceId,
-      params.businessId,
-      invoice.subscription_id ?? null,
-      params.provider,
-      Number(invoice.total_amount),
-      String(invoice.currency || 'NGN'),
-      params.payerEmail,
-      JSON.stringify({
-        mode,
-        invoiceNumber: invoice.invoice_number,
-        settlementAccount: {
-          bankName: platformBank.bankName,
-          accountName: platformBank.accountName,
-          accountNumber: platformBank.accountNumber,
-          swiftCode: platformBank.swiftCode,
-        },
-      }),
-      nowIso()
-    );
+  const invoice = await withTenantTransaction(params.businessId, async (tx) => {
+    const inv = (await tx
+      .prepare(`SELECT * FROM subscription_invoices WHERE id = ? AND business_id = ?`)
+      .get(params.invoiceId, params.businessId)) as Record<string, unknown> | undefined;
+    if (!inv) throw new DomainError('Subscription invoice not found.', 404);
+    if (String(inv.status) === 'paid') throw new DomainError('Invoice is already paid.', 400);
+
+    await tx
+      .prepare(
+        `INSERT INTO subscription_payments
+         (id, payment_ref, invoice_id, business_id, subscription_id, provider, amount, currency, status, payer_email, metadata_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'initiated', ?, ?, ?)`
+      )
+      .run(
+        paymentId,
+        paymentRef,
+        params.invoiceId,
+        params.businessId,
+        inv.subscription_id ?? null,
+        params.provider,
+        Number(inv.total_amount),
+        String(inv.currency || 'NGN'),
+        params.payerEmail,
+        JSON.stringify({
+          mode,
+          invoiceNumber: inv.invoice_number,
+          settlementAccount: {
+            bankName: platformBank.bankName,
+            accountName: platformBank.accountName,
+            accountNumber: platformBank.accountNumber,
+            swiftCode: platformBank.swiftCode,
+          },
+        }),
+        nowIso()
+      );
+    return inv;
+  });
 
   const adapter = getPaymentGatewayAdapter(params.provider);
   const appBase =
@@ -1787,15 +1824,20 @@ export async function verifyGnvSubscriptionGatewayPayment(
     actorName: string;
   }
 ) {
-  const payment = (await db
-    .prepare(`SELECT * FROM subscription_payments WHERE payment_ref = ? AND business_id = ?`)
-    .get(params.paymentRef, params.businessId)) as Record<string, unknown> | undefined;
-  if (!payment) throw new DomainError('Subscription payment transaction not found.', 404);
+  const payment = await withTenantTransaction(params.businessId, async (tx) => {
+    const row = (await tx
+      .prepare(`SELECT * FROM subscription_payments WHERE payment_ref = ? AND business_id = ?`)
+      .get(params.paymentRef, params.businessId)) as Record<string, unknown> | undefined;
+    if (!row) throw new DomainError('Subscription payment transaction not found.', 404);
+    return row;
+  });
 
-  if (String(payment.status) === 'paid') {
+  if (['paid', 'refunded'].includes(String(payment.status))) {
     return {
-      verified: true,
+      verified: String(payment.status) === 'paid',
       deduplicated: true,
+      status: String(payment.status),
+      paymentRef: params.paymentRef,
       receiptNumber: String(payment.receipt_number || ''),
     };
   }
@@ -1805,7 +1847,14 @@ export async function verifyGnvSubscriptionGatewayPayment(
     throw new DomainError('Only Paystack transactions use gateway verification.', 400);
   }
 
-  const { secretKey, mode } = await resolvePlatformGatewayCredentials(db, 'paystack');
+  const { secretKey, mode, hasModeMismatch } = await resolvePlatformGatewayCredentials(db, 'paystack');
+  if (hasModeMismatch) {
+    throw new DomainError(
+      'GNV Paystack public and secret keys have mismatched test/live modes.',
+      500,
+      'GATEWAY_CONFIG_MISMATCH'
+    );
+  }
 
   const adapter = getPaymentGatewayAdapter(provider);
   const result = await adapter.verifyTransaction(
@@ -1831,6 +1880,10 @@ export async function verifyGnvSubscriptionGatewayPayment(
       reference: params.paymentRef,
       expectedAmount: Number(payment.amount),
       expectedCurrency: String(payment.currency || 'NGN'),
+      expectedMetadata: {
+        scope: 'gnv_subscription',
+        businessId: params.businessId,
+      },
       confirmSandbox: params.confirmSandbox,
       simulatedSuccess: params.simulatedSuccess,
     }
@@ -1848,7 +1901,11 @@ export async function verifyGnvSubscriptionGatewayPayment(
     const mappedStatus = result.status === 'refunded' ? 'refunded' : 'failed';
     await withTenantTransaction(params.businessId, async (tx) => {
       await tx
-        .prepare(`UPDATE subscription_payments SET status = ?, rejection_reason = ? WHERE id = ?`)
+        .prepare(
+          `UPDATE subscription_payments
+           SET status = ?, rejection_reason = ?
+           WHERE id = ? AND status IN ('initiated', 'pending_verification')`
+        )
         .run(mappedStatus, `${result.status.toUpperCase()}: ${result.message}`, String(payment.id));
       await tx
         .prepare(`UPDATE subscription_invoices SET status = 'failed' WHERE id = ? AND status = 'unpaid'`)
@@ -1918,17 +1975,17 @@ export async function submitGnvBankTransfer(
     actorName: string;
   }
 ) {
-  const invoice = (await db
-    .prepare(`SELECT * FROM subscription_invoices WHERE id = ? AND business_id = ?`)
-    .get(params.invoiceId, params.businessId)) as Record<string, unknown> | undefined;
-  if (!invoice) throw new DomainError('Subscription invoice not found.', 404);
-  if (String(invoice.status) === 'paid') throw new DomainError('This invoice has already been paid.', 400);
-
   const paymentId = newId('spay');
   const paymentRef = generateRef('GNV-TRF');
   const nowStr = nowIso();
 
   const deferredNotice = await withTenantTransaction(params.businessId, async (tx) => {
+    const invoice = (await tx
+      .prepare(`SELECT * FROM subscription_invoices WHERE id = ? AND business_id = ?`)
+      .get(params.invoiceId, params.businessId)) as Record<string, unknown> | undefined;
+    if (!invoice) throw new DomainError('Subscription invoice not found.', 404);
+    if (String(invoice.status) === 'paid') throw new DomainError('This invoice has already been paid.', 400);
+
     await tx
       .prepare(
         `INSERT INTO subscription_payments
@@ -1992,8 +2049,9 @@ export async function submitGnvBankTransfer(
   return { paymentId, paymentRef, status: 'pending_verification' };
 }
 
-export async function getBusinessSubscriptionSummary(db: DbClient, businessId: string) {
-  let sub = await ensureBusinessSubscriptionInitialized(db, businessId);
+export async function getBusinessSubscriptionSummary(client: DbClient, businessId: string) {
+  const run = async (db: DbClient) => {
+    let sub = await ensureBusinessSubscriptionInitialized(db, businessId);
   const nowMs = Date.now();
   const isTrialSub = Number(sub.is_trial || 0) === 1;
   if (isTrialSub && ['active', 'expiring_soon', 'grace_period'].includes(String(sub.status)) && sub.expires_at) {
@@ -2122,6 +2180,11 @@ export async function getBusinessSubscriptionSummary(db: DbClient, businessId: s
     platformBank,
     platformGateways: await getPlatformGatewayPublicStatus(db),
   };
+  };
+  if (client.dialect === 'postgres' && !client.rlsContext) {
+    return withTenantTransaction(businessId, run);
+  }
+  return run(client);
 }
 
 /**
@@ -2210,6 +2273,9 @@ export async function getBusinessWorkforceSummary(
   db: DbClient,
   businessId: string
 ): Promise<BusinessWorkforceSummary> {
+  if (db.dialect === 'postgres' && !db.rlsContext) {
+    return withTenantTransaction(businessId, (tx) => getBusinessWorkforceSummary(tx, businessId));
+  }
   const counts = (await db
     .prepare(
       `SELECT
@@ -2374,7 +2440,7 @@ export async function assertTransactionalQuota(
  * Backend access-control enforcement for subscription status, staff/branch limits, and feature entitlements.
  */
 export async function assertSubscriptionAccess(
-  db: DbClient,
+  client: DbClient,
   businessId: string,
   options?: {
     feature?: SaasFeatureKey;
@@ -2384,7 +2450,8 @@ export async function assertSubscriptionAccess(
     allowDuringRestricted?: boolean;
   }
 ) {
-  const bizRow = (await db
+  const run = async (db: DbClient) => {
+    const bizRow = (await db
     .prepare(`SELECT status, admin_status_locked, admin_status_reason, suspension_reason FROM businesses WHERE id = ?`)
     .get(businessId)) as
     | { status?: string; admin_status_locked?: number; admin_status_reason?: string; suspension_reason?: string }
@@ -2507,6 +2574,11 @@ export async function assertSubscriptionAccess(
     maxStaff: Number(sub.max_staff || 3),
     maxBranches: Number(sub.max_branches || 1),
   };
+  };
+  if (client.dialect === 'postgres' && !client.rlsContext) {
+    return withTenantTransaction(businessId, run);
+  }
+  return run(client);
 }
 
 export function hashSubscriptionVerifyDigest(ref: string): string {

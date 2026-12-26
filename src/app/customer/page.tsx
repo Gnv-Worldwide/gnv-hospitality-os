@@ -1,6 +1,6 @@
 'use client';
 
-import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
@@ -346,6 +346,72 @@ function CustomerPortalContent() {
     const t = searchParams.get('tab');
     if (t) setActiveTab(t);
   }, [searchParams]);
+
+  const [paymentInitError, setPaymentInitError] = useState<string | null>(null);
+  const handledPaystackCallbackRef = useRef<string | null>(null);
+
+  const handleInitiateOnlinePayment = async (opts: { orderId?: string; reservationId?: string }) => {
+    setPaymentInitError(null);
+    try {
+      const res = await fetch('/api/customer/payments/initiate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(opts),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.gatewaySession) {
+        setPaymentInitError(json.error || 'Could not initialize Paystack checkout for this balance.');
+        return;
+      }
+      setGatewaySession(json.gatewaySession);
+    } catch {
+      setPaymentInitError('Network error while connecting to Paystack. Please retry.');
+    }
+  };
+
+  useEffect(() => {
+    const ref = (
+      searchParams.get('gatewayRef') ||
+      searchParams.get('trxref') ||
+      searchParams.get('reference') ||
+      ''
+    ).trim();
+    const orderId = (searchParams.get('orderId') || '').trim();
+    const reservationId = (searchParams.get('reservationId') || '').trim();
+    if (!ref || (!orderId && !reservationId) || !user || handledPaystackCallbackRef.current === ref) return;
+
+    const matchedOrder = orderId ? orders.find((o) => o.id === orderId) : undefined;
+    const matchedBooking = reservationId ? bookings.find((b) => b.id === reservationId) : undefined;
+    if (!matchedOrder && !matchedBooking) return;
+    handledPaystackCallbackRef.current = ref;
+
+    setGatewaySession({
+      orderId: matchedOrder?.id,
+      reservationId: matchedBooking?.id,
+      autoVerify: true,
+      entityRef: matchedOrder ? matchedOrder.order_ref : matchedBooking!.booking_ref,
+      businessName: matchedOrder ? matchedOrder.business_name : matchedBooking!.business_name,
+      amount: matchedOrder
+        ? Math.max(0, matchedOrder.total_amount - matchedOrder.amount_paid)
+        : Number(matchedBooking!.balance_due || 0),
+      currency: matchedOrder ? matchedOrder.currency : matchedBooking!.currency,
+      provider: 'paystack',
+      gatewayRef: ref,
+      mode: 'live',
+      requiresExternalRedirect: true,
+      instructions: 'Verifying your Paystack payment...',
+    });
+
+    if (typeof window !== 'undefined') {
+      const nextUrl = new URL(window.location.href);
+      nextUrl.searchParams.delete('gatewayRef');
+      nextUrl.searchParams.delete('trxref');
+      nextUrl.searchParams.delete('reference');
+      nextUrl.searchParams.delete('orderId');
+      nextUrl.searchParams.delete('reservationId');
+      router.replace(nextUrl.pathname + nextUrl.search);
+    }
+  }, [bookings, orders, router, searchParams, user]);
 
   const loadAll = useCallback(async () => {
     const [authCheck, mRes] = await Promise.all([checkClientAuthMe(), fetch('/api/customer/marketplace')]);
@@ -715,6 +781,14 @@ function CustomerPortalContent() {
       activeTab={activeTab}
       onSelectTab={setActiveTab}
     >
+      {paymentInitError && (
+        <div className="mb-4 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-300 flex items-center justify-between gap-2">
+          <span>{paymentInitError}</span>
+          <button type="button" onClick={() => setPaymentInitError(null)} className="font-semibold underline">
+            Dismiss
+          </button>
+        </div>
+      )}
       {/* Persistent Cart Quick Pill at Top of Content when items exist */}
       {cartCount > 0 && activeTab !== 'cart' && cartBiz && (
         <div className="mb-5 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
@@ -1306,19 +1380,7 @@ function CustomerPortalContent() {
                     {b.balance_due > 0.01 && b.status !== 'cancelled' && (
                       <button
                         type="button"
-                        onClick={() =>
-                          setGatewaySession({
-                            reservationId: b.id,
-                            entityRef: b.booking_ref,
-                            businessName: b.business_name,
-                            amount: b.balance_due,
-                            currency: b.currency,
-                            provider: 'paystack',
-                            gatewayRef: `GW-${b.booking_ref}`,
-                            mode: 'test',
-                            instructions: 'Complete online balance payment for your reservation.',
-                          })
-                        }
+                        onClick={() => handleInitiateOnlinePayment({ reservationId: b.id })}
                         className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-400 hover:underline"
                       >
                         <CreditCard className="w-3.5 h-3.5" /> Pay Balance Online
@@ -1463,19 +1525,7 @@ function CustomerPortalContent() {
                       {ord.payment_status !== 'paid' && ord.status !== 'cancelled' && (
                         <button
                           type="button"
-                          onClick={() =>
-                            setGatewaySession({
-                              orderId: ord.id,
-                              entityRef: ord.order_ref,
-                              businessName: ord.business_name,
-                              amount: Math.max(0, ord.total_amount - ord.amount_paid),
-                              currency: ord.currency,
-                              provider: 'paystack',
-                              gatewayRef: `GW-${ord.order_ref}`,
-                              mode: 'test',
-                              instructions: 'Complete online payment verification for this order.',
-                            })
-                          }
+                          onClick={() => handleInitiateOnlinePayment({ orderId: ord.id })}
                           className="inline-flex items-center gap-1 font-semibold text-emerald-400 hover:underline"
                         >
                           <CreditCard className="w-3.5 h-3.5" /> Pay / Verify Online

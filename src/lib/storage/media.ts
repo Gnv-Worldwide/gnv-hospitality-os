@@ -8,15 +8,10 @@ import {
   encryptBytes,
   verifySignedResourceSignature,
 } from '@/lib/auth/crypto';
-import { DomainError } from '@/lib/utils/format';
+import { DomainError, MAX_FILE_UPLOAD_BYTES, MAX_FILE_UPLOAD_LABEL } from '@/lib/utils/format';
 
 export type VerifiedImageMime = 'image/png' | 'image/jpeg' | 'image/webp';
-export type VerifiedAttachmentMime =
-  | VerifiedImageMime
-  | 'application/pdf'
-  | 'video/mp4'
-  | 'video/webm'
-  | 'video/quicktime';
+export type VerifiedAttachmentMime = VerifiedImageMime | 'application/pdf';
 
 export interface VerifiedImageInspection {
   mimeType: VerifiedImageMime;
@@ -25,13 +20,11 @@ export interface VerifiedImageInspection {
 
 export interface VerifiedAttachmentInspection {
   mimeType: VerifiedAttachmentMime;
-  ext: 'png' | 'jpg' | 'webp' | 'pdf' | 'mp4' | 'webm' | 'mov';
-  kind: 'image' | 'pdf' | 'video';
+  ext: 'png' | 'jpg' | 'webp' | 'pdf';
+  kind: 'image' | 'pdf';
 }
 
-const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB
-const MAX_PDF_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
-const MAX_VIDEO_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB
+const MAX_UPLOAD_BYTES = MAX_FILE_UPLOAD_BYTES; // Unified 4 MB cap for Vercel compatibility
 
 /**
  * Verifies actual binary magic bytes instead of trusting HTTP Content-Type or filename extensions.
@@ -216,7 +209,7 @@ export async function storeValidatedUpload(params: {
     throw new DomainError('Empty file payload.', 400, 'EMPTY_UPLOAD');
   }
   if (params.bytes.byteLength > MAX_UPLOAD_BYTES) {
-    throw new DomainError('File exceeds 5MB maximum limit.', 400, 'FILE_TOO_LARGE');
+    throw new DomainError(`File exceeds ${MAX_FILE_UPLOAD_LABEL} maximum limit.`, 400, 'FILE_TOO_LARGE');
   }
 
   const inspected = inspectImageMagicBytes(params.bytes);
@@ -391,7 +384,7 @@ export function isValidSafeFilename(rawName: string): boolean {
 export function isValidSafeMaintenanceFilename(rawName: string): boolean {
   if (!rawName || rawName.length > 180) return false;
   if (rawName.includes('..') || rawName.includes('/') || rawName.includes('\\')) return false;
-  return /^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp|pdf|mp4|webm|mov)$/.test(rawName);
+  return /^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp|pdf)$/.test(rawName);
 }
 
 /**
@@ -419,19 +412,8 @@ export function inspectMaintenanceAttachmentMagicBytes(buf: Buffer): VerifiedAtt
     return { mimeType: 'application/pdf', ext: 'pdf', kind: 'pdf' };
   }
 
-  // WebM / Matroska: 1A 45 DF A3
-  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
-    return { mimeType: 'video/webm', ext: 'webm', kind: 'video' };
-  }
-
-  // ISO BMFF (MP4 / QuickTime MOV): box size + 'ftyp' at bytes 4..7
-  if (buf.byteLength >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
-    const brand = buf.subarray(8, 12).toString('ascii');
-    if (brand === 'qt  ') {
-      return { mimeType: 'video/quicktime', ext: 'mov', kind: 'video' };
-    }
-    return { mimeType: 'video/mp4', ext: 'mp4', kind: 'video' };
-  }
+  // Video uploads (WebM/Matroska, ISO BMFF MP4/MOV) are explicitly disabled across Vercel uploads.
+  return null;
 
   return null;
 }
@@ -444,13 +426,12 @@ async function storeValidatedPrivateFolderAttachment(params: {
   folder: 'maintenance' | 'support' | 'verification';
   tag: 'mnt' | 'sup' | 'kyc';
   authErrorMessage: string;
-  allowVideo?: boolean;
 }): Promise<{
   filename: string;
   storagePath: string;
   mimeType: VerifiedAttachmentMime;
   ext: string;
-  kind: 'image' | 'pdf' | 'video';
+  kind: 'image' | 'pdf';
   sizeBytes: number;
   provider: 'supabase_private' | 'local_encrypted';
 }> {
@@ -461,32 +442,32 @@ async function storeValidatedPrivateFolderAttachment(params: {
     throw new DomainError('Empty file payload.', 400, 'EMPTY_UPLOAD');
   }
 
-  if (params.declaredMime && params.declaredMime.startsWith('image/svg')) {
+  const normalizedDeclaredMime = (params.declaredMime || '').toLowerCase();
+  if (normalizedDeclaredMime.startsWith('image/svg')) {
     throw new DomainError('SVG uploads are disallowed for security protection.', 400, 'SVG_BLOCKED');
   }
-
-  const inspected = inspectMaintenanceAttachmentMagicBytes(params.bytes);
-  if (!inspected || (!params.allowVideo && inspected.kind === 'video')) {
+  if (normalizedDeclaredMime.startsWith('video/')) {
     throw new DomainError(
-      params.allowVideo
-        ? 'Unsupported or unsafe file format. Allowed formats: PNG, JPEG, WebP photos; PDF documents; MP4, WebM, MOV videos.'
-        : 'Unsupported or unsafe file format. Allowed formats: PNG, JPEG, WebP screenshots/photos and PDF documents.',
+      `Video uploads are disabled. Upload PNG, JPEG, WebP images or PDF documents up to ${MAX_FILE_UPLOAD_LABEL}.`,
       400,
-      'INVALID_FILE_CONTENT'
+      'VIDEO_UPLOADS_DISABLED'
     );
   }
 
-  const maxLimit =
-    inspected.kind === 'video'
-      ? MAX_VIDEO_UPLOAD_BYTES
-      : inspected.kind === 'pdf'
-        ? MAX_PDF_UPLOAD_BYTES
-        : MAX_UPLOAD_BYTES;
-  if (params.bytes.byteLength > maxLimit) {
+  if (params.bytes.byteLength > MAX_UPLOAD_BYTES) {
     throw new DomainError(
-      `File exceeds maximum size limit (${Math.round(maxLimit / (1024 * 1024))}MB for ${inspected.kind}).`,
+      `File exceeds maximum size limit (${MAX_FILE_UPLOAD_LABEL}).`,
       400,
       'FILE_TOO_LARGE'
+    );
+  }
+
+  const inspected = inspectMaintenanceAttachmentMagicBytes(params.bytes);
+  if (!inspected) {
+    throw new DomainError(
+      `Unsupported or unsafe file format. Allowed formats: PNG, JPEG, WebP images and PDF documents (max ${MAX_FILE_UPLOAD_LABEL}).`,
+      400,
+      'INVALID_FILE_CONTENT'
     );
   }
 
@@ -606,7 +587,6 @@ export function storeValidatedMaintenanceAttachment(params: {
     folder: 'maintenance',
     tag: 'mnt',
     authErrorMessage: 'Authenticated tenant session required to upload maintenance attachments.',
-    allowVideo: true,
   });
 }
 
@@ -628,7 +608,6 @@ export function storeValidatedSupportAttachment(params: {
     folder: 'support',
     tag: 'sup',
     authErrorMessage: 'Authenticated session required to upload support attachments.',
-    allowVideo: false,
   });
 }
 
@@ -650,7 +629,6 @@ export function storeValidatedVerificationDocument(params: {
     folder: 'verification',
     tag: 'kyc',
     authErrorMessage: 'Authenticated business session required to upload verification documents.',
-    allowVideo: false,
   });
 }
 

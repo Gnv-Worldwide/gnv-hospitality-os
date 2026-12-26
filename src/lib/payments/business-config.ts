@@ -2,7 +2,7 @@ import type { DbClient } from '@/lib/db/client';
 import { newId, nowIso, withTenantTransaction } from '@/lib/db/client';
 import { encryptSecret, maskSecret, decryptSecret } from '@/lib/auth/crypto';
 import { recordAuditLog } from '@/lib/domain/audit';
-import { DomainError } from '@/lib/utils/format';
+import { DomainError, safeJsonParse } from '@/lib/utils/format';
 import { GatewayConfigRow, GatewayProviderId, getPaymentGatewayAdapter } from './providers';
 
 export type PaymentMethodKey =
@@ -146,118 +146,135 @@ export async function getPublicCheckoutPaymentConfig(db: DbClient, businessId: s
 }
 
 export async function getManagerPaymentSettings(db: DbClient, businessId: string) {
-  await ensureDefaultBusinessPaymentMethods(db, businessId);
+  const run = async (exec: DbClient) => {
+    await ensureDefaultBusinessPaymentMethods(exec, businessId);
 
-  const biz = (await db
-    .prepare(`SELECT id, name, slug, currency FROM businesses WHERE id = ?`)
-    .get(businessId)) as { id: string; name: string; slug: string; currency: string };
+    const biz = (await exec
+      .prepare(`SELECT id, name, slug, currency FROM businesses WHERE id = ?`)
+      .get(businessId)) as { id: string; name: string; slug: string; currency: string };
 
-  const gwRaw = (await db
-    .prepare(`SELECT * FROM payment_provider_configs WHERE business_id = ?`)
-    .all(businessId)) as unknown as GatewayConfigRow[];
+    const gwRaw = (await exec
+      .prepare(`SELECT * FROM payment_provider_configs WHERE business_id = ?`)
+      .all(businessId)) as unknown as GatewayConfigRow[];
 
-  const gateways = (['paystack'] as GatewayProviderId[]).map((provider) => {
-    const row = gwRaw.find((r) => r.provider === provider);
-    const decSecret = decryptSecret(row?.secret_key_encrypted);
-    const decEnc = decryptSecret(row?.encryption_key_encrypted);
-    const decWh = decryptSecret(row?.webhook_secret_encrypted);
-    return {
-      provider,
-      publicKey: row?.public_key || '',
-      hasSecretKey: Boolean(decSecret),
-      secretMask: maskSecret(decSecret),
-      hasEncryptionKey: Boolean(decEnc),
-      hasWebhookSecret: Boolean(decWh),
-      isEnabled: Boolean(row?.is_enabled),
-      mode: (row?.mode || 'test') as 'test' | 'live',
-      connectionStatus: row?.connection_status || 'disconnected',
-      merchantName: row?.merchant_name || '',
-      merchantEmail: row?.merchant_email || '',
-      merchantId: row?.merchant_id || '',
-      supportsVirtualAccounts: Boolean(row?.supports_virtual_accounts),
-      lastVerifiedAt: (row as unknown as Record<string, unknown>)?.last_verified_at || null,
-      lastTransactionAt: (row as unknown as Record<string, unknown>)?.last_transaction_at || null,
-    };
-  });
+    const gateways = (['paystack'] as GatewayProviderId[]).map((provider) => {
+      const row = gwRaw.find((r) => r.provider === provider);
+      const decSecret = decryptSecret(row?.secret_key_encrypted);
+      const decEnc = decryptSecret(row?.encryption_key_encrypted);
+      const decWh = decryptSecret(row?.webhook_secret_encrypted);
+      return {
+        provider,
+        publicKey: row?.public_key || '',
+        hasSecretKey: Boolean(decSecret),
+        secretMask: maskSecret(decSecret),
+        hasEncryptionKey: Boolean(decEnc),
+        hasWebhookSecret: Boolean(decWh),
+        isEnabled: Boolean(row?.is_enabled),
+        mode: (row?.mode || 'test') as 'test' | 'live',
+        connectionStatus: row?.connection_status || 'disconnected',
+        merchantName: row?.merchant_name || '',
+        merchantEmail: row?.merchant_email || '',
+        merchantId: row?.merchant_id || '',
+        supportsVirtualAccounts: Boolean(row?.supports_virtual_accounts),
+        lastVerifiedAt: (row as unknown as Record<string, unknown>)?.last_verified_at || null,
+        lastTransactionAt: (row as unknown as Record<string, unknown>)?.last_transaction_at || null,
+      };
+    });
 
-  const bankAccounts = await db
-    .prepare(
-      `SELECT bba.*, br.name AS branch_name
-       FROM business_bank_accounts bba
-       LEFT JOIN branches br ON br.id = bba.branch_id
-       WHERE bba.business_id = ?
-       ORDER BY bba.is_active DESC, bba.is_default DESC, bba.created_at DESC`
-    )
-    .all(businessId);
+    const bankAccounts = await exec
+      .prepare(
+        `SELECT bba.*, br.name AS branch_name
+         FROM business_bank_accounts bba
+         LEFT JOIN branches br ON br.id = bba.branch_id
+         WHERE bba.business_id = ?
+         ORDER BY bba.is_active DESC, bba.is_default DESC, bba.created_at DESC`
+      )
+      .all(businessId);
 
-  const methods = (
-    await db
+    const methods = await exec
       .prepare(`SELECT * FROM business_payment_methods WHERE business_id = ? AND method_key != 'flutterwave' ORDER BY method_key ASC`)
-      .all(businessId)
-  );
+      .all(businessId);
 
-  const pendingTransfers = await db
-    .prepare(
-      `SELECT bts.*, bba.bank_name, bba.account_number, bba.account_name, o.order_ref, r.booking_ref
-       FROM bank_transfer_submissions bts
-       LEFT JOIN business_bank_accounts bba ON bba.id = bts.bank_account_id
-       LEFT JOIN orders o ON o.id = bts.order_id
-       LEFT JOIN reservations r ON r.id = bts.reservation_id
-       WHERE bts.business_id = ?
-       ORDER BY CASE bts.status WHEN 'awaiting_verification' THEN 0 ELSE 1 END, bts.created_at DESC LIMIT 80`
-    )
-    .all(businessId);
+    const pendingTransfers = await exec
+      .prepare(
+        `SELECT bts.*, bba.bank_name, bba.account_number, bba.account_name, o.order_ref, r.booking_ref
+         FROM bank_transfer_submissions bts
+         LEFT JOIN business_bank_accounts bba ON bba.id = bts.bank_account_id
+         LEFT JOIN orders o ON o.id = bts.order_id
+         LEFT JOIN reservations r ON r.id = bts.reservation_id
+         WHERE bts.business_id = ?
+         ORDER BY CASE bts.status WHEN 'awaiting_verification' THEN 0 ELSE 1 END, bts.created_at DESC LIMIT 80`
+      )
+      .all(businessId);
 
-  const virtualAccounts = await db
-    .prepare(
-      `SELECT * FROM virtual_payment_accounts WHERE business_id = ? ORDER BY created_at DESC LIMIT 60`
-    )
-    .all(businessId);
+    const virtualAccounts = await exec
+      .prepare(
+        `SELECT * FROM virtual_payment_accounts WHERE business_id = ? ORDER BY created_at DESC LIMIT 60`
+      )
+      .all(businessId);
 
-  const paymentHistory = await db
-    .prepare(
-      `SELECT p.*, f.folio_ref, f.customer_name, d.name AS department_name, br.name AS branch_name,
-              bba.bank_name AS dest_bank_name, bba.account_number AS dest_account_number
-       FROM payments p
-       LEFT JOIN customer_folios f ON f.id = p.folio_id
-       LEFT JOIN departments d ON d.id = p.department_id
-       LEFT JOIN branches br ON br.id = p.branch_id
-       LEFT JOIN business_bank_accounts bba ON bba.id = p.bank_account_id
-       WHERE p.business_id = ?
-       ORDER BY p.created_at DESC LIMIT 100`
-    )
-    .all(businessId);
+    const paymentHistory = await exec
+      .prepare(
+        `SELECT p.*, f.folio_ref, f.customer_name, d.name AS department_name, br.name AS branch_name,
+                bba.bank_name AS dest_bank_name, bba.account_number AS dest_account_number
+         FROM payments p
+         LEFT JOIN customer_folios f ON f.id = p.folio_id
+         LEFT JOIN departments d ON d.id = p.department_id
+         LEFT JOIN branches br ON br.id = p.branch_id
+         LEFT JOIN business_bank_accounts bba ON bba.id = p.bank_account_id
+         WHERE p.business_id = ?
+         ORDER BY p.created_at DESC LIMIT 100`
+      )
+      .all(businessId);
 
-  const platformSubscriptionLedger = await db
-    .prepare(
-      `SELECT * FROM platform_subscription_ledger WHERE business_id = ? ORDER BY created_at DESC LIMIT 40`
-    )
-    .all(businessId);
+    const platformSubscriptionLedger = await exec
+      .prepare(
+        `SELECT * FROM platform_subscription_ledger WHERE business_id = ? ORDER BY created_at DESC LIMIT 40`
+      )
+      .all(businessId);
 
-  const recRow = (await db
-    .prepare(
-      `SELECT
-         COALESCE(SUM(CASE WHEN payment_method = 'paystack' AND payment_type IN ('payment','deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS paystack_total,
-         COALESCE(SUM(CASE WHEN payment_method = 'bank_transfer' AND payment_type IN ('payment','deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS bank_transfer_total,
-         COALESCE(SUM(CASE WHEN payment_method = 'virtual_account' AND payment_type IN ('payment','deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS virtual_account_total,
-         COALESCE(SUM(CASE WHEN payment_method = 'pos_card' AND payment_type IN ('payment','deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS pos_total,
-         COALESCE(SUM(CASE WHEN payment_method = 'cash' AND payment_type IN ('payment','deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS cash_total,
-         COALESCE(SUM(platform_fee_amount), 0) AS platform_fees_total
-       FROM payments WHERE business_id = ?`
-    )
-    .get(businessId)) as Record<string, number>;
+    const recRow = (await exec
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN payment_method = 'paystack' AND payment_type IN ('payment','deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS paystack_total,
+           COALESCE(SUM(CASE WHEN payment_method = 'bank_transfer' AND payment_type IN ('payment','deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS bank_transfer_total,
+           COALESCE(SUM(CASE WHEN payment_method = 'virtual_account' AND payment_type IN ('payment','deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS virtual_account_total,
+           COALESCE(SUM(CASE WHEN payment_method = 'pos_card' AND payment_type IN ('payment','deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS pos_total,
+           COALESCE(SUM(CASE WHEN payment_method = 'cash' AND payment_type IN ('payment','deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS cash_total,
+           COALESCE(SUM(platform_fee_amount), 0) AS platform_fees_total
+         FROM payments WHERE business_id = ?`
+      )
+      .get(businessId)) as Record<string, number>;
 
-  return {
-    business: biz,
-    gateways,
-    bankAccounts,
-    methods,
-    pendingTransfers,
-    virtualAccounts,
-    paymentHistory,
-    platformSubscriptionLedger,
-    reconciliation: recRow,
+    const profilePrefRow = (await exec
+      .prepare(`SELECT ordering_preferences_json FROM business_profiles WHERE business_id = ? LIMIT 1`)
+      .get(businessId)) as { ordering_preferences_json?: string } | undefined;
+    const orderingPrefs = safeJsonParse<Record<string, unknown>>(profilePrefRow?.ordering_preferences_json, {});
+    const savedAlertPrefs = (orderingPrefs.paymentAlerts || {}) as Record<string, unknown>;
+    const notificationPrefs = {
+      instantPaidAlert: savedAlertPrefs.instantPaidAlert !== false,
+      bankTransferSubmittedAlert: savedAlertPrefs.bankTransferSubmittedAlert !== false,
+      dailyPayoutSummaryEmail: savedAlertPrefs.dailyPayoutSummaryEmail !== false,
+      failedWebhookAlert: savedAlertPrefs.failedWebhookAlert !== false,
+    };
+
+    return {
+      business: biz,
+      gateways,
+      bankAccounts,
+      methods,
+      pendingTransfers,
+      virtualAccounts,
+      paymentHistory,
+      platformSubscriptionLedger,
+      reconciliation: recRow,
+      notificationPrefs,
+    };
   };
+  if (db.dialect === 'postgres' && !db.rlsContext) {
+    return withTenantTransaction(businessId, run);
+  }
+  return run(db);
 }
 
 export async function saveGatewayConfiguration(
@@ -276,9 +293,13 @@ export async function saveGatewayConfiguration(
     actorName: string;
   }
 ) {
-  const existing = (await db
-    .prepare(`SELECT * FROM payment_provider_configs WHERE business_id = ? AND provider = ?`)
-    .get(params.businessId, params.provider)) as GatewayConfigRow | undefined;
+  const existing = (await (db.dialect === 'postgres' && !db.rlsContext
+    ? withTenantTransaction(params.businessId, (tx) =>
+        tx.prepare(`SELECT * FROM payment_provider_configs WHERE business_id = ? AND provider = ?`).get(params.businessId, params.provider)
+      )
+    : db
+        .prepare(`SELECT * FROM payment_provider_configs WHERE business_id = ? AND provider = ?`)
+        .get(params.businessId, params.provider))) as GatewayConfigRow | undefined;
 
   const resolvedPublicKey = params.publicKey.trim() || existing?.public_key || '';
   const resolvedSecret = params.secretKey?.trim() || decryptSecret(existing?.secret_key_encrypted);
@@ -391,6 +412,9 @@ export async function disconnectGatewayConfig(
   db: DbClient,
   params: { businessId: string; provider: GatewayProviderId; actorUserId: string; actorName: string }
 ): Promise<void> {
+  if (db.dialect === 'postgres' && !db.rlsContext) {
+    return withTenantTransaction(params.businessId, (tx) => disconnectGatewayConfig(tx, params));
+  }
   await db
     .prepare(
       `UPDATE payment_provider_configs

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, withTransaction } from '@/lib/db/client';
+import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
@@ -12,7 +12,7 @@ import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordPhysicalStockCount } from '@/lib/domain/inventory';
 import { getOrCreateOpenShift } from '@/lib/domain/shifts';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export async function GET(req: NextRequest) {
   try {
@@ -27,27 +27,30 @@ export async function GET(req: NextRequest) {
     }
     await assertDepartmentAccessOrAlert(session, departmentId, 'view physical stock counts');
 
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
-    const deptRow = (await db
-      .prepare(`SELECT id, branch_id FROM departments WHERE id = ? AND business_id = ?`)
-      .get(departmentId, session.businessId)) as { id: string; branch_id: string } | undefined;
-    if (!deptRow) {
-      return NextResponse.json({ error: 'Department not found' }, { status: 404 });
-    }
-    await assertBranchAccessOrAlert(session, deptRow.branch_id, 'view physical stock counts', { tx: db });
-    const audits = await db
-      .prepare(
-        `SELECT sca.*, p.name AS product_name, p.sku, p.unit, d.name AS department_name
-         FROM stock_count_audits sca
-         JOIN products p ON p.id = sca.product_id
-         JOIN departments d ON d.id = sca.department_id
-         WHERE sca.business_id = ? AND sca.department_id = ?
-         ORDER BY sca.created_at DESC LIMIT 60`
-      )
-      .all(session.businessId, departmentId);
+    const outcome = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+      const deptRow = (await tx
+        .prepare(`SELECT id, branch_id FROM departments WHERE id = ? AND business_id = ?`)
+        .get(departmentId, session.businessId)) as { id: string; branch_id: string } | undefined;
+      if (!deptRow) {
+        return { status: 404 as const, body: { error: 'Department not found' } };
+      }
+      await assertBranchAccessOrAlert(session, deptRow.branch_id, 'view physical stock counts', { tx });
+      const audits = await tx
+        .prepare(
+          `SELECT sca.*, p.name AS product_name, p.sku, p.unit, d.name AS department_name
+           FROM stock_count_audits sca
+           JOIN products p ON p.id = sca.product_id
+           JOIN departments d ON d.id = sca.department_id
+           WHERE sca.business_id = ? AND sca.department_id = ?
+           ORDER BY sca.created_at DESC LIMIT 60`
+        )
+        .all(session.businessId, departmentId);
 
-    return NextResponse.json({ audits });
+      return { status: 200 as const, body: { audits } };
+    });
+
+    return NextResponse.json(outcome.body, { status: outcome.status });
   } catch (err) {
     return handleApiError(err);
   }
@@ -59,25 +62,24 @@ export async function POST(req: NextRequest) {
     const session = requireTenantStaffSession(rawSession);
     requirePermission(session, PERMISSIONS.INVENTORY_VIEW);
 
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
     const productId = String(body.productId || '');
     const countedQty = Number(body.countedQty);
 
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId);
-    const product = (await db
-      .prepare(`SELECT id, business_id, branch_id, department_id FROM products WHERE id = ?`)
-      .get(productId)) as { id: string; business_id: string; branch_id: string; department_id: string } | undefined;
+    const outcome = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+      const product = (await tx
+        .prepare(`SELECT id, business_id, branch_id, department_id FROM products WHERE id = ?`)
+        .get(productId)) as { id: string; business_id: string; branch_id: string; department_id: string } | undefined;
 
-    if (!product) {
-      return NextResponse.json({ error: 'Product not found' }, { status: 404 });
-    }
+      if (!product) {
+        return { status: 404 as const, body: { error: 'Product not found' } };
+      }
 
-    await assertSameBusinessOrAlert(session, product.business_id, 'physical stock count');
-    await assertBranchAccessOrAlert(session, product.branch_id, 'physical stock count', { tx: db });
-    await assertDepartmentAccessOrAlert(session, product.department_id, 'physical stock count');
+      await assertSameBusinessOrAlert(session, product.business_id, 'physical stock count');
+      await assertBranchAccessOrAlert(session, product.branch_id, 'physical stock count', { tx });
+      await assertDepartmentAccessOrAlert(session, product.department_id, 'physical stock count');
 
-    const result = await withTransaction(async (tx) => {
       const shift = await getOrCreateOpenShift(tx, {
         businessId: session.businessId,
         branchId: product.branch_id,
@@ -85,7 +87,7 @@ export async function POST(req: NextRequest) {
         openedByUserId: session.userId,
       });
 
-      return recordPhysicalStockCount(tx, {
+      const recorded = await recordPhysicalStockCount(tx, {
         businessId: session.businessId,
         productId,
         countedQty,
@@ -95,9 +97,11 @@ export async function POST(req: NextRequest) {
         notes: String(body.notes || ''),
         applyAdjustment: body.applyAdjustment !== false,
       });
+
+      return { status: 201 as const, body: recorded };
     });
 
-    return NextResponse.json(result, { status: 201 });
+    return NextResponse.json(outcome.body, { status: outcome.status });
   } catch (err) {
     return handleApiError(err);
   }

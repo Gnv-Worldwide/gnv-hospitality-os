@@ -204,6 +204,10 @@ export function EnterpriseVerificationPanel({
       notify('Select a PDF, PNG, JPEG, or WebP document first.', true);
       return;
     }
+    if (docFile.size > 4 * 1024 * 1024) {
+      notify('Verification document exceeds the 4 MB maximum limit.', true);
+      return;
+    }
     setBusy(true);
     try {
       const bizObj = (detail?.business || {}) as Record<string, unknown>;

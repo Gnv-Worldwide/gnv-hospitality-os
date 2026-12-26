@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, newId, withTenantTransaction } from '@/lib/db/client';
+import { getDb, newId, withPlatformAdminTransaction, withTenantTransaction } from '@/lib/db/client';
 import { requireSession } from '@/lib/auth/session';
+import { withPlatformReadOrWrite } from '@/lib/auth/pg-auth-rpc';
 import { createNotification, notifyManagement, recordAuditLog } from '@/lib/domain/audit';
 import { emitBusinessEvent } from '@/lib/events/bus';
 import { isBusinessPaymentMethodEnabled, resolveDestinationBankAccount } from '@/lib/payments/business-config';
-import { DomainError, generateRef, handleApiError, roundMoney, safeJsonParse } from '@/lib/utils/format';
+import { DomainError, generateRef, handleApiError, parseBoundedJson, roundMoney, safeJsonParse } from '@/lib/utils/format';
 
 async function logRejectedTransferSubmission(params: {
   businessId: string;
@@ -36,7 +37,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Customer session required' }, { status: 403 });
     }
 
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
     const orderId = body.orderId ? String(body.orderId).trim() : null;
     const reservationId = body.reservationId ? String(body.reservationId).trim() : null;
     const transferReference = String(body.transferReference || '').trim();
@@ -59,10 +60,21 @@ export async function POST(req: NextRequest) {
     let outstandingAmount = 0;
     let purpose: 'main' | 'accommodation' = 'main';
 
-    if (orderId) {
-      const ord = (await db.prepare(`SELECT * FROM orders WHERE id = ?`).get(orderId)) as
+    const targetLookup = await withPlatformReadOrWrite(db, session.userId, async (exec) => {
+      if (orderId) {
+        const ord = (await exec.prepare(`SELECT * FROM orders WHERE id = ?`).get(orderId)) as
+          | Record<string, unknown>
+          | undefined;
+        return { kind: 'order' as const, row: ord };
+      }
+      const resv = (await exec.prepare(`SELECT * FROM reservations WHERE id = ?`).get(reservationId)) as
         | Record<string, unknown>
         | undefined;
+      return { kind: 'reservation' as const, row: resv };
+    });
+
+    if (orderId) {
+      const ord = targetLookup.row;
       if (!ord) return NextResponse.json({ error: 'Order not found' }, { status: 404 });
       if (String(ord.customer_id || '') !== session.customerId) {
         await logRejectedTransferSubmission({
@@ -84,9 +96,7 @@ export async function POST(req: NextRequest) {
       folioId = String(ord.folio_id || '');
       outstandingAmount = roundMoney(Math.max(0, Number(ord.total_amount) - Number(ord.amount_paid || 0)));
     } else if (reservationId) {
-      const resv = (await db.prepare(`SELECT * FROM reservations WHERE id = ?`).get(reservationId)) as
-        | Record<string, unknown>
-        | undefined;
+      const resv = targetLookup.row;
       if (!resv) return NextResponse.json({ error: 'Booking not found' }, { status: 404 });
       if (String(resv.customer_id || '') !== session.customerId) {
         await logRejectedTransferSubmission({
@@ -127,9 +137,11 @@ export async function POST(req: NextRequest) {
     }
 
     if (folioId) {
-      const folioRow = (await db
-        .prepare(`SELECT id, business_id, branch_id, balance_due FROM customer_folios WHERE id = ?`)
-        .get(folioId)) as
+      const folioRow = (await withTenantTransaction(businessId, (tx) =>
+        tx
+          .prepare(`SELECT id, business_id, branch_id, balance_due FROM customer_folios WHERE id = ?`)
+          .get(folioId)
+      )) as
         | { id: string; business_id: string; branch_id: string; balance_due: number }
         | undefined;
       if (!folioRow || String(folioRow.business_id) !== businessId || String(folioRow.branch_id) !== branchId) {
@@ -173,26 +185,47 @@ export async function POST(req: NextRequest) {
       expectedAmount = submittedAmount;
     }
 
-    if (!(await isBusinessPaymentMethodEnabled(db, businessId, 'bank_transfer'))) {
+    const bankPreflight = await withTenantTransaction(businessId, async (tx) => {
+      const enabled = await isBusinessPaymentMethodEnabled(tx, businessId, 'bank_transfer');
+      const reqBId = body.bankAccountId ? String(body.bankAccountId).trim() : null;
+      const lookedUp = reqBId
+        ? ((await tx.prepare(`SELECT * FROM business_bank_accounts WHERE id = ?`).get(reqBId)) as
+            | Record<string, unknown>
+            | undefined)
+        : undefined;
+      const resolvedDest = !reqBId ? await resolveDestinationBankAccount(tx, businessId, purpose, branchId) : undefined;
+      return { enabled, reqBId, lookedUp, resolvedDest };
+    });
+
+    if (!bankPreflight.enabled) {
       return NextResponse.json({ error: 'Bank transfer is not enabled by this business.' }, { status: 400 });
     }
 
-    const reqBankId = body.bankAccountId ? String(body.bankAccountId).trim() : null;
+    const reqBankId = bankPreflight.reqBId;
     let bankAccount: Record<string, unknown> | undefined;
     if (reqBankId) {
-      const lookedUpBank = (await db
-        .prepare(`SELECT * FROM business_bank_accounts WHERE id = ?`)
-        .get(reqBankId)) as Record<string, unknown> | undefined;
+      const lookedUpBank = bankPreflight.lookedUp;
       if (!lookedUpBank) {
+        const crossBizBank = (await withPlatformReadOrWrite(db, session.userId, (exec) =>
+          exec.prepare(`SELECT id, business_id FROM business_bank_accounts WHERE id = ? LIMIT 1`).get(reqBankId)
+        )) as { id: string; business_id: string } | undefined;
         await logRejectedTransferSubmission({
           businessId,
           branchId,
           actorUserId: session.userId,
           actorName: session.fullName,
-          action: 'bank_transfer_missing_bank_account_rejected',
+          action: crossBizBank ? 'bank_transfer_cross_business_bank_rejected' : 'bank_transfer_missing_bank_account_rejected',
           entityId: reqBankId,
-          details: { orderId, reservationId, transferReference },
+          details: crossBizBank
+            ? { bankBusinessId: crossBizBank.business_id, orderId, reservationId, transferReference }
+            : { orderId, reservationId, transferReference },
         });
+        if (crossBizBank && String(crossBizBank.business_id) !== businessId) {
+          return NextResponse.json(
+            { error: 'Selected bank account does not belong to this business.' },
+            { status: 403 }
+          );
+        }
         return NextResponse.json({ error: 'Selected bank account was not found.' }, { status: 404 });
       }
       if (String(lookedUpBank.business_id) !== businessId) {
@@ -239,7 +272,7 @@ export async function POST(req: NextRequest) {
       }
       bankAccount = lookedUpBank;
     } else {
-      bankAccount = await resolveDestinationBankAccount(db, businessId, purpose, branchId);
+      bankAccount = bankPreflight.resolvedDest;
     }
 
     if (!bankAccount) {

@@ -1,10 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db/client';
+import { getDb, withPlatformAdminTransaction, withTenantTransaction } from '@/lib/db/client';
 import { getCurrentSession } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { storeValidatedUpload } from '@/lib/storage/media';
 import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
-import { handleApiError } from '@/lib/utils/format';
+import {
+  assertFormDataTotalWithinLimit,
+  assertMultipartPayloadWithinLimit,
+  assertUploadedFilesWithinLimits,
+  handleApiError,
+  MAX_FILE_UPLOAD_BYTES,
+} from '@/lib/utils/format';
 
 export async function POST(req: NextRequest) {
   try {
@@ -19,6 +25,7 @@ export async function POST(req: NextRequest) {
         { status: 403 }
       );
     }
+    assertMultipartPayloadWithinLimit(req);
     const formData = await req.formData();
     const file = formData.get('file');
     const purpose = String(formData.get('purpose') || 'brand_asset').trim();
@@ -31,6 +38,9 @@ export async function POST(req: NextRequest) {
     if (!(file instanceof File)) {
       return NextResponse.json({ error: 'No image file provided' }, { status: 400 });
     }
+
+    assertUploadedFilesWithinLimits([{ size: file.size, name: file.name }], MAX_FILE_UPLOAD_BYTES);
+    assertFormDataTotalWithinLimit(formData);
 
     if (requestedPrivate && (!session || !session.businessId)) {
       return NextResponse.json(
@@ -51,22 +61,31 @@ export async function POST(req: NextRequest) {
 
     if (session?.userId) {
       try {
-        const db = await getDb();
-        await recordAuditLog(db, {
-          businessId: session.businessId,
-          branchId: session.branchId,
-          actorUserId: session.userId,
-          actorName: session.fullName,
-          action: requestedPrivate ? 'private_file_uploaded' : 'public_asset_uploaded',
-          entityType: 'media_upload',
-          entityId: stored.filename,
-          newValue: {
-            purpose,
-            provider: stored.provider,
-            mimeType: stored.mimeType,
-            visibility: stored.visibility,
-          },
-        });
+        const writeAudit = async (exec: Awaited<ReturnType<typeof getDb>>) => {
+          await recordAuditLog(exec, {
+            businessId: session.businessId,
+            branchId: session.branchId,
+            actorUserId: session.userId,
+            actorName: session.fullName,
+            action: requestedPrivate ? 'private_file_uploaded' : 'public_asset_uploaded',
+            entityType: 'media_upload',
+            entityId: stored.filename,
+            newValue: {
+              purpose,
+              provider: stored.provider,
+              mimeType: stored.mimeType,
+              visibility: stored.visibility,
+            },
+          });
+        };
+        if (session.businessId) {
+          await withTenantTransaction(session.businessId, writeAudit);
+        } else if (session.portalType === 'platform_admin') {
+          await withPlatformAdminTransaction(session.userId, writeAudit);
+        } else {
+          const db = await getDb();
+          await writeAudit(db);
+        }
       } catch {
         // Non-blocking audit write during early pre-tenant onboarding
       }

@@ -25,7 +25,7 @@ import {
 import { validateAndNormalizePhone } from '@/lib/domain/customers';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { handleApiError } from '@/lib/utils/format';
+import { handleApiError, MAX_GUEST_ID_JSON_REQUEST_BYTES, parseBoundedJson } from '@/lib/utils/format';
 
 export async function GET(
   req: NextRequest,
@@ -42,40 +42,44 @@ export async function GET(
     const expParam = searchParams.get('exp');
     const sigParam = searchParams.get('sig');
 
-    const db = await getDb();
-    const row = (await db
-      .prepare(
-        `SELECT gr.id, gr.business_id, r.branch_id, gr.id_document_storage_path, gr.id_document_storage_provider, gr.id_document_mime, gr.id_document_deleted_at
-         FROM guest_registrations gr
-         LEFT JOIN reservations r ON r.id = gr.reservation_id
-         WHERE gr.id = ? OR gr.reservation_id = ?
-         LIMIT 1`
-      )
-      .get(registrationId, registrationId)) as
-      | {
-          id: string;
-          business_id: string;
-          branch_id?: string | null;
-          id_document_storage_path: string;
-          id_document_storage_provider: string;
-          id_document_mime: string;
-          id_document_deleted_at: string | null;
-        }
-      | undefined;
+    const row = (await withTenantTransaction(session.businessId, async (tx) => {
+      const found = (await tx
+        .prepare(
+          `SELECT gr.id, gr.business_id, r.branch_id, gr.id_document_storage_path, gr.id_document_storage_provider, gr.id_document_mime, gr.id_document_deleted_at
+           FROM guest_registrations gr
+           LEFT JOIN reservations r ON r.id = gr.reservation_id
+           WHERE gr.id = ? OR gr.reservation_id = ?
+           LIMIT 1`
+        )
+        .get(registrationId, registrationId)) as
+        | {
+            id: string;
+            business_id: string;
+            branch_id?: string | null;
+            id_document_storage_path: string;
+            id_document_storage_provider: string;
+            id_document_mime: string;
+            id_document_deleted_at: string | null;
+          }
+        | undefined;
+      if (!found) return undefined;
+      await assertSameBusinessOrAlert(session, found.business_id, 'view guest identification');
+      if (found.branch_id) {
+        await assertBranchAccessOrAlert(session, String(found.branch_id), 'view guest identification', { tx });
+      }
+      await assertSubscriptionAccess(tx, session.businessId);
+      return found;
+    }));
 
     if (!row) {
       return NextResponse.json({ error: 'Guest registration not found' }, { status: 404 });
     }
-    await assertSameBusinessOrAlert(session, row.business_id, 'view guest identification');
-    if (row.branch_id) {
-      await assertBranchAccessOrAlert(session, String(row.branch_id), 'view guest identification', { tx: db });
-    } else if (getAuthorizedBranchIds(session, { allowCentralAccounting: true }) !== 'ALL') {
+    if (!row.branch_id && getAuthorizedBranchIds(session, { allowCentralAccounting: true }) !== 'ALL') {
       return NextResponse.json(
         { error: 'Unassigned guest identification records require company-wide executive authority.' },
         { status: 403 }
       );
     }
-    await assertSubscriptionAccess(db, session.businessId);
 
     if (downloadDoc) {
       // If a short-lived signed URL token was attached, strictly validate its HMAC signature & expiry.
@@ -157,32 +161,36 @@ export async function PATCH(
     requirePermission(session, PERMISSIONS.CUSTOMERS_MANAGE);
 
     const { registrationId } = await context.params;
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, unknown>>(req, MAX_GUEST_ID_JSON_REQUEST_BYTES);
 
-    const db = await getDb();
-    const existing = (await db
-      .prepare(
-        `SELECT gr.*, r.check_in_date, r.branch_id
-         FROM guest_registrations gr
-         LEFT JOIN reservations r ON r.id = gr.reservation_id
-         WHERE gr.id = ? OR gr.reservation_id = ?
-         LIMIT 1`
-      )
-      .get(registrationId, registrationId)) as Record<string, unknown> | undefined;
+    const existing = (await withTenantTransaction(session.businessId, async (tx) => {
+      const found = (await tx
+        .prepare(
+          `SELECT gr.*, r.check_in_date, r.branch_id
+           FROM guest_registrations gr
+           LEFT JOIN reservations r ON r.id = gr.reservation_id
+           WHERE gr.id = ? OR gr.reservation_id = ?
+           LIMIT 1`
+        )
+        .get(registrationId, registrationId)) as Record<string, unknown> | undefined;
+      if (!found) return undefined;
+      await assertSameBusinessOrAlert(session, String(found.business_id), 'update guest registration');
+      if (found.branch_id) {
+        await assertBranchAccessOrAlert(session, String(found.branch_id), 'update guest registration', { tx });
+      }
+      await assertSubscriptionAccess(tx, session.businessId);
+      return found;
+    }));
 
     if (!existing) {
       return NextResponse.json({ error: 'Guest registration not found' }, { status: 404 });
     }
-    await assertSameBusinessOrAlert(session, String(existing.business_id), 'update guest registration');
-    if (existing.branch_id) {
-      await assertBranchAccessOrAlert(session, String(existing.branch_id), 'update guest registration', { tx: db });
-    } else if (getAuthorizedBranchIds(session, { allowCentralAccounting: true }) !== 'ALL') {
+    if (!existing.branch_id && getAuthorizedBranchIds(session, { allowCentralAccounting: true }) !== 'ALL') {
       return NextResponse.json(
         { error: 'Unassigned guest identification records require company-wide executive authority.' },
         { status: 403 }
       );
     }
-    await assertSubscriptionAccess(db, session.businessId);
 
     const updatesId =
       body.idType !== undefined ||
@@ -204,7 +212,9 @@ export async function PATCH(
       phoneVal = phoneCheck.normalized;
     }
 
-    const regConfig = await getBusinessGuestRegistrationConfig(db, session.businessId);
+    const regConfig = await withTenantTransaction(session.businessId, (tx) =>
+      getBusinessGuestRegistrationConfig(tx, session.businessId)
+    );
     const targetType = String(body.idType !== undefined ? body.idType : existing.id_type || '').trim();
     const targetExpiryDate = String(
       body.idExpiryDate !== undefined ? body.idExpiryDate : existing.id_expiry_date || ''
@@ -403,32 +413,36 @@ export async function DELETE(
     requirePermission(session, PERMISSIONS.GUEST_ID_MANAGE);
 
     const { registrationId } = await context.params;
-    const db = await getDb();
-    const existing = (await db
-      .prepare(
-        `SELECT gr.id, gr.business_id, r.branch_id, gr.id_document_storage_path, gr.id_document_storage_provider
-         FROM guest_registrations gr
-         LEFT JOIN reservations r ON r.id = gr.reservation_id
-         WHERE gr.id = ? OR gr.reservation_id = ?
-         LIMIT 1`
-      )
-      .get(registrationId, registrationId)) as
-      | {
-          id: string;
-          business_id: string;
-          branch_id?: string | null;
-          id_document_storage_path: string;
-          id_document_storage_provider: string;
-        }
-      | undefined;
+    const existing = (await withTenantTransaction(session.businessId, async (tx) => {
+      const found = (await tx
+        .prepare(
+          `SELECT gr.id, gr.business_id, r.branch_id, gr.id_document_storage_path, gr.id_document_storage_provider
+           FROM guest_registrations gr
+           LEFT JOIN reservations r ON r.id = gr.reservation_id
+           WHERE gr.id = ? OR gr.reservation_id = ?
+           LIMIT 1`
+        )
+        .get(registrationId, registrationId)) as
+        | {
+            id: string;
+            business_id: string;
+            branch_id?: string | null;
+            id_document_storage_path: string;
+            id_document_storage_provider: string;
+          }
+        | undefined;
+      if (!found) return undefined;
+      await assertSameBusinessOrAlert(session, found.business_id, 'purge guest identification');
+      if (found.branch_id) {
+        await assertBranchAccessOrAlert(session, String(found.branch_id), 'purge guest identification', { tx });
+      }
+      return found;
+    }));
 
     if (!existing) {
       return NextResponse.json({ error: 'Guest registration not found' }, { status: 404 });
     }
-    await assertSameBusinessOrAlert(session, existing.business_id, 'purge guest identification');
-    if (existing.branch_id) {
-      await assertBranchAccessOrAlert(session, String(existing.branch_id), 'purge guest identification', { tx: db });
-    } else if (getAuthorizedBranchIds(session, { allowCentralAccounting: true }) !== 'ALL') {
+    if (!existing.branch_id && getAuthorizedBranchIds(session, { allowCentralAccounting: true }) !== 'ALL') {
       return NextResponse.json(
         { error: 'Unassigned guest identification records require company-wide executive authority.' },
         { status: 403 }

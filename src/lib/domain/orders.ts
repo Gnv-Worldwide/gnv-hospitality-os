@@ -983,6 +983,13 @@ export async function processOrderPaymentOrRefund(
   if (!Number.isFinite(reqAmount) || reqAmount <= 0) {
     throw new DomainError('Amount must be greater than zero', 400);
   }
+  if (params.paymentType === 'refund' && (params.paymentMethod === 'paystack' || params.paymentMethod === 'online')) {
+    throw new DomainError(
+      'Online Paystack refunds must be executed through the Folio Refund endpoint so gateway state stays reconciled.',
+      400,
+      'ONLINE_REFUND_USE_FOLIO_API'
+    );
+  }
 
   if (params.clientTxId) {
     const existingSync = (await db

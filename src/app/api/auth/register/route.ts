@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, newId, withTransaction } from '@/lib/db/client';
+import { getDb, newId } from '@/lib/db/client';
 import { hashPasswordAsync, validateNewPasswordPolicy } from '@/lib/auth/crypto';
+import { checkEmailExistsRpc, registerCustomerAccountRpc } from '@/lib/auth/pg-auth-rpc';
 import { createUserSession, SESSION_COOKIE_NAME, sessionCookieOptions } from '@/lib/auth/session';
 import { normalizePhone } from '@/lib/domain/customers';
 import { isPlaceholderPublicSignupEmail } from '@/lib/auth/identity-validation';
@@ -41,7 +42,7 @@ export async function POST(req: NextRequest) {
     }
 
     const db = await getDb();
-    const existing = await db.prepare(`SELECT id FROM users WHERE LOWER(email) = ?`).get(email);
+    const existing = await checkEmailExistsRpc(db, email);
     if (existing) {
       return NextResponse.json({ error: 'An account with this email already exists.' }, { status: 409 });
     }
@@ -50,14 +51,15 @@ export async function POST(req: NextRequest) {
     const customerId = newId('cus');
     const passwordHash = await hashPasswordAsync(passwordCheck.password);
 
-    await withTransaction(async (tx) => {
-      await tx
-        .prepare(`INSERT INTO users (id, email, phone, password_hash, full_name, portal_type) VALUES (?, ?, ?, ?, ?, 'customer')`)
-        .run(userId, email, phone, passwordHash, fullName);
-
-      await tx
-        .prepare(`INSERT INTO customers (id, user_id, full_name, email, phone, phone_normalized) VALUES (?, ?, ?, ?, ?, ?)`)
-        .run(customerId, userId, fullName, email, phone, normalizePhone(phone));
+    await registerCustomerAccountRpc(db, {
+      userId,
+      customerId,
+      customerRef: newId('CUST'),
+      email,
+      phone,
+      phoneNormalized: normalizePhone(phone),
+      passwordHash,
+      fullName,
     });
 
     const session = await createUserSession({

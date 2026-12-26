@@ -17,6 +17,7 @@ import {
 import { BrandLogo } from '@/components/ui/BrandLogo';
 import { SiteFooter } from '@/components/public/SiteFooter';
 import { OFFICIAL_HOSPITALITY_CONTACT } from '@/lib/config/brand-contact';
+import { validateClientUploadFiles } from '@/lib/utils/format';
 
 const LIFECYCLE_LABELS: Array<{ key: string; label: string }> = [
   { key: 'open', label: 'OPEN' },
@@ -97,6 +98,11 @@ export function BusinessSupportPanel({ embedded = false }: { embedded?: boolean 
     e.preventDefault();
     setErr('');
     setMsg('');
+    const errMsg = files.length > 0 ? validateClientUploadFiles(files, { allowPdf: true }) : null;
+    if (errMsg) {
+      setErr(errMsg);
+      return;
+    }
     setBusy(true);
     try {
       const fd = new FormData();
@@ -140,6 +146,11 @@ export function BusinessSupportPanel({ embedded = false }: { embedded?: boolean 
     if (!text && !attach) return;
     setErr('');
     setMsg('');
+    const errMsg = attach ? validateClientUploadFiles([attach], { allowPdf: true }) : null;
+    if (errMsg) {
+      setErr(errMsg);
+      return;
+    }
     setBusy(true);
     try {
       const fd = new FormData();
@@ -335,7 +346,7 @@ export function BusinessSupportPanel({ embedded = false }: { embedded?: boolean 
           <label className="block rounded-xl border border-dashed border-[var(--border-subtle)] p-2.5 cursor-pointer hover:border-sky-400">
             <div className="flex items-center gap-2 text-[11px] font-medium">
               <FileUp className="w-4 h-4 text-sky-400" />
-              <span>Attach screenshots or PDFs (PNG/JPG/WebP up to 5MB, PDF up to 10MB)</span>
+              <span>Attach screenshots or PDFs (PNG/JPG/WebP/PDF up to 4 MB total)</span>
             </div>
             <input
               type="file"

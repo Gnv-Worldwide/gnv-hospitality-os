@@ -28,7 +28,7 @@ import { recordStockMovement } from '@/lib/domain/inventory';
 import { getOrCreateOpenShift } from '@/lib/domain/shifts';
 import { SAAS_FEATURES } from '@/lib/saas/plans';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
-import { DomainError, handleApiError } from '@/lib/utils/format';
+import { DomainError, handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
 export interface OfflineQueueItem {
   clientTxId: string;
@@ -44,14 +44,15 @@ export async function POST(req: NextRequest) {
     const rawSession = await requireSession(req);
     const session = requireTenantStaffSession(rawSession);
 
-    const body = await req.json();
+    const body = await parseBoundedJson<Record<string, any>>(req, 256 * 1024);
     const items = (body.items || []) as OfflineQueueItem[];
     if (!Array.isArray(items) || items.length === 0) {
       return NextResponse.json({ results: [] });
     }
 
-    const db = await getDb();
-    await assertSubscriptionAccess(db, session.businessId, { feature: SAAS_FEATURES.OFFLINE_MODE });
+    await withTenantTransaction(session.businessId, (tx) =>
+      assertSubscriptionAccess(tx, session.businessId, { feature: SAAS_FEATURES.OFFLINE_MODE })
+    );
     const results: Array<{
       clientTxId: string;
       status: 'committed' | 'deduplicated' | 'conflict' | 'rejected';
@@ -66,9 +67,11 @@ export async function POST(req: NextRequest) {
         continue;
       }
 
-      const existing = (await db
-        .prepare(`SELECT server_entity_id, response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`)
-        .get(session.businessId, item.clientTxId)) as { server_entity_id: string; response_json: string } | undefined;
+      const existing = (await withTenantTransaction(session.businessId, (tx) =>
+        tx
+          .prepare(`SELECT server_entity_id, response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`)
+          .get(session.businessId, item.clientTxId)
+      )) as { server_entity_id: string; response_json: string } | undefined;
 
       if (existing) {
         results.push({
@@ -86,18 +89,20 @@ export async function POST(req: NextRequest) {
         if (!candidateBranchId) {
           throw new DomainError('A valid branch is required for offline sync.', 400);
         }
-        const br = (await db
-          .prepare(`SELECT id, business_id, is_active, status FROM branches WHERE id = ?`)
-          .get(candidateBranchId)) as { id: string; business_id: string; is_active: number; status?: string } | undefined;
-        if (!br) {
-          throw new DomainError('Branch not found for offline sync.', 404);
-        }
-        await assertSameBusinessOrAlert(session, String(br.business_id), `offline sync ${item.type} branch`);
-        await assertBranchAccessOrAlert(session, candidateBranchId, `offline sync ${item.type}`, {
-          allowCentralAccounting: isCompanyWide,
-          tx: db,
+        await withTenantTransaction(session.businessId, async (tx) => {
+          const br = (await tx
+            .prepare(`SELECT id, business_id, is_active, status FROM branches WHERE id = ?`)
+            .get(candidateBranchId)) as { id: string; business_id: string; is_active: number; status?: string } | undefined;
+          if (!br) {
+            throw new DomainError('Branch not found for offline sync.', 404);
+          }
+          await assertSameBusinessOrAlert(session, String(br.business_id), `offline sync ${item.type} branch`);
+          await assertBranchAccessOrAlert(session, candidateBranchId, `offline sync ${item.type}`, {
+            allowCentralAccounting: isCompanyWide,
+            tx,
+          });
+          await assertBranchOperational(tx, session.businessId, candidateBranchId, `offline sync ${item.type}`);
         });
-        await assertBranchOperational(db, session.businessId, candidateBranchId, `offline sync ${item.type}`);
       };
 
       try {
@@ -107,9 +112,11 @@ export async function POST(req: NextRequest) {
           const branchId = String(payload.branchId || session.branchId || '');
           await validateSyncBranch(branchId);
           if (payload.folioId) {
-            const folioRow = (await db
-              .prepare(`SELECT id, business_id, branch_id FROM customer_folios WHERE id = ?`)
-              .get(String(payload.folioId))) as { id: string; business_id: string; branch_id: string } | undefined;
+            const folioRow = (await withTenantTransaction(session.businessId, (tx) =>
+              tx
+                .prepare(`SELECT id, business_id, branch_id FROM customer_folios WHERE id = ?`)
+                .get(String(payload.folioId))
+            )) as { id: string; business_id: string; branch_id: string } | undefined;
             if (!folioRow) throw new DomainError('Folio not found for offline sync.', 404);
             await assertSameBusinessOrAlert(session, String(folioRow.business_id), 'offline sync folio');
             if (String(folioRow.branch_id) !== branchId) {
@@ -275,9 +282,11 @@ export async function POST(req: NextRequest) {
         } else if (item.type === 'stock_wastage') {
           requirePermission(session, PERMISSIONS.INVENTORY_WASTAGE);
           const p = item.payload;
-          const product = (await db
-            .prepare(`SELECT id, business_id, branch_id, department_id FROM products WHERE id = ?`)
-            .get(String(p.productId || ''))) as
+          const product = (await withTenantTransaction(session.businessId, (tx) =>
+            tx
+              .prepare(`SELECT id, business_id, branch_id, department_id FROM products WHERE id = ?`)
+              .get(String(p.productId || ''))
+          )) as
             | { id: string; business_id: string; branch_id: string; department_id: string }
             | undefined;
 
@@ -285,11 +294,13 @@ export async function POST(req: NextRequest) {
             throw new DomainError('Product not found for offline stock entry', 404);
           }
           await assertSameBusinessOrAlert(session, String(product.business_id), 'offline stock wastage product');
-          await assertBranchAccessOrAlert(session, String(product.branch_id), 'offline stock wastage adjustment', {
-            allowCentralAccounting: isCompanyWide,
-            tx: db,
+          await withTenantTransaction(session.businessId, async (tx) => {
+            await assertBranchAccessOrAlert(session, String(product.branch_id), 'offline stock wastage adjustment', {
+              allowCentralAccounting: isCompanyWide,
+              tx,
+            });
+            await assertBranchOperational(tx, session.businessId, String(product.branch_id), 'offline stock adjustment');
           });
-          await assertBranchOperational(db, session.businessId, String(product.branch_id), 'offline stock adjustment');
           await assertDepartmentAccessOrAlert(session, product.department_id, 'offline stock wastage sync');
 
           const movRes = await withTenantTransaction(session.businessId, async (tx) => {

@@ -17,6 +17,58 @@ export async function GET(
 
     const platformDomain = await getPlatformDomainConfig(db);
 
+    if (db.dialect === 'postgres') {
+      const target = (await db
+        .prepare(`SELECT * FROM public.public_resolve_qr_target(?)`)
+        .get(normalizedToken)) as Record<string, unknown> | undefined;
+      if (!target) {
+        return NextResponse.json({ error: 'QR code not recognized or venue inactive' }, { status: 404 });
+      }
+      const brStatus = String(
+        target.branch_status || (Number(target.branch_is_active) === 1 ? 'active' : 'temporarily_closed')
+      );
+      if (brStatus !== 'active' || Number(target.branch_is_active ?? 1) !== 1) {
+        return NextResponse.json(
+          {
+            error:
+              brStatus === 'archived'
+                ? 'This branch has been archived and is no longer accepting QR orders.'
+                : 'This branch is temporarily closed and not currently accepting QR orders.',
+            code: brStatus === 'archived' ? 'BRANCH_ARCHIVED' : 'BRANCH_TEMPORARILY_CLOSED',
+            branchStatus: brStatus,
+            closedReason: target.branch_closed_reason || '',
+          },
+          { status: 403 }
+        );
+      }
+      const kind = target.kind === 'room' ? 'room' : 'table';
+      return NextResponse.json(
+        {
+          kind,
+          orderType: kind === 'room' ? 'room_service' : 'dine_in',
+          targetId: target.target_id,
+          label:
+            kind === 'room'
+              ? `Room ${target.label}`
+              : `Table ${target.label} (${target.zone || 'Main Hall'})`,
+          branchId: target.branch_id,
+          businessId: target.business_id,
+          businessSlug: target.business_slug,
+          businessName: target.business_name,
+          branchName: target.branch_name,
+          logoUrl: target.logo_url || '',
+          brandPrimaryColor: target.brand_primary_color || '#0284c7',
+          qrScanUrl: buildBusinessQrScanUrl({
+            qrToken: normalizedToken,
+            centralDomain: platformDomain.centralQrDomain,
+            customDomain: String(target.custom_domain || ''),
+            fallbackOrigin: _req.nextUrl.origin,
+          }),
+        },
+        { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+      );
+    }
+
     const table = (await db
       .prepare(
         `SELECT t.id AS target_id, t.table_number AS label, t.zone, t.branch_id, t.business_id,

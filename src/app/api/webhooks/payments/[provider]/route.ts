@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, newId, nowIso, withTenantTransaction } from '@/lib/db/client';
+import { getDb, newId, nowIso, withPlatformAdminTransaction, withTenantTransaction } from '@/lib/db/client';
 import { decryptSecret } from '@/lib/auth/crypto';
 import { applyPaymentToFolio, refundFolioPayment } from '@/lib/domain/folios';
 import { createNotification, notifyManagement, recordAuditLog } from '@/lib/domain/audit';
 import { GatewayConfigRow, GatewayProviderId, getPaymentGatewayAdapter } from '@/lib/payments/providers';
-import { handleApiError, roundMoney, safeJsonParse } from '@/lib/utils/format';
+import { DEFAULT_WEBHOOK_MAX_BODY_BYTES, handleApiError, readBoundedRawBody, roundMoney, safeJsonParse } from '@/lib/utils/format';
 
 function classifyBusinessWebhookEvent(
   eventName: string,
@@ -39,7 +39,7 @@ export async function POST(
       return NextResponse.json({ error: 'Unsupported webhook provider. Only Paystack is supported.' }, { status: 400 });
     }
 
-    const rawBody = await req.text();
+    const rawBody = await readBoundedRawBody(req, DEFAULT_WEBHOOK_MAX_BODY_BYTES);
     let payload: Record<string, unknown>;
     try {
       payload = JSON.parse(rawBody);
@@ -64,80 +64,73 @@ export async function POST(
     );
     const eventName = String(payload.event || dataObj.status || '').toLowerCase();
 
-    let businessId = String(meta.businessId || '');
-    let orderId: string | null = meta.orderId ? String(meta.orderId) : null;
-    let reservationId: string | null = meta.reservationId ? String(meta.reservationId) : null;
-    let folioId = String(meta.folioId || '');
-    let virtualAccountId: string | null = null;
+    const resolveWebhookTarget = async (exec: Awaited<ReturnType<typeof getDb>>) => {
+      let bizId = String(meta.businessId || '');
+      let oId: string | null = meta.orderId ? String(meta.orderId) : null;
+      let rId: string | null = meta.reservationId ? String(meta.reservationId) : null;
+      let fId = String(meta.folioId || '');
+      let vaId: string | null = null;
 
-    if (!businessId && reference) {
-      const ord = (await db
-        .prepare(`SELECT id, business_id, folio_id FROM orders WHERE gateway_ref = ? OR order_ref = ? LIMIT 1`)
-        .get(reference, reference)) as { id: string; business_id: string; folio_id: string | null } | undefined;
-      if (ord) {
-        businessId = ord.business_id;
-        orderId = ord.id;
-        folioId = ord.folio_id || '';
-      } else {
-        const resv = (await db
-          .prepare(`SELECT id, business_id, folio_id FROM reservations WHERE gateway_ref = ? OR booking_ref = ? LIMIT 1`)
+      if (!bizId && reference) {
+        const ord = (await exec
+          .prepare(`SELECT id, business_id, folio_id FROM orders WHERE gateway_ref = ? OR order_ref = ? LIMIT 1`)
           .get(reference, reference)) as { id: string; business_id: string; folio_id: string | null } | undefined;
-        if (resv) {
-          businessId = resv.business_id;
-          reservationId = resv.id;
-          folioId = resv.folio_id || '';
+        if (ord) {
+          bizId = ord.business_id;
+          oId = ord.id;
+          fId = ord.folio_id || '';
         } else {
-          const va = (await db
-            .prepare(`SELECT id, business_id, folio_id, order_id, reservation_id FROM virtual_payment_accounts WHERE transaction_ref = ? LIMIT 1`)
-            .get(reference)) as
-            | { id: string; business_id: string; folio_id: string | null; order_id: string | null; reservation_id: string | null }
-            | undefined;
-          if (va) {
-            businessId = va.business_id;
-            folioId = va.folio_id || '';
-            orderId = va.order_id;
-            reservationId = va.reservation_id;
-            virtualAccountId = va.id;
+          const resv = (await exec
+            .prepare(`SELECT id, business_id, folio_id FROM reservations WHERE gateway_ref = ? OR booking_ref = ? LIMIT 1`)
+            .get(reference, reference)) as { id: string; business_id: string; folio_id: string | null } | undefined;
+          if (resv) {
+            bizId = resv.business_id;
+            rId = resv.id;
+            fId = resv.folio_id || '';
+          } else {
+            const va = (await exec
+              .prepare(`SELECT id, business_id, folio_id, order_id, reservation_id FROM virtual_payment_accounts WHERE transaction_ref = ? LIMIT 1`)
+              .get(reference)) as
+              | { id: string; business_id: string; folio_id: string | null; order_id: string | null; reservation_id: string | null }
+              | undefined;
+            if (va) {
+              bizId = va.business_id;
+              fId = va.folio_id || '';
+              oId = va.order_id;
+              rId = va.reservation_id;
+              vaId = va.id;
+            }
           }
         }
       }
-    }
 
-    if (!businessId) {
-      return NextResponse.json({ error: 'Target business for webhook could not be resolved' }, { status: 404 });
-    }
-
-    // Verify metadata entity IDs strictly belong to `businessId` (never allow cross-tenant crediting)
-    if (orderId) {
-      const ordMatch = (await db
-        .prepare(`SELECT id, business_id, folio_id FROM orders WHERE id = ? LIMIT 1`)
-        .get(orderId)) as { id: string; business_id: string; folio_id: string | null } | undefined;
-      if (!ordMatch || ordMatch.business_id !== businessId) {
-        return NextResponse.json(
-          { error: 'Cross-tenant webhook mismatch: order does not belong to target business.' },
-          { status: 403 }
-        );
+      if (!bizId) {
+        return { missingBusiness: true as const };
       }
-      if (!folioId && ordMatch.folio_id) folioId = ordMatch.folio_id;
-    }
-    if (reservationId) {
-      const resMatch = (await db
-        .prepare(`SELECT id, business_id, folio_id FROM reservations WHERE id = ? LIMIT 1`)
-        .get(reservationId)) as { id: string; business_id: string; folio_id: string | null } | undefined;
-      if (!resMatch || resMatch.business_id !== businessId) {
-        return NextResponse.json(
-          { error: 'Cross-tenant webhook mismatch: reservation does not belong to target business.' },
-          { status: 403 }
-        );
-      }
-      if (!folioId && resMatch.folio_id) folioId = resMatch.folio_id;
-    }
 
-    const config = (await db
-      .prepare(`SELECT * FROM payment_provider_configs WHERE business_id = ? AND provider = ?`)
-      .get(businessId, provider)) as GatewayConfigRow | undefined;
+      const cfg = (await exec
+        .prepare(`SELECT * FROM payment_provider_configs WHERE business_id = ? AND provider = ?`)
+        .get(bizId, provider)) as GatewayConfigRow | undefined;
 
-    // Strict tenant isolation: verify webhook signature ONLY against this business's own configured secret
+      return { bizId, oId, rId, fId, vaId, cfg };
+    };
+
+    const resolvedTarget =
+      db.dialect === 'postgres'
+        ? await withPlatformAdminTransaction('gnv_payment_webhook', resolveWebhookTarget)
+        : await resolveWebhookTarget(db);
+
+    if ('missingBusiness' in resolvedTarget) {
+      return NextResponse.json({ error: 'Invalid webhook signature' }, { status: 401 });
+    }
+    const businessId = resolvedTarget.bizId;
+    const orderId = resolvedTarget.oId;
+    const reservationId = resolvedTarget.rId;
+    let folioId = resolvedTarget.fId;
+    const virtualAccountId = resolvedTarget.vaId;
+    const config = resolvedTarget.cfg;
+
+    // Strict tenant isolation: verify webhook signature ONLY against this business's own configured secret BEFORE any cross-tenant ID diagnostics
     const secret =
       decryptSecret(config?.webhook_secret_encrypted) ||
       decryptSecret(config?.secret_key_encrypted) ||
@@ -148,6 +141,41 @@ export async function POST(
     const adapter = getPaymentGatewayAdapter(provider);
     if (!adapter.verifyWebhookSignature(rawBody, sigHeader, secret)) {
       return NextResponse.json({ error: 'Invalid webhook signature' }, { status: 401 });
+    }
+
+    if (orderId || reservationId) {
+      const linkCheck = await withTenantTransaction(businessId, async (tx) => {
+        let nextFolioId = folioId;
+        if (orderId) {
+          const ordMatch = (await tx
+            .prepare(`SELECT id, business_id, folio_id FROM orders WHERE id = ? LIMIT 1`)
+            .get(orderId)) as { id: string; business_id: string; folio_id: string | null } | undefined;
+          if (!ordMatch || ordMatch.business_id !== businessId) {
+            return {
+              error: 'Cross-tenant webhook mismatch: order does not belong to target business.',
+              status: 403 as const,
+            };
+          }
+          if (!nextFolioId && ordMatch.folio_id) nextFolioId = ordMatch.folio_id;
+        }
+        if (reservationId) {
+          const resMatch = (await tx
+            .prepare(`SELECT id, business_id, folio_id FROM reservations WHERE id = ? LIMIT 1`)
+            .get(reservationId)) as { id: string; business_id: string; folio_id: string | null } | undefined;
+          if (!resMatch || resMatch.business_id !== businessId) {
+            return {
+              error: 'Cross-tenant webhook mismatch: reservation does not belong to target business.',
+              status: 403 as const,
+            };
+          }
+          if (!nextFolioId && resMatch.folio_id) nextFolioId = resMatch.folio_id;
+        }
+        return { nextFolioId };
+      });
+      if ('error' in linkCheck && linkCheck.error) {
+        return NextResponse.json({ error: linkCheck.error }, { status: linkCheck.status });
+      }
+      folioId = linkCheck.nextFolioId || folioId;
     }
 
     if (!reference) {
@@ -216,49 +244,74 @@ export async function POST(
       return NextResponse.json({ received: true, paid: false, status: state });
     }
 
-    if (!folioId && orderId) {
-      const ord = (await db.prepare(`SELECT folio_id FROM orders WHERE id = ? AND business_id = ?`).get(orderId, businessId)) as
-        | { folio_id: string | null }
-        | undefined;
-      folioId = ord?.folio_id || '';
-    }
-    if (!folioId && reservationId) {
-      const resv = (await db
-        .prepare(`SELECT folio_id FROM reservations WHERE id = ? AND business_id = ?`)
-        .get(reservationId, businessId)) as { folio_id: string | null } | undefined;
-      folioId = resv?.folio_id || '';
-    }
+    const tenantPreCheck = await withTenantTransaction(businessId, async (tx) => {
+      let resolvedFolioId = folioId;
+      if (!resolvedFolioId && orderId) {
+        const ord = (await tx.prepare(`SELECT folio_id FROM orders WHERE id = ? AND business_id = ?`).get(orderId, businessId)) as
+          | { folio_id: string | null }
+          | undefined;
+        resolvedFolioId = ord?.folio_id || '';
+      }
+      if (!resolvedFolioId && reservationId) {
+        const resv = (await tx
+          .prepare(`SELECT folio_id FROM reservations WHERE id = ? AND business_id = ?`)
+          .get(reservationId, businessId)) as { folio_id: string | null } | undefined;
+        resolvedFolioId = resv?.folio_id || '';
+      }
+      if (!resolvedFolioId) {
+        return { error: 'Target customer folio not found', status: 404 as const };
+      }
 
-    if (!folioId) {
-      return NextResponse.json({ error: 'Target customer folio not found' }, { status: 404 });
+      const webhookCurrency = String(dataObj.currency || '').trim().toUpperCase();
+      if (state === 'successful' && !webhookCurrency && process.env.NODE_ENV === 'production') {
+        return { error: 'Webhook payment currency is required for settlement.', status: 400 as const };
+      }
+      if (webhookCurrency) {
+        const bizCurrencyRow = (await tx
+          .prepare(`SELECT currency FROM businesses WHERE id = ? LIMIT 1`)
+          .get(businessId)) as { currency: string } | undefined;
+        const expectedCurrency = String(bizCurrencyRow?.currency || 'NGN').trim().toUpperCase();
+        if (webhookCurrency !== expectedCurrency) {
+          return {
+            error: `Webhook currency mismatch: expected ${expectedCurrency}, got ${webhookCurrency}.`,
+            status: 400 as const,
+          };
+        }
+      }
+
+      if (state === 'refunded') {
+        const providerRefundIdPre = String(dataObj.id || reference || '');
+        const rKey = `wh-${provider}-refund-${reference}-${providerRefundIdPre || Math.round(Number(dataObj.amount || 0))}`;
+        const existingRefund = await tx
+          .prepare(`SELECT id FROM payment_webhook_events WHERE event_key = ?`)
+          .get(rKey);
+        if (existingRefund) {
+          return {
+            earlyJson: { received: true, deduplicated: true, status: 'refunded' },
+          };
+        }
+      }
+
+      return { ok: true as const, resolvedFolioId };
+    });
+
+    if (!('ok' in tenantPreCheck) || !tenantPreCheck.ok) {
+      if ('earlyJson' in tenantPreCheck && tenantPreCheck.earlyJson) {
+        return NextResponse.json(tenantPreCheck.earlyJson);
+      }
+      return NextResponse.json({ error: tenantPreCheck.error }, { status: tenantPreCheck.status });
     }
+    folioId = tenantPreCheck.resolvedFolioId;
 
     const rawAmount = Number(dataObj.amount || 0);
-    const amountMajor = provider === 'paystack' && meta.amountInMajor !== true ? rawAmount / 100 : rawAmount;
-    const webhookCurrency = String(dataObj.currency || '').trim().toUpperCase();
-
-    if (webhookCurrency) {
-      const bizCurrencyRow = (await db
-        .prepare(`SELECT currency FROM businesses WHERE id = ? LIMIT 1`)
-        .get(businessId)) as { currency: string } | undefined;
-      const expectedCurrency = String(bizCurrencyRow?.currency || 'NGN').trim().toUpperCase();
-      if (webhookCurrency !== expectedCurrency) {
-        return NextResponse.json(
-          { error: `Webhook currency mismatch: expected ${expectedCurrency}, got ${webhookCurrency}.` },
-          { status: 400 }
-        );
-      }
+    if (!Number.isFinite(rawAmount) || rawAmount < 0) {
+      return NextResponse.json({ error: 'Invalid webhook payment amount' }, { status: 400 });
     }
+    const amountMajor = provider === 'paystack' ? rawAmount / 100 : rawAmount;
 
     // Refunded webhook state
     if (state === 'refunded') {
-      const refundEventKey = `wh-${provider}-refund-${reference}`;
-      const existingRefund = await db
-        .prepare(`SELECT id FROM payment_webhook_events WHERE event_key = ?`)
-        .get(refundEventKey);
-      if (existingRefund) {
-        return NextResponse.json({ received: true, deduplicated: true, status: 'refunded' });
-      }
+      const refundEventKey = `wh-${provider}-refund-${reference}-${String(dataObj.id || reference || Math.round(rawAmount))}`;
 
       const refunded = await withTenantTransaction(businessId, async (tx) => {
         const again = await tx.prepare(`SELECT id FROM payment_webhook_events WHERE event_key = ?`).get(refundEventKey);
@@ -370,52 +423,66 @@ export async function POST(
 
     const idempotencyKey = `gw-${provider}-${reference}`;
     const settlementEventKey = `bus_cust:${provider}:${reference}`;
-    const alreadyEvent = (await db
-      .prepare(`SELECT business_id, payload_json FROM payment_webhook_events WHERE event_key = ? LIMIT 1`)
-      .get(settlementEventKey)) as { business_id: string | null; payload_json: string } | undefined;
-    if (alreadyEvent) {
-      if (alreadyEvent.business_id && alreadyEvent.business_id !== businessId) {
-        return NextResponse.json(
-          { error: 'Idempotency collision: webhook reference already belongs to another business.' },
-          { status: 409 }
-        );
+    const preSettled = await withTenantTransaction(businessId, async (tx) => {
+      const alreadyEvent = (await tx
+        .prepare(`SELECT business_id, payload_json FROM payment_webhook_events WHERE event_key = ? LIMIT 1`)
+        .get(settlementEventKey)) as { business_id: string | null; payload_json: string } | undefined;
+      if (alreadyEvent) {
+        if (alreadyEvent.business_id && alreadyEvent.business_id !== businessId) {
+          return {
+            error: 'Idempotency collision: webhook reference already belongs to another business.',
+            status: 409 as const,
+          };
+        }
+        const evData = safeJsonParse<Record<string, unknown>>(alreadyEvent.payload_json, {});
+        const evFolioId = String((evData.data as Record<string, unknown> | undefined)?.folioId || evData.folioId || '');
+        if (evFolioId && evFolioId !== folioId) {
+          return {
+            error: 'Idempotency collision: webhook reference already settled a different folio.',
+            status: 409 as const,
+          };
+        }
       }
-      const evData = safeJsonParse<Record<string, unknown>>(alreadyEvent.payload_json, {});
-      const evFolioId = String((evData.data as Record<string, unknown> | undefined)?.folioId || evData.folioId || '');
-      if (evFolioId && evFolioId !== folioId) {
-        return NextResponse.json(
-          { error: 'Idempotency collision: webhook reference already settled a different folio.' },
-          { status: 409 }
-        );
-      }
-    }
 
-    const already = (await db
-      .prepare(`SELECT server_entity_id, response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`)
-      .get(businessId, idempotencyKey)) as { server_entity_id: string; response_json: string } | undefined;
+      const already = (await tx
+        .prepare(`SELECT server_entity_id, response_json FROM sync_receipts WHERE business_id = ? AND client_tx_id = ?`)
+        .get(businessId, idempotencyKey)) as { server_entity_id: string; response_json: string } | undefined;
 
-    if (already) {
-      if (already.server_entity_id !== folioId) {
-        return NextResponse.json(
-          { error: 'Idempotency collision: gateway reference already settled a different folio.' },
-          { status: 409 }
-        );
+      if (already) {
+        if (already.server_entity_id !== folioId) {
+          return {
+            error: 'Idempotency collision: gateway reference already settled a different folio.',
+            status: 409 as const,
+          };
+        }
+        return {
+          earlyJson: {
+            received: true,
+            deduplicated: true,
+            transactionStatus: 'successful',
+            ...safeJsonParse<Record<string, unknown>>(already.response_json, {}),
+          },
+        };
       }
-      return NextResponse.json({
-        received: true,
-        deduplicated: true,
-        transactionStatus: 'successful',
-        ...safeJsonParse<Record<string, unknown>>(already.response_json, {}),
-      });
+      if (alreadyEvent) {
+        const evData = safeJsonParse<Record<string, unknown>>(alreadyEvent.payload_json, {});
+        return {
+          earlyJson: {
+            received: true,
+            deduplicated: true,
+            transactionStatus: 'successful',
+            receiptNumber: evData.receiptNumber || '',
+          },
+        };
+      }
+      return null;
+    });
+
+    if (preSettled && 'error' in preSettled && preSettled.error) {
+      return NextResponse.json({ error: preSettled.error }, { status: preSettled.status });
     }
-    if (alreadyEvent) {
-      const evData = safeJsonParse<Record<string, unknown>>(alreadyEvent.payload_json, {});
-      return NextResponse.json({
-        received: true,
-        deduplicated: true,
-        transactionStatus: 'successful',
-        receiptNumber: evData.receiptNumber || '',
-      });
+    if (preSettled && 'earlyJson' in preSettled && preSettled.earlyJson) {
+      return NextResponse.json(preSettled.earlyJson);
     }
 
     const settled = await withTenantTransaction(businessId, async (tx) => {
@@ -450,13 +517,42 @@ export async function POST(
         return { alreadySettled: true };
       }
       if (Number(folioRow.balance_due) <= 0.01) {
-        const resPayload = { alreadySettled: true, receiptNumber: '' };
+        const resPayload = { alreadySettled: true, duplicateOrOverpayment: amountMajor > 0.01, amountMajor, receiptNumber: '' };
         await tx
           .prepare(
             `INSERT INTO sync_receipts (id, business_id, client_tx_id, entity_type, server_entity_id, response_json)
              VALUES (?, ?, ?, 'webhook_payment', ?, ?)`
           )
           .run(newId('syn'), businessId, idempotencyKey, folioId, JSON.stringify(resPayload));
+        await tx
+          .prepare(
+            `INSERT INTO payment_webhook_events (id, scope, provider, event_key, business_id, status, payload_json, processed_at)
+             VALUES (?, 'business_customer', ?, ?, ?, 'processed_already_settled', ?, ?)`
+          )
+          .run(
+            newId('whe'),
+            provider,
+            settlementEventKey,
+            businessId,
+            JSON.stringify({ source: 'paystack_webhook', folioId, reference, amountMajor, alreadySettled: true }),
+            nowIso()
+          );
+        if (amountMajor > 0.01) {
+          await recordAuditLog(tx, {
+            businessId,
+            actorName: `${provider.toUpperCase()} Verified Webhook`,
+            action: 'webhook_late_or_overpayment_alert',
+            entityType: 'customer_folio',
+            entityId: folioId,
+            newValue: { reference, amountMajor, balanceDue: Number(folioRow.balance_due) },
+          });
+          await notifyManagement(tx, businessId, {
+            category: 'online_payment_alert',
+            title: `Duplicate/Late ${provider.toUpperCase()} Payment (${reference})`,
+            message: `Received ${amountMajor} on already settled folio (${folioId}). Review for refund/reconciliation.`,
+            linkUrl: '/accountant',
+          });
+        }
         return resPayload;
       }
 
