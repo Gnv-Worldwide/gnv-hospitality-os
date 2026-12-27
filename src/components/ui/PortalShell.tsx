@@ -12,7 +12,7 @@ import { clearSensitiveOfflineCache } from '@/lib/offline/idb';
 import { clearStoredSessionActivity } from '@/lib/auth/inactivity-session';
 import type { ClientSessionPolicy } from '@/lib/auth/session-config';
 import { BrandLogo } from './BrandLogo';
-import { OFFICIAL_HOSPITALITY_CONTACT } from '@/lib/config/brand-contact';
+import { OFFICIAL_HOSPITALITY_CONTACT, getPlatformCopyrightText } from '@/lib/config/brand-contact';
 
 export interface NavItem {
   id: string;
@@ -209,9 +209,9 @@ export function PortalShell({
           {children}
           <footer className="no-print mt-10 pt-4 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
             <span>
-              {OFFICIAL_HOSPITALITY_CONTACT.brandName} • {OFFICIAL_HOSPITALITY_CONTACT.parentCompany} •{' '}
+              {getPlatformCopyrightText()} • {OFFICIAL_HOSPITALITY_CONTACT.platformName} •{' '}
               <a href={OFFICIAL_HOSPITALITY_CONTACT.officialWebsite} className="text-sky-400 hover:underline">
-                https://hospitalityos.ng
+                https://www.hospitalityos.ng
               </a>
             </span>
             <span className="flex flex-wrap items-center gap-3">

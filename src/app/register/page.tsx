@@ -4,6 +4,7 @@ import React, { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { BrandLogo } from '@/components/ui/BrandLogo';
+import { AuthCopyrightFooter } from '@/components/ui/AuthCopyrightFooter';
 import { PasswordInput } from '@/components/ui/PasswordInput';
 import { OFFICIAL_HOSPITALITY_CONTACT } from '@/lib/config/brand-contact';
 
@@ -130,6 +131,7 @@ export default function CustomerRegisterPage() {
             <Link href="/privacy" className="hover:underline">Privacy</Link> •{' '}
             <Link href="/terms" className="hover:underline">Terms</Link>
           </div>
+          <AuthCopyrightFooter compact />
         </div>
       </div>
     </div>

@@ -146,7 +146,8 @@ export function evaluateProductionReadiness(): ProductionReadinessReport {
         paths.has('/api/cron/menus') &&
         paths.has('/api/cron/subscriptions') &&
         paths.has('/api/cron/emails') &&
-        paths.has('/api/cron/retention');
+        paths.has('/api/cron/retention') &&
+        paths.has('/api/cron/refund-recovery');
     }
   } catch {
     schedulerConfigPresent = false;
@@ -155,10 +156,16 @@ export function evaluateProductionReadiness(): ProductionReadinessReport {
     warnings.push('vercel.json cron schedule definitions missing or incomplete.');
   }
 
-  if (dbUrl.includes('postgres.') && !dbUrl.includes('hospitality_app')) {
+  if (dbUrl.includes('postgres.') && !dbUrl.includes('hos_app_pool') && !dbUrl.includes('hospitality_app')) {
     warnings.push(
-      'DATABASE_URL connects as pooler postgres role; withTenantTransaction drops privileges via SET LOCAL ROLE hospitality_rls_enforced inside transactions.'
+      'DATABASE_URL connects as pooler postgres role; switch production DATABASE_URL to restricted hos_app_pool on port 6543 with ENFORCE_RESTRICTED_DB_ROLE=true.'
     );
+  }
+  if (process.env.ENFORCE_RESTRICTED_DB_ROLE?.trim().toLowerCase() !== 'true') {
+    warnings.push('ENFORCE_RESTRICTED_DB_ROLE is not set to true.');
+  }
+  if (!isRealSecret(process.env.LICENCE_SIGNING_SECRET, 16)) {
+    warnings.push('Dedicated LICENCE_SIGNING_SECRET is not set; falling back to AUTH_SECRET.');
   }
 
   const readyForProductionLaunch = missingRequired.length === 0;
@@ -178,7 +185,10 @@ export function evaluateProductionReadiness(): ProductionReadinessReport {
       cronSecretConfigured: cronOk,
       persistentStorageConfigured: storageOk,
       databaseConfigured: dbOk,
-      databaseRlsRoleEnforced: dbOk,
+      databaseRlsRoleEnforced:
+        dbOk &&
+        process.env.ENFORCE_RESTRICTED_DB_ROLE?.trim().toLowerCase() === 'true' &&
+        (dbUrl.includes('hos_app_pool') || dbUrl.includes('hospitality_app') || !dbUrl.includes('postgres.')),
       publicAppUrlHttps: appUrlHttps,
       emailDeliveryConfigured: emailOk,
       emailWebhookSecretConfigured: emailWebhookSecretOk,

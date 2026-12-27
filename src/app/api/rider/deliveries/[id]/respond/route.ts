@@ -20,11 +20,21 @@ export async function POST(
     }
 
     const db = await getDb();
+    if (!session.businessId && db.dialect === 'postgres') {
+      const deliv = (await withRiderTransaction(session.userId, session.riderId, (rTx) =>
+        rTx.prepare(`SELECT business_id, rider_id FROM deliveries WHERE id = ?`).get(id)
+      )) as { business_id: string; rider_id: string | null } | undefined;
+      if (decision === 'accept' && deliv) {
+        await withTenantTransaction(deliv.business_id, (bizTx) =>
+          assertSubscriptionAccess(bizTx, deliv.business_id)
+        );
+      }
+    }
+
     const runRespond = async (exec: Awaited<ReturnType<typeof getDb>>) => {
       if (session.riderType === 'business_owned' && session.businessId) {
         await assertSubscriptionAccess(exec, session.businessId);
-      }
-      if (decision === 'accept') {
+      } else if (decision === 'accept' && db.dialect !== 'postgres') {
         const deliv = (await exec
           .prepare(`SELECT business_id, rider_id FROM deliveries WHERE id = ?`)
           .get(id)) as { business_id: string; rider_id: string | null } | undefined;

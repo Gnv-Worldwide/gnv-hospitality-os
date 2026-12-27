@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { DbClient } from '@/lib/db/client';
-import { newId, nowIso, withTenantTransaction, withTransaction } from '@/lib/db/client';
+import { newId, nowIso, withPlatformAdminTransaction, withTenantTransaction, withTransaction } from '@/lib/db/client';
 import { AuthError } from '@/lib/auth/errors';
 import { decryptSecret, encryptSecret, maskSecret } from '@/lib/auth/crypto';
 import { recordAuditLog } from '@/lib/domain/audit';
@@ -1273,9 +1273,15 @@ export async function setupSubscriptionOnBusinessRegistration(
     );
 
   if (promo.offerId) {
-    await db
-      .prepare(`UPDATE promotional_offers SET redemptions_count = redemptions_count + 1 WHERE id = ?`)
-      .run(promo.offerId);
+    if (db.dialect === 'postgres' && db.rlsContext !== 'platform') {
+      await withPlatformAdminTransaction('gnv_promo_redemption', (pTx) =>
+        pTx.prepare(`UPDATE promotional_offers SET redemptions_count = redemptions_count + 1 WHERE id = ?`).run(promo.offerId)
+      );
+    } else {
+      await db
+        .prepare(`UPDATE promotional_offers SET redemptions_count = redemptions_count + 1 WHERE id = ?`)
+        .run(promo.offerId);
+    }
   }
 
   const deferredNotice: DeferredSubscriptionNotice | null = await dispatchSubscriptionNotification(db, {
@@ -1366,9 +1372,15 @@ export async function createSubscriptionInvoice(
     );
 
   if (promo.offerId) {
-    await db
-      .prepare(`UPDATE promotional_offers SET redemptions_count = redemptions_count + 1 WHERE id = ?`)
-      .run(promo.offerId);
+    if (db.dialect === 'postgres' && db.rlsContext !== 'platform') {
+      await withPlatformAdminTransaction('gnv_promo_redemption', (pTx) =>
+        pTx.prepare(`UPDATE promotional_offers SET redemptions_count = redemptions_count + 1 WHERE id = ?`).run(promo.offerId)
+      );
+    } else {
+      await db
+        .prepare(`UPDATE promotional_offers SET redemptions_count = redemptions_count + 1 WHERE id = ?`)
+        .run(promo.offerId);
+    }
   }
 
   if (params.actorUserId) {
@@ -1899,7 +1911,7 @@ export async function verifyGnvSubscriptionGatewayPayment(
     }
 
     const mappedStatus = result.status === 'refunded' ? 'refunded' : 'failed';
-    await withTenantTransaction(params.businessId, async (tx) => {
+    const failedNotice = await withTenantTransaction(params.businessId, async (tx) => {
       await tx
         .prepare(
           `UPDATE subscription_payments
@@ -1911,15 +1923,20 @@ export async function verifyGnvSubscriptionGatewayPayment(
         .prepare(`UPDATE subscription_invoices SET status = 'failed' WHERE id = ? AND status = 'unpaid'`)
         .run(String(payment.invoice_id));
 
-      await dispatchSubscriptionNotification(tx, {
+      return dispatchSubscriptionNotification(tx, {
         businessId: params.businessId,
         subscriptionId: payment.subscription_id ? String(payment.subscription_id) : null,
         milestone: 'payment_failed',
         title: `GNV Subscription Payment ${result.status === 'abandoned' ? 'Abandoned' : 'Failed'}`,
         message: `${result.message} (Ref: ${params.paymentRef}). Please retry or pay via Bank Transfer.`,
         notifyPlatformAdmins: true,
+        deferExternalDispatch: true,
       });
     });
+
+    if (failedNotice) {
+      await deliverDeferredSubscriptionNotice(db, failedNotice);
+    }
 
     return { verified: false, status: result.status, message: result.message };
   }

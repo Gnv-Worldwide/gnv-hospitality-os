@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Crown, Lock, Mail } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
+import { AuthCopyrightFooter } from '@/components/ui/AuthCopyrightFooter';
 import { PasswordInput } from '@/components/ui/PasswordInput';
 import { PlatformMfaGate, type PlatformMfaPromptState } from '@/components/platform/PlatformMfaGate';
 import { recordFreshLoginActivity } from '@/lib/auth/inactivity-session';
@@ -134,6 +135,7 @@ function RootLoginContent() {
           <Link href="/gnv-staff/login" className="text-sky-400 hover:underline">← GNV Staff Login</Link>
           <Link href="/login" className="hover:underline">Main Portal</Link>
         </div>
+        <AuthCopyrightFooter />
       </div>
     </div>
   );

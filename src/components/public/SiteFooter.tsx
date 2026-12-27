@@ -2,7 +2,7 @@ import React from 'react';
 import Link from 'next/link';
 import { Globe, Mail, Phone } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
-import { OFFICIAL_HOSPITALITY_CONTACT } from '@/lib/config/brand-contact';
+import { OFFICIAL_HOSPITALITY_CONTACT, getPlatformCopyrightText } from '@/lib/config/brand-contact';
 
 export function SiteFooter() {
   return (
@@ -69,7 +69,7 @@ export function SiteFooter() {
         <div className="space-y-2">
           <div className="font-bold text-[var(--text-primary)] text-sm">Company &amp; Policies</div>
           <ul className="space-y-1.5">
-            <li><Link href="/about" className="hover:text-sky-400">About HOSPITALITY OS</Link></li>
+            <li><Link href="/about" className="hover:text-sky-400">About {OFFICIAL_HOSPITALITY_CONTACT.platformName}</Link></li>
             <li><Link href="/contact" className="hover:text-sky-400 inline-flex items-center gap-1"><Mail className="w-3 h-3" /> Contact Us</Link></li>
             <li><Link href="/support" className="hover:text-sky-400">Support &amp; Knowledge Base</Link></li>
             <li><Link href="/privacy" className="hover:text-sky-400">Privacy Policy</Link></li>
@@ -79,7 +79,11 @@ export function SiteFooter() {
       </div>
 
       <div className="border-t border-[var(--border-subtle)] py-4 px-4 sm:px-6 text-center text-[11px] text-[var(--text-secondary)]">
-        © {new Date().getFullYear()} {OFFICIAL_HOSPITALITY_CONTACT.brandName} — {OFFICIAL_HOSPITALITY_CONTACT.parentCompany}. Official Website: https://hospitalityos.ng • Support: {OFFICIAL_HOSPITALITY_CONTACT.supportEmail} • {OFFICIAL_HOSPITALITY_CONTACT.phone}
+        {getPlatformCopyrightText()} • {OFFICIAL_HOSPITALITY_CONTACT.platformName} •{' '}
+        <a href={OFFICIAL_HOSPITALITY_CONTACT.officialWebsite} className="text-sky-400 hover:underline">
+          https://www.hospitalityos.ng
+        </a>{' '}
+        • Support: {OFFICIAL_HOSPITALITY_CONTACT.supportEmail} • {OFFICIAL_HOSPITALITY_CONTACT.phone}
       </div>
     </footer>
   );

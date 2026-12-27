@@ -362,7 +362,7 @@ export async function generateLicenceCertificateData(db: DbClient, businessId: s
     .get(businessId)) as Record<string, unknown> | undefined;
 
   return {
-    issuer: 'GNV Worldwide • GNV Hospitality Management',
+    issuer: 'GNV Worldwide • GNV Hospitality OS',
     licenceNumber: String(licence.licence_number),
     status: String(licence.status),
     businessId: String(biz.id),

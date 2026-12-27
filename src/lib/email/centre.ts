@@ -16,6 +16,17 @@ import { inspectMaintenanceAttachmentMagicBytes } from '@/lib/storage/media';
 
 const MAX_EMAIL_ATTACHMENTS_COUNT = 5;
 
+async function runEmailCentrePlatformTx<T>(
+  db: DbClient,
+  actorUserId: string,
+  fn: (exec: DbClient) => Promise<T>
+): Promise<T> {
+  if (db.dialect === 'postgres' && db.rlsContext && db.rlsContext !== 'platform') {
+    throw new DomainError('Platform admin transaction context required for email centre operations.', 403, 'PLATFORM_CONTEXT_REQUIRED');
+  }
+  return withPlatformReadOrWrite(db, actorUserId, fn);
+}
+
 function sanitizeEmailAttachments(raw?: EmailAttachmentInput[]): EmailAttachmentInput[] {
   if (!raw || raw.length === 0) return [];
   if (!Array.isArray(raw)) {
@@ -152,7 +163,8 @@ export async function updatePlatformEmailSettings(
   db: DbClient,
   input: Partial<PlatformEmailSettings> & { actorUserId: string; actorName: string }
 ): Promise<PlatformEmailSettings> {
-  const current = await getPlatformEmailSettings(db);
+  return runEmailCentrePlatformTx(db, input.actorUserId, async (exec) => {
+  const current = await getPlatformEmailSettings(exec);
   const nextIntervals = Array.isArray(input.reminderIntervals)
     ? Array.from(
         new Set(
@@ -181,15 +193,15 @@ export async function updatePlatformEmailSettings(
   };
 
   const now = nowIso();
-  const existing = await db.prepare(`SELECT key FROM platform_settings WHERE key = 'gnv_email_settings'`).get();
+  const existing = await exec.prepare(`SELECT key FROM platform_settings WHERE key = 'gnv_email_settings'`).get();
   if (existing) {
-    await db
+    await exec
       .prepare(
         `UPDATE platform_settings SET value_json = ?, updated_by_user_id = ?, updated_at = ? WHERE key = 'gnv_email_settings'`
       )
       .run(JSON.stringify(next), input.actorUserId, now);
   } else {
-    await db
+    await exec
       .prepare(
         `INSERT INTO platform_settings (key, value_json, updated_by_user_id, updated_at)
          VALUES ('gnv_email_settings', ?, ?, ?)`
@@ -197,7 +209,7 @@ export async function updatePlatformEmailSettings(
       .run(JSON.stringify(next), input.actorUserId, now);
   }
 
-  await recordAuditLog(db, {
+  await recordAuditLog(exec, {
     businessId: null,
     actorUserId: input.actorUserId,
     actorName: input.actorName,
@@ -208,6 +220,7 @@ export async function updatePlatformEmailSettings(
   });
 
   return next;
+  });
 }
 
 export async function ensureDefaultEmailTemplates(db: DbClient): Promise<void> {
@@ -360,9 +373,10 @@ export async function listBusinessEmailDirectory(
     primaryOnly?: boolean;
   }
 ): Promise<DirectoryEntry[]> {
-  await syncBusinessEmailDirectory(db);
+  return runEmailCentrePlatformTx(db, 'gnv_email_directory', async (exec) => {
+  await syncBusinessEmailDirectory(exec);
 
-  const rows = (await db
+  const rows = (await exec
     .prepare(
       `SELECT bec.id AS contact_id, bec.business_id, bec.email, bec.is_primary, bec.email_verified,
               bec.allow_product_updates, bec.allow_marketing, bec.suppressed, bec.suppression_reason,
@@ -433,6 +447,7 @@ export async function listBusinessEmailDirectory(
   }
 
   return list;
+  });
 }
 
 export interface AudienceSelection {
@@ -444,7 +459,8 @@ export interface AudienceSelection {
 }
 
 export async function resolveCampaignAudienceContacts(db: DbClient, sel: AudienceSelection) {
-  const allContacts = await listBusinessEmailDirectory(db, {
+  return runEmailCentrePlatformTx(db, 'gnv_email_audience', async (exec) => {
+  const allContacts = await listBusinessEmailDirectory(exec, {
     primaryOnly: sel.onlyPrimary,
   });
 
@@ -474,6 +490,7 @@ export async function resolveCampaignAudienceContacts(db: DbClient, sel: Audienc
       return Array.isArray(sel.businessIds) && sel.businessIds.includes(c.businessId);
     }
     return true;
+  });
   });
 }
 
@@ -507,12 +524,13 @@ function computeCampaignDeliveryTotalsFromDb(
 }
 
 export async function refreshCampaignCounters(db: DbClient, campaignId: string): Promise<void> {
-  const rows = (await db
+  return runEmailCentrePlatformTx(db, 'gnv_email_counters', async (exec) => {
+  const rows = (await exec
     .prepare(`SELECT status FROM email_delivery_logs WHERE campaign_id = ?`)
     .all(campaignId)) as Array<{ status: string }>;
   const c = computeCampaignDeliveryTotalsFromDb(rows);
 
-  const camp = (await db
+  const camp = (await exec
     .prepare(`SELECT status FROM email_campaigns WHERE id = ?`)
     .get(campaignId)) as { status: string } | undefined;
   if (!camp || camp.status === 'cancelled' || camp.status === 'draft') return;
@@ -530,7 +548,7 @@ export async function refreshCampaignCounters(db: DbClient, campaignId: string):
   }
 
   const now = nowIso();
-  await db
+  await exec
     .prepare(
       `UPDATE email_campaigns
        SET status = ?, total_recipients = ?, queued_count = ?, accepted_count = ?, delivered_count = ?, failed_count = ?, bounced_count = ?,
@@ -538,6 +556,7 @@ export async function refreshCampaignCounters(db: DbClient, campaignId: string):
        WHERE id = ?`
     )
     .run(nextStatus, c.total, c.queued, c.accepted, c.delivered, c.failed, c.bounced, now, now, campaignId);
+  });
 }
 
 export async function sendSingleLoggedEmail(
@@ -648,8 +667,9 @@ export async function createOrUpdateCampaign(
   const now = nowIso();
   const status = input.scheduledFor ? 'scheduled' : 'draft';
 
+  return runEmailCentrePlatformTx(db, input.actorUserId, async (exec) => {
   if (input.id) {
-    await db
+    await exec
       .prepare(
         `UPDATE email_campaigns
          SET title = ?, category = ?, audience_type = ?, audience_filter_json = ?,
@@ -675,13 +695,13 @@ export async function createOrUpdateCampaign(
         now,
         input.id
       );
-    return (await db.prepare(`SELECT * FROM email_campaigns WHERE id = ?`).get(input.id)) as Record<string, unknown>;
+    return (await exec.prepare(`SELECT * FROM email_campaigns WHERE id = ?`).get(input.id)) as Record<string, unknown>;
   }
 
   const id = newId('ecmp');
   const ref = `CMP-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
-  await db
+  await exec
     .prepare(
       `INSERT INTO email_campaigns
        (id, campaign_ref, title, category, audience_type, audience_filter_json, subject, heading, body_html, image_url,
@@ -711,7 +731,7 @@ export async function createOrUpdateCampaign(
       now
     );
 
-  await recordAuditLog(db, {
+  await recordAuditLog(exec, {
     businessId: null,
     actorUserId: input.actorUserId,
     actorName: input.actorName,
@@ -721,7 +741,8 @@ export async function createOrUpdateCampaign(
     newValue: { ref, category: input.category, audienceType: input.audienceType, scheduledFor: input.scheduledFor || null },
   });
 
-  return (await db.prepare(`SELECT * FROM email_campaigns WHERE id = ?`).get(id)) as Record<string, unknown>;
+  return (await exec.prepare(`SELECT * FROM email_campaigns WHERE id = ?`).get(id)) as Record<string, unknown>;
+  });
 }
 
 export async function previewCampaignEmail(
@@ -738,8 +759,9 @@ export async function previewCampaignEmail(
     sampleBusinessId?: string;
   }
 ) {
-  const settings = await getPlatformEmailSettings(db);
-  const directory = await listBusinessEmailDirectory(db);
+  return runEmailCentrePlatformTx(db, 'gnv_email_preview', async (exec) => {
+  const settings = await getPlatformEmailSettings(exec);
+  const directory = await listBusinessEmailDirectory(exec);
   const sample =
     (input.sampleBusinessId ? directory.find((d) => d.businessId === input.sampleBusinessId) : directory[0]) || {
       businessName: 'Aurelia Grand Hotel & Suites',
@@ -782,6 +804,7 @@ export async function previewCampaignEmail(
     supportEmail: settings.supportEmail,
     unsubscribeUrl: `${base}/api/public/email-preferences?token=preview-token`,
   });
+  });
 }
 
 export async function sendCampaignTestEmail(
@@ -801,14 +824,15 @@ export async function sendCampaignTestEmail(
     actorName: string;
   }
 ) {
-  const settings = await getPlatformEmailSettings(db);
+  return runEmailCentrePlatformTx(db, input.actorUserId, async (exec) => {
+  const settings = await getPlatformEmailSettings(exec);
   const safeAttachments = sanitizeEmailAttachments(input.attachments);
-  const rendered = await previewCampaignEmail(db, input);
+  const rendered = await previewCampaignEmail(exec, input);
   const testSubject = `[TEST] ${rendered.subject}`;
   const logId = newId('elg');
   const now = nowIso();
 
-  await db
+  await exec
     .prepare(
       `INSERT INTO email_delivery_logs
        (id, campaign_id, business_id, contact_id, idempotency_key, category, recipient_email, recipient_name,
@@ -829,7 +853,7 @@ export async function sendCampaignTestEmail(
       now
     );
 
-  const res = await sendSingleLoggedEmail(db, {
+  const res = await sendSingleLoggedEmail(exec, {
     logId,
     to: input.toEmail.trim().toLowerCase(),
     subject: testSubject,
@@ -842,6 +866,7 @@ export async function sendCampaignTestEmail(
   });
 
   return { logId, ...res };
+  });
 }
 
 /**
@@ -1037,7 +1062,8 @@ export async function cancelScheduledCampaign(
   campaignId: string,
   actor: { userId: string; fullName: string }
 ) {
-  const existing = (await db
+  return runEmailCentrePlatformTx(db, actor.userId, async (exec) => {
+  const existing = (await exec
     .prepare(`SELECT id, status, campaign_ref FROM email_campaigns WHERE id = ?`)
     .get(campaignId)) as { id: string; status: string; campaign_ref: string } | undefined;
   if (!existing) throw new Error('Campaign not found');
@@ -1046,11 +1072,11 @@ export async function cancelScheduledCampaign(
   }
 
   const now = nowIso();
-  await db
+  await exec
     .prepare(`UPDATE email_campaigns SET status = 'cancelled', cancelled_at = ?, updated_at = ? WHERE id = ?`)
     .run(now, now, campaignId);
 
-  await recordAuditLog(db, {
+  await recordAuditLog(exec, {
     businessId: null,
     actorUserId: actor.userId,
     actorName: actor.fullName,
@@ -1061,6 +1087,7 @@ export async function cancelScheduledCampaign(
   });
 
   return { ok: true, status: 'cancelled' };
+  });
 }
 
 export async function duplicateCampaign(
@@ -1068,12 +1095,13 @@ export async function duplicateCampaign(
   campaignId: string,
   actor: { userId: string; fullName: string }
 ) {
-  const orig = (await db.prepare(`SELECT * FROM email_campaigns WHERE id = ?`).get(campaignId)) as
+  return runEmailCentrePlatformTx(db, actor.userId, async (exec) => {
+  const orig = (await exec.prepare(`SELECT * FROM email_campaigns WHERE id = ?`).get(campaignId)) as
     | Record<string, unknown>
     | undefined;
   if (!orig) throw new Error('Source campaign not found');
 
-  return createOrUpdateCampaign(db, {
+  return createOrUpdateCampaign(exec, {
     title: `${String(orig.title)} (Copy)`,
     category: String(orig.category) as EmailCategory,
     audienceType: String(orig.audience_type) as AudienceSelection['audienceType'],
@@ -1088,6 +1116,7 @@ export async function duplicateCampaign(
     maintenanceMeta: safeJsonParse(orig.maintenance_meta_json, {}),
     actorUserId: actor.userId,
     actorName: actor.fullName,
+  });
   });
 }
 

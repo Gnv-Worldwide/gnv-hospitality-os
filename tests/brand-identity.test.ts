@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { BRAND_ASSETS, getEmailBrandLogoUrl } from '@/lib/brand/assets';
+import { OFFICIAL_HOSPITALITY_CONTACT, getPlatformCopyrightText, getPlatformCopyrightYear } from '@/lib/config/brand-contact';
 import { renderBrandedPlatformEmail } from '@/lib/email/templates';
 import { buildOtpEmailContent } from '@/lib/auth/otp';
 
@@ -81,4 +82,28 @@ describe('HOSPITALITY OS — Official Brand Identity, PWA Icons & Email Logo Int
     expect(otpEmail.html).toContain('https://app.hospitalityos.ng/brand/hospitality-os-wide.png');
     expect(otpEmail.html).toContain('123456');
   });
+
+  it('displays 2027 GNV Worldwide copyright and GNV Hospitality OS branding dynamically for the 2027 launch', () => {
+    expect(OFFICIAL_HOSPITALITY_CONTACT.platformName).toBe('GNV Hospitality OS');
+    expect(OFFICIAL_HOSPITALITY_CONTACT.officialWebsite).toBe('https://www.hospitalityos.ng');
+    expect(getPlatformCopyrightYear(new Date('2026-12-27T12:00:00Z'))).toBe(2027);
+    expect(getPlatformCopyrightYear(new Date('2027-01-01T00:00:00Z'))).toBe(2027);
+    expect(getPlatformCopyrightYear(new Date('2029-06-15T00:00:00Z'))).toBe(2029);
+    expect(getPlatformCopyrightText(new Date('2026-12-27T12:00:00Z'))).toBe(
+      '© 2027 GNV Worldwide. All Rights Reserved.'
+    );
+    expect(platformEmailCheck()).toBe(true);
+  });
 });
+
+function platformEmailCheck(): boolean {
+  const email = renderBrandedPlatformEmail({
+    category: 'general',
+    subject: 'Welcome',
+    bodyHtml: '<p>Hello</p>',
+    tokens: {},
+    footerText: 'GNV Hospitality OS',
+    supportEmail: OFFICIAL_HOSPITALITY_CONTACT.supportEmail,
+  });
+  return email.html.includes('© 2027 GNV Worldwide. All Rights Reserved.') && email.html.includes('GNV Hospitality OS');
+}

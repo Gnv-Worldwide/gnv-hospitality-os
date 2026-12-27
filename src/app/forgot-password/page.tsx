@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { KeyRound, RefreshCw } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
+import { AuthCopyrightFooter } from '@/components/ui/AuthCopyrightFooter';
 import { PasswordInput } from '@/components/ui/PasswordInput';
 
 export default function ForgotPasswordPage() {
@@ -234,6 +235,7 @@ export default function ForgotPasswordPage() {
             </div>
           </form>
         )}
+        <AuthCopyrightFooter />
       </div>
     </div>
   );

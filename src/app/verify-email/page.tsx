@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { MailCheck, RefreshCw, ShieldCheck } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
+import { AuthCopyrightFooter } from '@/components/ui/AuthCopyrightFooter';
 
 function VerifyEmailForm() {
   const router = useRouter();
@@ -161,6 +162,7 @@ function VerifyEmailForm() {
             Back to Sign In
           </Link>
         </div>
+        <AuthCopyrightFooter />
       </div>
     </div>
   );

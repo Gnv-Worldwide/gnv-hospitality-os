@@ -490,7 +490,7 @@ export function EmailCommunicationCentre() {
             {compForm.category === 'maintenance' && (
               <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <input
-                  placeholder="Maintenance Date (e.g. Sunday, 21 Dec 2026)"
+                  placeholder="Maintenance Date (e.g. Sunday, 10 Jan 2027)"
                   value={compForm.maintDate}
                   onChange={(e) => setCompForm((f) => ({ ...f, maintDate: e.target.value }))}
                   className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-1.5"

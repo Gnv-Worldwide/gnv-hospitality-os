@@ -214,7 +214,18 @@ export async function GET(
       seenCatKeys.add(k);
       return true;
     });
-    const menuItems = evaluatedMenu.allEvaluatedItems;
+    const menuItems = evaluatedMenu.allEvaluatedItems.map(
+      ({
+        purchase_price: _purchasePrice,
+        opening_qty: _openingQty,
+        min_stock_level: _minStockLevel,
+        supplier_id: _supplierId,
+        batch_number: _batchNumber,
+        expiry_date: _expiryDate,
+        date_received: _dateReceived,
+        ...publicItem
+      }) => publicItem
+    );
 
     return NextResponse.json(
       {

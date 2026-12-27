@@ -22,7 +22,7 @@ export default async function HomePage() {
       <header className="sticky top-0 z-30 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/85 backdrop-blur-md">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
           <Link href="/" className="flex items-center gap-2.5 min-w-0">
-            <BrandLogo variant="compact" size="md" priority subtitle="by GNV Worldwide" />
+            <BrandLogo variant="compact" size="md" priority subtitle="GNV Hospitality OS • GNV Worldwide" />
           </Link>
 
           <nav className="flex items-center gap-2 sm:gap-3 text-xs sm:text-sm">

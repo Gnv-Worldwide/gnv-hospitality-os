@@ -1410,7 +1410,7 @@ function PublicBusinessContent() {
         {showPoweredBy && (
           <div className="inline-flex items-center gap-2 text-[11px] opacity-85">
             <BrandLogo variant="icon" size="xs" />
-            <span>Powered by HOSPITALITY OS</span>
+            <span>Powered by GNV Hospitality OS • © {Math.max(2027, new Date().getFullYear())} GNV Worldwide. All Rights Reserved.</span>
           </div>
         )}
       </footer>

@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Award, Building2, Upload } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
+import { AuthCopyrightFooter } from '@/components/ui/AuthCopyrightFooter';
 import { PasswordInput } from '@/components/ui/PasswordInput';
 import { OFFICIAL_HOSPITALITY_CONTACT } from '@/lib/config/brand-contact';
 import { formatMoney } from '@/lib/utils/format';
@@ -487,6 +488,7 @@ export default function RegisterBusinessPage() {
               <Link href="/terms" className="text-sky-400 hover:underline">Terms of Service</Link> and{' '}
               <Link href="/privacy" className="text-sky-400 hover:underline">Privacy Policy</Link>.
             </div>
+            <AuthCopyrightFooter compact />
           </div>
         </form>
       </div>

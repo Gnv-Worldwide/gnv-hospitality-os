@@ -1792,6 +1792,37 @@ const REQUIRED_FORCE_RLS_TABLES_024_TO_029: ReadonlyArray<{ migration: string; t
   { migration: '029', table: 'support_tickets' },
   { migration: '029', table: 'support_ticket_messages' },
   { migration: '029', table: 'business_email_contacts' },
+  { migration: '030', table: 'businesses' },
+  { migration: '030', table: 'customers' },
+  { migration: '030', table: 'orders' },
+  { migration: '030', table: 'deliveries' },
+  { migration: '030', table: 'riders' },
+  { migration: '030', table: 'notifications' },
+  { migration: '030', table: 'licences' },
+  { migration: '030', table: 'subscription_invoices' },
+  { migration: '030', table: 'subscription_payments' },
+  { migration: '030', table: 'payment_webhook_events' },
+  { migration: '030', table: 'branches' },
+  { migration: '030', table: 'departments' },
+  { migration: '030', table: 'products' },
+  { migration: '030', table: 'rooms' },
+  { migration: '030', table: 'room_categories' },
+  { migration: '030', table: 'reservations' },
+  { migration: '030', table: 'customer_folios' },
+  { migration: '030', table: 'folio_charges' },
+  { migration: '030', table: 'payments' },
+  { migration: '030', table: 'department_orders' },
+  { migration: '030', table: 'order_items' },
+  { migration: '030', table: 'order_eta_history' },
+  { migration: '030', table: 'guest_registrations' },
+  { migration: '030', table: 'virtual_payment_accounts' },
+  { migration: '030', table: 'customer_notification_logs' },
+  { migration: '030', table: 'rider_assignments' },
+  { migration: '030', table: 'rider_cash_ledger' },
+  { migration: '030', table: 'delivery_issues' },
+  { migration: '030', table: 'delivery_location_updates' },
+  { migration: '030', table: 'bank_transfer_submissions' },
+  { migration: '030', table: 'business_payment_methods' },
 ];
 
 const REQUIRED_POLICIES_025_TO_029: ReadonlyArray<{ migration: string; table: string; policy: string }> = [
@@ -1819,7 +1850,98 @@ const REQUIRED_POLICIES_025_TO_029: ReadonlyArray<{ migration: string; table: st
   { migration: '029', table: 'support_ticket_messages', policy: 'tenant_isolation_support_ticket_messages' },
   { migration: '029', table: 'support_ticket_attachments', policy: 'tenant_or_platform_support_ticket_attachments' },
   { migration: '029', table: 'support_ticket_events', policy: 'tenant_or_platform_support_ticket_events' },
+  { migration: '030', table: 'riders', policy: 'rider_self_select' },
+  { migration: '030', table: 'riders', policy: 'customer_assigned_riders_select' },
+  { migration: '030', table: 'branches', policy: 'tenant_isolation_branches' },
+  { migration: '030', table: 'orders', policy: 'tenant_isolation_orders' },
+  { migration: '030', table: 'deliveries', policy: 'tenant_isolation_deliveries' },
+  { migration: '030', table: 'licences', policy: 'tenant_isolation_licences' },
+  { migration: '030', table: 'notifications', policy: 'tenant_isolation_notifications' },
+  { migration: '030', table: 'payment_webhook_events', policy: 'tenant_isolation_payment_webhook_events' },
+  { migration: '031', table: 'business_profiles', policy: 'hos_app_pool_read_active_business_profiles' },
+  { migration: '031', table: 'business_profiles', policy: 'tenant_isolation_business_profiles' },
+  { migration: '031', table: 'business_profiles', policy: 'customer_read_business_profiles' },
+  { migration: '031', table: 'customers', policy: 'tenant_isolation_customers_select' },
+  { migration: '031', table: 'customers', policy: 'tenant_isolation_customers_insert' },
+  { migration: '031', table: 'customers', policy: 'tenant_isolation_customers_update' },
+  { migration: '031', table: 'customers', policy: 'tenant_isolation_customers_delete' },
+  { migration: '031', table: 'customers', policy: 'customer_self_customers_select' },
+  { migration: '031', table: 'customers', policy: 'customer_self_customers_update' },
+  { migration: '031', table: 'notifications', policy: 'recipient_read_own_notifications' },
+  { migration: '031', table: 'notifications', policy: 'recipient_update_own_notifications' },
+  { migration: '031', table: 'product_categories', policy: 'tenant_isolation_product_categories' },
+  { migration: '031', table: 'product_categories', policy: 'customer_read_product_categories' },
+  { migration: '031', table: 'customer_reviews', policy: 'tenant_isolation_customer_reviews' },
+  { migration: '031', table: 'employees', policy: 'tenant_isolation_employees' },
+  { migration: '031', table: 'shifts', policy: 'tenant_isolation_shifts' },
+  { migration: '031', table: 'tables', policy: 'tenant_isolation_tables' },
+  { migration: '031', table: 'payment_provider_configs', policy: 'tenant_isolation_payment_provider_configs' },
+  { migration: '031', table: 'business_bank_accounts', policy: 'tenant_isolation_business_bank_accounts' },
+  { migration: '031', table: 'payroll_runs', policy: 'tenant_isolation_payroll_runs' },
+  { migration: '031', table: 'payroll_items', policy: 'tenant_isolation_payroll_items' },
+  { migration: '031', table: 'password_reset_tokens', policy: 'platform_admin_only_password_reset_tokens' },
+  { migration: '031', table: 'platform_settings', policy: 'platform_admin_only_platform_settings' },
+  { migration: '031', table: 'platform_settings', policy: 'tenant_read_public_platform_settings' },
+  { migration: '031', table: 'email_campaigns', policy: 'platform_admin_only_email_campaigns' },
+  { migration: '031', table: 'email_templates', policy: 'platform_admin_only_email_templates' },
+  { migration: '031', table: 'email_webhook_events', policy: 'platform_admin_only_email_webhook_events' },
+  { migration: '031', table: 'subscription_plans', policy: 'subscription_plans_rls_enforced_read' },
+  { migration: '031', table: 'subscription_plans', policy: 'subscription_plans_platform_admin_write' },
+  { migration: '031', table: 'promotional_offers', policy: 'promotional_offers_rls_enforced_read' },
+  { migration: '031', table: 'promotional_offers', policy: 'promotional_offers_platform_admin_write' },
 ];
+
+const FORBIDDEN_LEGACY_POLICIES_030: ReadonlyArray<{ table: string; policy: string }> = [
+  { table: 'businesses', policy: 'app_server_access_businesses' },
+  { table: 'sessions', policy: 'tenant_isolation_sessions' },
+  { table: 'users', policy: 'app_server_access_users' },
+  { table: 'email_otp_codes', policy: 'app_server_access_email_otp_codes' },
+  { table: 'riders', policy: 'customer_read_riders' },
+  { table: 'bank_transfer_submissions', policy: 'tenant_isolation_bank_transfers' },
+  { table: 'business_payment_methods', policy: 'tenant_isolation_payment_methods' },
+  { table: 'customers', policy: 'tenant_isolation_customers' },
+  { table: 'customers', policy: 'customer_self_customers' },
+  { table: 'notifications', policy: 'customer_self_notifications' },
+  { table: 'auth_rate_limit_buckets', policy: 'auth_rate_limit_service_access' },
+  { table: 'password_reset_tokens', policy: 'app_server_access_password_reset_tokens' },
+  { table: 'platform_settings', policy: 'app_server_access_platform_settings' },
+  { table: 'email_campaigns', policy: 'app_server_access_email_campaigns' },
+  { table: 'email_templates', policy: 'app_server_access_email_templates' },
+  { table: 'email_webhook_events', policy: 'app_server_access_email_webhook_events' },
+  { table: 'subscription_plans', policy: 'app_server_access_subscription_plans' },
+  { table: 'promotional_offers', policy: 'app_server_access_promotional_offers' },
+  { table: 'external_delivery_providers', policy: 'app_server_access_external_delivery_providers' },
+  { table: 'global_food_catalogue', policy: 'app_server_access_global_food_catalogue' },
+  { table: 'knowledge_base_articles', policy: 'app_server_access_knowledge_base_articles' },
+  { table: 'platform_announcements', policy: 'app_server_access_platform_announcements' },
+];
+
+const ALLOWED_UNRESTRICTED_TRUE_POLICIES = new Set<string>([
+  'auth_rate_limit_buckets.auth_rate_limit_hos_app_pool',
+  'global_food_catalogue.hos_app_pool_read_global_food_catalogue',
+  'support_sla_policies.sla_policies_read_all',
+]);
+
+const ALLOWED_HOS_APP_POOL_TABLE_SELECT = new Set<string>([
+  'auth_rate_limit_buckets',
+  'branches',
+  'business_profiles',
+  'businesses',
+  'departments',
+  'external_delivery_providers',
+  'global_food_catalogue',
+  'knowledge_base_articles',
+  'platform_announcements',
+  'product_categories',
+  'products',
+  'promotional_offers',
+  'room_categories',
+  'rooms',
+  'subscription_plans',
+]);
+
+const UNSAFE_NULL_BUSINESS_FALLBACK_RE =
+  /(?:current_setting\s*\(\s*'app\.current_business_id'(?:\s*::\s*text)?\s*,\s*true\s*\)|nullif\s*\(\s*(?:\(\s*)?current_setting\s*\(\s*'app\.current_business_id'(?:\s*::\s*text)?\s*,\s*true\s*\)(?:\s*\))?(?:\s*::\s*text)?\s*,\s*''(?:\s*::\s*text)?\s*\))\s*is\s+null/i;
 
 export async function verifyProductionSchema020To029(
   queryable: PgQueryable
@@ -1841,7 +1963,13 @@ export async function verifyProductionSchema020To029(
     `SELECT
        p.proname::text AS function_name,
        pg_catalog.oidvectortypes(p.proargtypes) AS arg_types,
+       pg_catalog.pg_get_function_result(p.oid) AS result_types,
        p.prosecdef AS is_secdef,
+       COALESCE(pg_catalog.array_to_string(p.proconfig, ','), '') AS fn_config,
+       COALESCE(pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE'), FALSE) AS public_exec,
+       CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'anon') THEN COALESCE(pg_catalog.has_function_privilege('anon', p.oid, 'EXECUTE'), FALSE) ELSE FALSE END AS anon_exec,
+       CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'authenticated') THEN COALESCE(pg_catalog.has_function_privilege('authenticated', p.oid, 'EXECUTE'), FALSE) ELSE FALSE END AS auth_exec,
+       CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'service_role') THEN COALESCE(pg_catalog.has_function_privilege('service_role', p.oid, 'EXECUTE'), FALSE) ELSE FALSE END AS service_exec,
        CASE
          WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'hos_app_pool')
          THEN COALESCE(pg_catalog.has_function_privilege('hos_app_pool', p.oid, 'EXECUTE'), FALSE)
@@ -1857,9 +1985,33 @@ export async function verifyProductionSchema020To029(
      WHERE n.nspname = 'public'`
   );
   const polRes = await queryable.query(
-    `SELECT tablename::text AS table_name, policyname::text AS policy_name
+    `SELECT tablename::text AS table_name, policyname::text AS policy_name,
+            roles::text[] AS roles_arr,
+            COALESCE(qual::text, '') AS qual, COALESCE(with_check::text, '') AS with_check
      FROM pg_catalog.pg_policies
      WHERE schemaname = 'public'`
+  );
+  const grantRes = await queryable.query(
+    `SELECT table_name::text AS table_name, grantee::text AS grantee, privilege_type::text AS privilege_type
+     FROM information_schema.role_table_grants
+     WHERE table_schema = 'public'
+       AND grantee IN ('PUBLIC', 'anon', 'authenticated', 'service_role', 'hos_app_pool')`
+  );
+  const colPrivRes = await queryable.query(
+    `SELECT
+       CASE
+         WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'hos_app_pool')
+              AND pg_catalog.to_regclass('public.products') IS NOT NULL
+         THEN COALESCE(pg_catalog.has_column_privilege('hos_app_pool', 'public.products', 'purchase_price', 'SELECT'), FALSE)
+         ELSE FALSE
+       END AS pool_products_purchase_price_select`
+  );
+  const trigRes = await queryable.query(
+    `SELECT tg.tgname::text AS trigger_name, c.relname::text AS table_name
+     FROM pg_catalog.pg_trigger tg
+     JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid
+     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'public' AND NOT tg.tgisinternal`
   );
   const roleRes = await queryable.query(
     `SELECT
@@ -1894,18 +2046,49 @@ export async function verifyProductionSchema020To029(
 
   const fnMap = new Map<
     string,
-    { isSecDef: boolean; hosAppPoolExec: boolean; rlsRoleExec: boolean }
+    {
+      isSecDef: boolean;
+      hosAppPoolExec: boolean;
+      rlsRoleExec: boolean;
+      resultTypes: string;
+      fnConfig: string;
+      broadExecRoles: string[];
+    }
   >();
   for (const r of fnRes.rows) {
     const sig = `${String(r.function_name)}(${String(r.arg_types || '')})`;
+    const broadExecRoles: string[] = [];
+    if (r.public_exec) broadExecRoles.push('PUBLIC');
+    if (r.anon_exec) broadExecRoles.push('anon');
+    if (r.auth_exec) broadExecRoles.push('authenticated');
+    if (r.service_exec) broadExecRoles.push('service_role');
     fnMap.set(sig, {
       isSecDef: Boolean(r.is_secdef),
       hosAppPoolExec: Boolean(r.hos_app_pool_exec),
       rlsRoleExec: Boolean(r.rls_role_exec),
+      resultTypes: String(r.result_types || ''),
+      fnConfig: String(r.fn_config || ''),
+      broadExecRoles,
     });
   }
 
   const polSet = new Set<string>(polRes.rows.map((r) => `${String(r.table_name)}.${String(r.policy_name)}`));
+  const polExprs = polRes.rows.map((r) => {
+    const rawRoles = r.roles_arr;
+    const rolesArr = Array.isArray(rawRoles)
+      ? rawRoles.map((x) => String(x))
+      : typeof rawRoles === 'string'
+        ? rawRoles.replace(/^\{|\}$/g, '').split(',').filter(Boolean)
+        : [];
+    return {
+      tableName: String(r.table_name),
+      policyName: String(r.policy_name),
+      rolesArr,
+      qual: String(r.qual || ''),
+      withCheck: String(r.with_check || ''),
+    };
+  });
+  const trigSet = new Set<string>(trigRes.rows.map((r) => `${String(r.table_name)}.${String(r.trigger_name)}`));
 
   const roleMap = new Map<
     string,
@@ -1983,6 +2166,33 @@ export async function verifyProductionSchema020To029(
     }
   }
 
+  // Dynamic database-wide check across 100% of public tables (no blind spots)
+  for (const [tableName, meta] of tableMap.entries()) {
+    if (!meta.rlsEnabled) {
+      failedChecks.push(`rls_enabled:031:${tableName}`);
+      reasons.push(`Public table public.${tableName} is missing ENABLE ROW LEVEL SECURITY (Migration 031).`);
+    }
+    if (!meta.forceRls) {
+      failedChecks.push(`force_rls:031:${tableName}`);
+      reasons.push(`Public table public.${tableName} is missing FORCE ROW LEVEL SECURITY (Migration 031).`);
+    }
+  }
+
+  // Dynamic database-wide SECURITY DEFINER hardening check
+  for (const [sig, fnMeta] of fnMap.entries()) {
+    if (!fnMeta.isSecDef) continue;
+    if (!fnMeta.fnConfig.toLowerCase().includes('search_path=')) {
+      failedChecks.push(`secdef_search_path:031:${sig}`);
+      reasons.push(`SECURITY DEFINER function public.${sig} lacks fixed search_path configuration (Migration 031).`);
+    }
+    if (fnMeta.broadExecRoles.length > 0) {
+      failedChecks.push(`secdef_broad_exec:031:${sig}`);
+      reasons.push(
+        `SECURITY DEFINER function public.${sig} grants EXECUTE to ${fnMeta.broadExecRoles.join(', ')} (Migration 031).`
+      );
+    }
+  }
+
   for (const reqPol of REQUIRED_POLICIES_025_TO_029) {
     if (!polSet.has(`${reqPol.table}.${reqPol.policy}`)) {
       failedChecks.push(`policy:${reqPol.migration}:${reqPol.table}.${reqPol.policy}`);
@@ -1990,6 +2200,77 @@ export async function verifyProductionSchema020To029(
         `Missing required security policy ${reqPol.policy} on public.${reqPol.table} (Migration ${reqPol.migration}).`
       );
     }
+  }
+
+  for (const forbid of FORBIDDEN_LEGACY_POLICIES_030) {
+    if (polSet.has(`${forbid.table}.${forbid.policy}`)) {
+      failedChecks.push(`legacy_policy:030:${forbid.table}.${forbid.policy}`);
+      reasons.push(
+        `Forbidden permissive legacy policy ${forbid.policy} still exists on public.${forbid.table} (Migration 030/031).`
+      );
+    }
+  }
+
+  for (const p of polExprs) {
+    const key = `${p.tableName}.${p.policyName}`;
+    if (p.rolesArr.includes('public')) {
+      failedChecks.push(`public_role_policy:031:${key}`);
+      reasons.push(`Policy ${key} targets broad role PUBLIC instead of hospitality_rls_enforced/hos_app_pool (Migration 031).`);
+    }
+    if ((p.qual.trim() === 'true' || p.withCheck.trim() === 'true') && !ALLOWED_UNRESTRICTED_TRUE_POLICIES.has(key)) {
+      failedChecks.push(`unrestricted_policy:031:${key}`);
+      reasons.push(
+        `Unrestricted USING/WITH CHECK (true) policy ${key} detected on public.${p.tableName} (Migration 031).`
+      );
+    }
+    if (UNSAFE_NULL_BUSINESS_FALLBACK_RE.test(p.qual) || UNSAFE_NULL_BUSINESS_FALLBACK_RE.test(p.withCheck)) {
+      failedChecks.push(`null_fallback_policy:031:${key}`);
+      reasons.push(
+        `Unsafe app.current_business_id IS NULL fallback in policy ${key} on public.${p.tableName} (Migration 031).`
+      );
+    }
+  }
+
+  // Dynamic role_table_grants & column grant audit
+  for (const g of grantRes.rows) {
+    const tbl = String(g.table_name);
+    const grantee = String(g.grantee);
+    const priv = String(g.privilege_type).toUpperCase();
+    if (['PUBLIC', 'anon', 'authenticated', 'service_role'].includes(grantee)) {
+      failedChecks.push(`unexpected_table_grant:031:${tbl}.${grantee}.${priv}`);
+      reasons.push(`Unexpected ${priv} privilege granted to ${grantee} on public.${tbl} (Migration 031).`);
+    } else if (grantee === 'hos_app_pool') {
+      const allowedPoolPriv =
+        tbl === 'auth_rate_limit_buckets'
+          ? ['SELECT', 'INSERT', 'UPDATE', 'DELETE'].includes(priv)
+          : ALLOWED_HOS_APP_POOL_TABLE_SELECT.has(tbl) && priv === 'SELECT';
+      if (!allowedPoolPriv) {
+        failedChecks.push(`unexpected_pool_grant:031:${tbl}.${priv}`);
+        reasons.push(`Unexpected ${priv} grant on public.${tbl} to hos_app_pool (Migration 031).`);
+      }
+    }
+  }
+
+  if (colPrivRes.rows[0]?.pool_products_purchase_price_select) {
+    failedChecks.push('pool_col_grant:031:products.purchase_price');
+    reasons.push('Role hos_app_pool must not hold SELECT privilege on public.products.purchase_price (Migration 031).');
+  }
+
+  if (tableMap.has('notifications') && !trigSet.has('notifications.trg_notifications_recipient_fields_guard')) {
+    failedChecks.push('trigger:031:notifications.trg_notifications_recipient_fields_guard');
+    reasons.push('Missing notification recipient field-guard trigger trg_notifications_recipient_fields_guard (Migration 031).');
+  }
+
+  const loginLookupFn = fnMap.get('auth_lookup_login_user_by_email(text)');
+  if (
+    loginLookupFn &&
+    (!loginLookupFn.resultTypes.includes('platform_account_status') ||
+      !loginLookupFn.resultTypes.includes('platform_employment_status'))
+  ) {
+    failedChecks.push('function_signature:030:auth_lookup_login_user_by_email');
+    reasons.push(
+      'Function public.auth_lookup_login_user_by_email must return platform_account_status and platform_employment_status (Migration 030).'
+    );
   }
 
   const rlsRole = roleMap.get('hospitality_rls_enforced');
@@ -2023,11 +2304,11 @@ export async function verifyProductionSchema020To029(
     reasons,
     failedChecks,
     checkedSummary: {
-      tablesChecked: REQUIRED_TABLES_020_TO_029.length,
+      tablesChecked: tableMap.size,
       columnsChecked: REQUIRED_COLUMNS_020_TO_029.length,
-      functionsChecked: REQUIRED_FUNCTIONS_020_TO_029.length,
-      forceRlsChecked: REQUIRED_FORCE_RLS_TABLES_024_TO_029.length,
-      policiesChecked: REQUIRED_POLICIES_025_TO_029.length,
+      functionsChecked: fnMap.size,
+      forceRlsChecked: tableMap.size,
+      policiesChecked: polExprs.length,
       rolesChecked: 2,
     },
   };

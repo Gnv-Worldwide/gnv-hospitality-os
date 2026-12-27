@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { KeyRound, LogOut, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
+import { AuthCopyrightFooter } from '@/components/ui/AuthCopyrightFooter';
 import { PasswordInput } from '@/components/ui/PasswordInput';
 import { checkClientAuthMe } from '@/lib/auth/client-session';
 import { recordFreshLoginActivity } from '@/lib/auth/inactivity-session';
@@ -212,6 +213,7 @@ export default function ChangePasswordPage() {
             <LogOut className="w-3.5 h-3.5" /> Sign Out
           </button>
         </div>
+        <AuthCopyrightFooter />
       </div>
     </div>
   );

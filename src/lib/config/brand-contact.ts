@@ -4,8 +4,9 @@
  */
 export const OFFICIAL_HOSPITALITY_CONTACT = {
   brandName: 'HOSPITALITY OS',
+  platformName: 'GNV Hospitality OS',
   parentCompany: 'GNV Worldwide',
-  officialWebsite: 'https://hospitalityos.ng',
+  officialWebsite: 'https://www.hospitalityos.ng',
   generalEmail: 'info@hospitalityos.ng',
   supportEmail: 'support@hospitalityos.ng',
   adminEmail: 'admin@hospitalityos.ng',
@@ -15,6 +16,23 @@ export const OFFICIAL_HOSPITALITY_CONTACT = {
   whatsappHref: 'https://wa.me/2349100788490',
   telHref: 'tel:+2349100788490',
 } as const;
+
+export const PLATFORM_LAUNCH_YEAR = 2027;
+
+/**
+ * Returns the active public copyright year (2027 minimum for the 1 January 2027 launch,
+ * advancing automatically in subsequent calendar years).
+ */
+export function getPlatformCopyrightYear(date: Date = new Date()): number {
+  return Math.max(PLATFORM_LAUNCH_YEAR, date.getFullYear());
+}
+
+/**
+ * Returns the standard platform copyright line for footers, portals, auth flows, and emails.
+ */
+export function getPlatformCopyrightText(date: Date = new Date()): string {
+  return `© ${getPlatformCopyrightYear(date)} ${OFFICIAL_HOSPITALITY_CONTACT.parentCompany}. All Rights Reserved.`;
+}
 
 export function getBrandContactConfig() {
   const generalEmail = process.env.EMAIL_GENERAL?.trim() || OFFICIAL_HOSPITALITY_CONTACT.generalEmail;
@@ -31,6 +49,7 @@ export function getBrandContactConfig() {
 
   return {
     brandName: OFFICIAL_HOSPITALITY_CONTACT.brandName,
+    platformName: OFFICIAL_HOSPITALITY_CONTACT.platformName,
     parentCompany: OFFICIAL_HOSPITALITY_CONTACT.parentCompany,
     websiteUrl,
     generalEmail,

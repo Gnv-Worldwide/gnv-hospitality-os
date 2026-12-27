@@ -29,6 +29,8 @@ export interface LoginUserLookupRow {
   business_status: string | null;
   disable_staff_login: number;
   full_lockdown: number;
+  platform_account_status: string | null;
+  platform_employment_status: string | null;
 }
 
 export interface OtpUserLookupRow {
@@ -89,7 +91,8 @@ export async function lookupLoginUserByEmailRpc(
               e.id AS employee_id, e.role AS emp_role, e.status AS emp_status,
               c.id AS customer_id,
               rd.id AS rider_id, rd.rider_type, rd.business_id AS rider_business_id, rd.branch_id AS rider_branch_id, rd.account_status AS rider_status,
-              b.status AS business_status, COALESCE(br.disable_staff_login, 0) AS disable_staff_login, COALESCE(br.full_lockdown, 0) AS full_lockdown
+              b.status AS business_status, COALESCE(br.disable_staff_login, 0) AS disable_staff_login, COALESCE(br.full_lockdown, 0) AS full_lockdown,
+              psp.account_status AS platform_account_status, psp.employment_status AS platform_employment_status
        FROM users u
        LEFT JOIN employees e ON e.user_id = u.id
        LEFT JOIN departments d ON d.id = e.department_id
@@ -97,6 +100,7 @@ export async function lookupLoginUserByEmailRpc(
        LEFT JOIN riders rd ON rd.user_id = u.id
        LEFT JOIN businesses b ON b.id = COALESCE(e.business_id, rd.business_id)
        LEFT JOIN business_restrictions br ON br.business_id = b.id
+       LEFT JOIN platform_staff_profiles psp ON psp.user_id = u.id
        WHERE LOWER(u.email) = ? LIMIT 1`
     )
     .get(norm)) as LoginUserLookupRow | undefined;

@@ -7,7 +7,7 @@ import { PwaRegistrar } from '@/components/ui/PwaRegistrar';
 import { BRAND_ASSETS } from '@/lib/brand/assets';
 
 export const metadata: Metadata = {
-  title: 'HOSPITALITY OS — Multi-Tenant Hotel, Restaurant, Bar, Lounge & Club Platform',
+  title: 'GNV Hospitality OS — Multi-Tenant Hotel, Restaurant, Bar, Lounge & Club Platform',
   description:
     'Commercial-grade hospitality operations, automated department routing, loss prevention, inventory control, and offline-capable POS.',
   manifest: '/manifest.webmanifest',

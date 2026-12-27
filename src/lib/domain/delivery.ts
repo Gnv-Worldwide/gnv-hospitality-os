@@ -1549,6 +1549,12 @@ export async function respondToRiderAssignment(
            WHERE id = ?`
         )
         .run(now, delivery.id);
+      await notifyManagement(tx, delivery.business_id, {
+        category: 'delivery',
+        title: `Rider Declined ${delivery.delivery_ref}`,
+        message: `Reason: ${(params.reason || '').trim()}. Delivery returned to dispatch queue.`,
+        linkUrl: '/manager',
+      });
     }
   });
 
@@ -1559,14 +1565,7 @@ export async function respondToRiderAssignment(
       .run(now, params.riderId);
   }
 
-  if (params.decision === 'decline') {
-    await notifyManagement(db, delivery.business_id, {
-      category: 'delivery',
-      title: `Rider Declined ${delivery.delivery_ref}`,
-      message: `Reason: ${(params.reason || '').trim()}. Delivery returned to dispatch queue.`,
-      linkUrl: '/manager',
-    });
-  } else {
+  if (params.decision !== 'decline') {
     emitBusinessEvent({
       type: 'delivery_update',
       businessId: delivery.business_id,
@@ -1751,6 +1750,17 @@ export async function updateDeliveryMilestone(
         );
     }
 
+    await recordAuditLog(tx, {
+      businessId: delivery.business_id,
+      branchId: delivery.branch_id,
+      actorUserId: params.actorUserId,
+      actorName: params.actorName,
+      action: `delivery_${params.newStatus}`,
+      entityType: 'delivery',
+      entityId: delivery.id,
+      previousValue: { status: delivery.status },
+      newValue: { status: params.newStatus, trackingEnabled, cashCollected: params.cashCollected },
+    });
   });
 
   // Update rider trip stats & availability outside tenant-locked transaction so external_pool riders succeed under Supabase RLS
@@ -1775,18 +1785,6 @@ export async function updateDeliveryMilestone(
         .run(now, delivery.rider_id);
     }
   }
-
-  await recordAuditLog(db, {
-    businessId: delivery.business_id,
-    branchId: delivery.branch_id,
-    actorUserId: params.actorUserId,
-    actorName: params.actorName,
-    action: `delivery_${params.newStatus}`,
-    entityType: 'delivery',
-    entityId: delivery.id,
-    previousValue: { status: delivery.status },
-    newValue: { status: params.newStatus, trackingEnabled, cashCollected: params.cashCollected },
-  });
 
   emitBusinessEvent({
     type: 'delivery_update',
@@ -2125,32 +2123,39 @@ export async function reportDeliveryIssue(
 
   const issueId = newId('diss');
   const now = nowIso();
-  await db
-    .prepare(
-      `INSERT INTO delivery_issues (
-         id, delivery_id, order_id, business_id, reported_by_user_id, reported_by_role,
-         issue_type, severity, description, status, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)`
-    )
-    .run(
-      issueId,
-      delivery.id,
-      delivery.order_id,
-      delivery.business_id,
-      params.reportedByUserId,
-      params.reportedByRole,
-      params.issueType,
-      params.severity || 'medium',
-      params.description.trim(),
-      now
-    );
+  const writeIssueInTenantTx = async (tx: DbClient) => {
+    await tx
+      .prepare(
+        `INSERT INTO delivery_issues (
+           id, delivery_id, order_id, business_id, reported_by_user_id, reported_by_role,
+           issue_type, severity, description, status, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)`
+      )
+      .run(
+        issueId,
+        delivery.id,
+        delivery.order_id,
+        delivery.business_id,
+        params.reportedByUserId,
+        params.reportedByRole,
+        params.issueType,
+        params.severity || 'medium',
+        params.description.trim(),
+        now
+      );
 
-  await notifyManagement(db, delivery.business_id, {
-    category: 'delivery',
-    title: `Delivery Issue Reported (${delivery.delivery_ref})`,
-    message: `${params.issueType.replace(/_/g, ' ')}: ${params.description.trim()}`,
-    linkUrl: '/manager',
-  });
+    await notifyManagement(tx, delivery.business_id, {
+      category: 'delivery',
+      title: `Delivery Issue Reported (${delivery.delivery_ref})`,
+      message: `${params.issueType.replace(/_/g, ' ')}: ${params.description.trim()}`,
+      linkUrl: '/manager',
+    });
+  };
+  if (db.dialect === 'postgres' && db.rlsContext !== 'tenant') {
+    await withTenantTransaction(delivery.business_id, writeIssueInTenantTx);
+  } else {
+    await writeIssueInTenantTx(db);
+  }
 
   emitBusinessEvent({
     type: 'delivery_update',

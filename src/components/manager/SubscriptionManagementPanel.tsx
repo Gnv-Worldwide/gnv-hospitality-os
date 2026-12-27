@@ -380,7 +380,7 @@ export function SubscriptionManagementPanel({
                 Hospitality Property Onboarding Checklist ({onboarding.completedCount}/{onboarding.totalCount})
               </h2>
               <p className="text-xs text-[var(--text-secondary)]">
-                Complete these 8 setup steps to take your property live on GNV Hospitality Management.
+                Complete these 8 setup steps to take your property live on GNV Hospitality OS.
               </p>
             </div>
             <div className="flex items-center gap-2">

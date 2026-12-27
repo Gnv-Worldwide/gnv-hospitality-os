@@ -562,7 +562,7 @@ export async function adminPerformBusinessAction(
         subscriptionId: subId,
         milestone: 'suspended',
         title: `GNV Subscription Suspended`,
-        message: `Your GNV Hospitality Management subscription has been suspended: ${reason}. Please contact GNV Support.`,
+        message: `Your GNV Hospitality OS subscription has been suspended: ${reason}. Please contact GNV Support.`,
         deferExternalDispatch: true,
       });
     } else if (params.action === 'cancel') {
@@ -622,7 +622,7 @@ export async function adminPerformBusinessAction(
         subscriptionId: subId,
         milestone: 'reactivated',
         title: `GNV Subscription Active`,
-        message: `Your GNV Hospitality Management subscription and licence are active until ${newExpiresAt.slice(0, 10)}. Note: ${reason}`,
+        message: `Your GNV Hospitality OS subscription and licence are active until ${newExpiresAt.slice(0, 10)}. Note: ${reason}`,
         deferExternalDispatch: true,
       });
     } else if (params.action === 'extend') {

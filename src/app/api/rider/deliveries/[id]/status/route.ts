@@ -32,6 +32,23 @@ export async function POST(
     }
 
     const db = await getDb();
+    if (!session.businessId && db.dialect === 'postgres') {
+      const preDeliv = (await withRiderTransaction(session.userId, session.riderId, (rTx) =>
+        rTx.prepare(`SELECT business_id, rider_id, status FROM deliveries WHERE id = ?`).get(id)
+      )) as { business_id: string; rider_id: string | null; status: string } | undefined;
+      if (!preDeliv) {
+        return NextResponse.json({ error: 'Delivery not found' }, { status: 404 });
+      }
+      if (preDeliv.rider_id !== session.riderId) {
+        return NextResponse.json({ error: 'Forbidden: delivery not assigned to this rider' }, { status: 403 });
+      }
+      if (['awaiting_prep', 'awaiting_rider', 'rider_assigned'].includes(preDeliv.status)) {
+        await withTenantTransaction(preDeliv.business_id, (bizTx) =>
+          assertSubscriptionAccess(bizTx, preDeliv.business_id)
+        );
+      }
+    }
+
     const runStatus = async (exec: Awaited<ReturnType<typeof getDb>>) => {
       const deliv = (await exec
         .prepare(`SELECT business_id, rider_id, status FROM deliveries WHERE id = ?`)
@@ -42,7 +59,10 @@ export async function POST(
       if (deliv.rider_id !== session.riderId) {
         return { error: 'Forbidden: delivery not assigned to this rider', status: 403 as const };
       }
-      if (session.riderType === 'business_owned' || ['awaiting_prep', 'awaiting_rider', 'rider_assigned'].includes(deliv.status)) {
+      if (
+        (session.businessId || db.dialect !== 'postgres') &&
+        (session.riderType === 'business_owned' || ['awaiting_prep', 'awaiting_rider', 'rider_assigned'].includes(deliv.status))
+      ) {
         await assertSubscriptionAccess(exec, deliv.business_id);
       }
 

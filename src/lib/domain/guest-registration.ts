@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type { DbClient } from '@/lib/db/client';
-import { newId, nowIso } from '@/lib/db/client';
+import { newId, nowIso, withCustomerTransaction } from '@/lib/db/client';
 import {
   createSignedResourceSignature,
   decryptBytes,
@@ -659,14 +659,21 @@ export async function saveGuestRegistrationForReservation(
 ): Promise<{ registrationId: string; customerId: string; hasIdOnFile: boolean }> {
   const g = params.guest;
   let customerId = params.customerId || null;
+  let matchedCustomerRow:
+    | { id: string; phone_normalized?: string; business_id?: string | null; user_id?: string | null }
+    | undefined;
 
   if (customerId) {
     const passedRow = (await db
-      .prepare(`SELECT phone_normalized FROM customers WHERE id = ?`)
-      .get(customerId)) as { phone_normalized?: string } | undefined;
+      .prepare(`SELECT id, phone_normalized, business_id, user_id FROM customers WHERE id = ?`)
+      .get(customerId)) as
+      | { id: string; phone_normalized?: string; business_id?: string | null; user_id?: string | null }
+      | undefined;
     const passedPhone = normalizePhone(passedRow?.phone_normalized || '');
     if (passedPhone && passedPhone !== g.phoneNormalized) {
       customerId = null;
+    } else if (passedRow) {
+      matchedCustomerRow = passedRow;
     }
   }
 
@@ -674,55 +681,130 @@ export async function saveGuestRegistrationForReservation(
     const existing = await findExistingCustomerByPhoneForBusiness(db, params.businessId, g.phoneNormalized);
     if (existing) {
       customerId = String(existing.id);
+      matchedCustomerRow = {
+        id: customerId,
+        phone_normalized: existing.phone_normalized ? String(existing.phone_normalized) : undefined,
+        business_id: existing.business_id != null ? String(existing.business_id) : null,
+        user_id: existing.user_id != null ? String(existing.user_id) : null,
+      };
     }
   }
 
   const nowStr = nowIso();
   if (customerId) {
-    await db
-      .prepare(
-        `UPDATE customers SET
-           full_name = CASE WHEN ? != '' THEN ? ELSE full_name END,
-           phone = CASE WHEN ? != '' THEN ? ELSE phone END,
-           phone_normalized = CASE WHEN ? != '' THEN ? ELSE phone_normalized END,
-           email = CASE WHEN ? != '' THEN ? ELSE email END,
-           address = CASE WHEN ? != '' THEN ? ELSE address END,
-           city = CASE WHEN ? != '' THEN ? ELSE city END,
-           state_region = CASE WHEN ? != '' THEN ? ELSE state_region END,
-           country = CASE WHEN ? != '' THEN ? ELSE country END,
-           nationality = CASE WHEN ? != '' THEN ? ELSE nationality END,
-           date_of_birth = CASE WHEN ? != '' THEN ? ELSE date_of_birth END,
-           gender = CASE WHEN ? != '' THEN ? ELSE gender END,
-           privacy_consent_at = COALESCE(privacy_consent_at, ?),
-           updated_at = datetime('now')
-         WHERE id = ?`
-      )
-      .run(
-        g.fullName,
-        g.fullName,
-        g.phone,
-        g.phone,
-        g.phoneNormalized,
-        g.phoneNormalized,
-        g.email,
-        g.email,
-        g.address,
-        g.address,
-        g.city,
-        g.city,
-        g.stateRegion,
-        g.stateRegion,
-        g.country,
-        g.country,
-        g.nationality,
-        g.nationality,
-        g.dateOfBirth,
-        g.dateOfBirth,
-        g.gender,
-        g.gender,
-        g.privacyConsent ? nowStr : null,
-        customerId
+    const canUpdateInTenantScope =
+      db.dialect !== 'postgres' || matchedCustomerRow?.business_id === params.businessId;
+    const isSelfGlobalCustomerUpdate =
+      db.dialect === 'postgres' &&
+      matchedCustomerRow?.business_id == null &&
+      Boolean(matchedCustomerRow?.user_id) &&
+      Boolean(params.actorUserId) &&
+      matchedCustomerRow?.user_id === params.actorUserId;
+
+    const runCustomerProfileUpdate = async (exec: DbClient, requireBusinessMatch: boolean) => {
+      await exec
+        .prepare(
+          `UPDATE customers SET
+             full_name = CASE WHEN ? != '' THEN ? ELSE full_name END,
+             phone = CASE WHEN ? != '' THEN ? ELSE phone END,
+             phone_normalized = CASE WHEN ? != '' THEN ? ELSE phone_normalized END,
+             email = CASE WHEN ? != '' THEN ? ELSE email END,
+             address = CASE WHEN ? != '' THEN ? ELSE address END,
+             city = CASE WHEN ? != '' THEN ? ELSE city END,
+             state_region = CASE WHEN ? != '' THEN ? ELSE state_region END,
+             country = CASE WHEN ? != '' THEN ? ELSE country END,
+             nationality = CASE WHEN ? != '' THEN ? ELSE nationality END,
+             date_of_birth = CASE WHEN ? != '' THEN ? ELSE date_of_birth END,
+             gender = CASE WHEN ? != '' THEN ? ELSE gender END,
+             privacy_consent_at = COALESCE(privacy_consent_at, ?),
+             updated_at = datetime('now')
+           WHERE id = ?${requireBusinessMatch ? ' AND business_id = ?' : ' AND business_id IS NULL'}`
+        )
+        .run(
+          g.fullName,
+          g.fullName,
+          g.phone,
+          g.phone,
+          g.phoneNormalized,
+          g.phoneNormalized,
+          g.email,
+          g.email,
+          g.address,
+          g.address,
+          g.city,
+          g.city,
+          g.stateRegion,
+          g.stateRegion,
+          g.country,
+          g.country,
+          g.nationality,
+          g.nationality,
+          g.dateOfBirth,
+          g.dateOfBirth,
+          g.gender,
+          g.gender,
+          g.privacyConsent ? nowStr : null,
+          customerId,
+          ...(requireBusinessMatch ? [params.businessId] : [])
+        );
+    };
+
+    if (canUpdateInTenantScope) {
+      if (db.dialect === 'postgres') {
+        await runCustomerProfileUpdate(db, true);
+      } else {
+        await db
+          .prepare(
+            `UPDATE customers SET
+               full_name = CASE WHEN ? != '' THEN ? ELSE full_name END,
+               phone = CASE WHEN ? != '' THEN ? ELSE phone END,
+               phone_normalized = CASE WHEN ? != '' THEN ? ELSE phone_normalized END,
+               email = CASE WHEN ? != '' THEN ? ELSE email END,
+               address = CASE WHEN ? != '' THEN ? ELSE address END,
+               city = CASE WHEN ? != '' THEN ? ELSE city END,
+               state_region = CASE WHEN ? != '' THEN ? ELSE state_region END,
+               country = CASE WHEN ? != '' THEN ? ELSE country END,
+               nationality = CASE WHEN ? != '' THEN ? ELSE nationality END,
+               date_of_birth = CASE WHEN ? != '' THEN ? ELSE date_of_birth END,
+               gender = CASE WHEN ? != '' THEN ? ELSE gender END,
+               privacy_consent_at = COALESCE(privacy_consent_at, ?),
+               updated_at = datetime('now')
+             WHERE id = ?`
+          )
+          .run(
+            g.fullName,
+            g.fullName,
+            g.phone,
+            g.phone,
+            g.phoneNormalized,
+            g.phoneNormalized,
+            g.email,
+            g.email,
+            g.address,
+            g.address,
+            g.city,
+            g.city,
+            g.stateRegion,
+            g.stateRegion,
+            g.country,
+            g.country,
+            g.nationality,
+            g.nationality,
+            g.dateOfBirth,
+            g.dateOfBirth,
+            g.gender,
+            g.gender,
+            g.privacyConsent ? nowStr : null,
+            customerId
+          );
+      }
+    } else if (isSelfGlobalCustomerUpdate && matchedCustomerRow?.user_id) {
+      await withCustomerTransaction(String(matchedCustomerRow.user_id), customerId, (custTx) =>
+        runCustomerProfileUpdate(custTx, false)
       );
+    }
+    // Note: if a hotel staff member checks in an external/global registered customer,
+    // tenant-level guest details stay in guest_registrations without overwriting the global account.
   } else {
     customerId = newId('cus');
     await db

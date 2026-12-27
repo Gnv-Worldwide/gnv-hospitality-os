@@ -1,5 +1,5 @@
 import type { DbClient } from '@/lib/db/client';
-import { newId, nowIso, withTenantTransaction } from '@/lib/db/client';
+import { newId, nowIso, withPlatformAdminTransaction, withTenantTransaction } from '@/lib/db/client';
 import { createNotification } from '@/lib/domain/audit';
 import { getPublicBrandBaseUrl } from '@/lib/brand/assets';
 import { getBrandContactConfig } from '@/lib/config/brand-contact';
@@ -112,6 +112,46 @@ export interface DeferredSubscriptionNotice {
   message: string;
   targetEmail: string;
   targetPhone: string;
+  notifyPlatformAdmins?: boolean;
+  adminTitle?: string;
+  adminMessage?: string;
+}
+
+async function notifyPlatformAdminsOfSubscriptionEvent(
+  db: DbClient,
+  params: {
+    milestone: SubscriptionMilestone;
+    title: string;
+    message: string;
+    adminTitle?: string;
+    adminMessage?: string;
+  }
+): Promise<number> {
+  const runFanOut = async (adminExec: DbClient) => {
+    const admins = (await adminExec
+      .prepare(`SELECT id, platform_role FROM users WHERE portal_type = 'platform_admin' AND is_active = 1`)
+      .all()) as Array<{ id: string; platform_role: string }>;
+
+    let sentCount = 0;
+    for (const adm of admins) {
+      await createNotification(adminExec, {
+        businessId: null,
+        recipientUserId: adm.id,
+        recipientRole: adm.platform_role || 'super_admin',
+        category: `platform_${params.milestone}`,
+        title: params.adminTitle || params.title,
+        message: params.adminMessage || params.message,
+        linkUrl: '/super-admin',
+      });
+      sentCount += 1;
+    }
+    return sentCount;
+  };
+
+  if (db.dialect === 'postgres' && db.rlsContext !== 'platform') {
+    return withPlatformAdminTransaction('gnv_subscription_notice', runFanOut);
+  }
+  return runFanOut(db);
 }
 
 export async function persistDeferredSubscriptionNotificationLogs(
@@ -195,20 +235,22 @@ export async function persistDeferredSubscriptionNotificationLogs(
 }
 
 export async function deliverDeferredSubscriptionNotice(
-  _db: DbClient,
+  db: DbClient,
   notice: DeferredSubscriptionNotice,
   options?: { throwOnError?: boolean }
-): Promise<{ emailRecorded: boolean; whatsappRecorded: boolean }> {
+): Promise<{ emailRecorded: boolean; whatsappRecorded: boolean; platformAdminsNotified: number }> {
   const businessId = String(notice.businessId || '').trim();
   if (!businessId) {
     if (options?.throwOnError) {
       throw new DomainError('Business context is required to deliver deferred notification.', 400, 'TENANT_REQUIRED');
     }
-    return { emailRecorded: false, whatsappRecorded: false };
+    return { emailRecorded: false, whatsappRecorded: false, platformAdminsNotified: 0 };
   }
 
   let emailRes: { status: string; ref: string } | null = null;
   let waRes: { status: string; ref: string } | null = null;
+  let platformAdminsNotified = 0;
+  let platformNotifyError: unknown = null;
 
   // Dispatch external email & WhatsApp outside DB locks; mailer logs inside its own tenant transaction when DB is omitted
   if (notice.targetEmail) {
@@ -231,14 +273,28 @@ export async function deliverDeferredSubscriptionNotice(
     }
   }
 
+  // Fan out GNV platform admin alerts strictly inside a platform-admin transaction (never inside tenant tx)
+  if (notice.notifyPlatformAdmins) {
+    try {
+      platformAdminsNotified = await notifyPlatformAdminsOfSubscriptionEvent(db, notice);
+    } catch (err) {
+      console.error('[Deferred Subscription Platform Admin Notification Error]', err);
+      platformNotifyError = err;
+    }
+  }
+
   try {
-    return await withTenantTransaction(businessId, (tx) =>
+    const persisted = await withTenantTransaction(businessId, (tx) =>
       persistDeferredSubscriptionNotificationLogs(tx, notice, { emailRes, waRes })
     );
+    if (platformNotifyError && options?.throwOnError) {
+      throw platformNotifyError;
+    }
+    return { ...persisted, platformAdminsNotified };
   } catch (err) {
     console.error('[Deferred Subscription Notification Persist Error]', err);
     if (options?.throwOnError) throw err;
-    return { emailRecorded: false, whatsappRecorded: false };
+    return { emailRecorded: false, whatsappRecorded: false, platformAdminsNotified };
   }
 }
 
@@ -307,24 +363,7 @@ export async function dispatchSubscriptionNotification(
   const targetPhone = ceos[0]?.phone || bizProfile?.phone || '';
 
   if (params.deferExternalDispatch) {
-    // 3. Notify GNV Platform Admins in-app first, then return external email/WhatsApp payload
-    if (params.notifyPlatformAdmins) {
-      const admins = (await db
-        .prepare(`SELECT id, platform_role FROM users WHERE portal_type = 'platform_admin' AND is_active = 1`)
-        .all()) as Array<{ id: string; platform_role: string }>;
-
-      for (const adm of admins) {
-        await createNotification(db, {
-          businessId: null,
-          recipientUserId: adm.id,
-          recipientRole: adm.platform_role || 'super_admin',
-          category: `platform_${params.milestone}`,
-          title: params.adminTitle || params.title,
-          message: params.adminMessage || params.message,
-          linkUrl: '/super-admin',
-        });
-      }
-    }
+    // 3. Return notice so GNV Platform Admin notifications + external sends execute strictly outside tenant tx
     return {
       businessId: params.businessId,
       subscriptionId: params.subscriptionId ?? null,
@@ -333,6 +372,9 @@ export async function dispatchSubscriptionNotification(
       message: params.message,
       targetEmail,
       targetPhone,
+      notifyPlatformAdmins: Boolean(params.notifyPlatformAdmins),
+      adminTitle: params.adminTitle,
+      adminMessage: params.adminMessage,
     };
   }
 
@@ -380,23 +422,15 @@ export async function dispatchSubscriptionNotification(
       );
   }
 
-  // 3. Notify GNV Platform Admins
+  // 3. Notify GNV Platform Admins strictly inside platform-admin transaction context
   if (params.notifyPlatformAdmins) {
-    const admins = (await db
-      .prepare(`SELECT id, platform_role FROM users WHERE portal_type = 'platform_admin' AND is_active = 1`)
-      .all()) as Array<{ id: string; platform_role: string }>;
-
-    for (const adm of admins) {
-      await createNotification(db, {
-        businessId: null,
-        recipientUserId: adm.id,
-        recipientRole: adm.platform_role || 'super_admin',
-        category: `platform_${params.milestone}`,
-        title: params.adminTitle || params.title,
-        message: params.adminMessage || params.message,
-        linkUrl: '/super-admin',
-      });
-    }
+    await notifyPlatformAdminsOfSubscriptionEvent(db, {
+      milestone: params.milestone,
+      title: params.title,
+      message: params.message,
+      adminTitle: params.adminTitle,
+      adminMessage: params.adminMessage,
+    });
   }
   return null;
 }

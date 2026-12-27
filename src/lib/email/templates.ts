@@ -1,5 +1,5 @@
 import { getEmailBrandLogoUrl } from '@/lib/brand/assets';
-import { getBrandContactConfig } from '@/lib/config/brand-contact';
+import { getBrandContactConfig, getPlatformCopyrightText } from '@/lib/config/brand-contact';
 
 export type EmailCategory =
   | 'platform_updates'
@@ -238,10 +238,11 @@ export function renderBrandedPlatformEmail(params: {
           <!-- Footer -->
           <tr>
             <td style="background:#f8fafc;border-top:1px solid #e2e8f0;padding:18px 24px;font-size:12px;color:#475569;line-height:1.5;">
-              <div style="font-weight:700;color:#0f172a;">HOSPITALITY OS — A GNV Worldwide Innovation</div>
+              <div style="font-weight:700;color:#0f172a;">GNV Hospitality OS — A GNV Worldwide Innovation</div>
               <div>Support: <a href="mailto:${escapeHtml(params.supportEmail)}" style="color:#0284c7;text-decoration:none;">${escapeHtml(params.supportEmail)}</a> • General: <a href="mailto:${escapeHtml(getBrandContactConfig().generalEmail)}" style="color:#0284c7;text-decoration:none;">${escapeHtml(getBrandContactConfig().generalEmail)}</a></div>
               <div>Tel / WhatsApp: <a href="tel:${escapeHtml(getBrandContactConfig().phone.replace(/\s+/g, ''))}" style="color:#0284c7;text-decoration:none;">${escapeHtml(getBrandContactConfig().phone)}</a> • Website: <a href="${escapeHtml(getBrandContactConfig().websiteUrl)}" style="color:#0284c7;text-decoration:none;">${escapeHtml(getBrandContactConfig().websiteUrl)}</a></div>
               <div style="margin-top:6px;">${escapeHtml(footerLine)}</div>
+              <div style="margin-top:4px;color:#64748b;font-size:11px;">${escapeHtml(getPlatformCopyrightText())}</div>
               ${unsubscribeSection}
             </td>
           </tr>

@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Clock, ShieldCheck } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
+import { AuthCopyrightFooter } from '@/components/ui/AuthCopyrightFooter';
 import { PasswordInput } from '@/components/ui/PasswordInput';
 import { PlatformMfaGate, type PlatformMfaPromptState } from '@/components/platform/PlatformMfaGate';
 import { recordFreshLoginActivity } from '@/lib/auth/inactivity-session';
@@ -214,6 +215,7 @@ function GnvStaffAcceptInviteContent() {
             )}
           </>
         ) : null}
+        <AuthCopyrightFooter />
       </div>
     </div>
   );

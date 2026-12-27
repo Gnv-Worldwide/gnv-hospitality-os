@@ -4,6 +4,7 @@ import React, { Suspense, useEffect, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Eye, EyeOff, ShieldCheck } from 'lucide-react';
 import { BrandLogo } from '@/components/ui/BrandLogo';
+import { AuthCopyrightFooter } from '@/components/ui/AuthCopyrightFooter';
 
 function AcceptInviteContent() {
   const router = useRouter();
@@ -166,6 +167,7 @@ function AcceptInviteContent() {
             )}
           </>
         ) : null}
+        <AuthCopyrightFooter />
       </div>
     </div>
   );

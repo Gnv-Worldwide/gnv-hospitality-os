@@ -538,7 +538,7 @@ export function ManagerMaintenancePanel({
             <div>
               <label className="block text-[var(--text-secondary)] mb-1">Quotation Ref</label>
               <input
-                placeholder="QT-2026-01"
+                placeholder="QT-2027-01"
                 value={form.quotationRef}
                 onChange={(e) => setForm((f) => ({ ...f, quotationRef: e.target.value }))}
                 className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
