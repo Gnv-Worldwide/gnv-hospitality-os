@@ -28,6 +28,8 @@ interface SimulatedCatalog {
       canLogin: boolean;
       hasRlsMember: boolean;
       hasRlsAmbientUsage: boolean;
+      hasRlsSet: boolean;
+      ownsPublicTables: boolean;
     }
   >;
 }
@@ -334,6 +336,7 @@ const ALL_POLICIES = [
   'notifications.tenant_isolation_notifications',
   'notifications.recipient_read_own_notifications',
   'notifications.recipient_update_own_notifications',
+  'notifications.customer_self_notifications_insert',
   'payment_webhook_events.tenant_isolation_payment_webhook_events',
   'business_profiles.hos_app_pool_read_active_business_profiles',
   'business_profiles.tenant_isolation_business_profiles',
@@ -367,7 +370,7 @@ const ALL_POLICIES = [
 ];
 
 interface SimulatedCatalogExtended extends SimulatedCatalog {
-  policyExprs?: Map<string, { qual: string; withCheck: string; rolesArr?: string[] }>;
+  policyExprs?: Map<string, { qual: string; withCheck: string; rolesArr?: string[]; command?: string }>;
   resultTypes?: Map<string, string>;
   grants?: Array<{ table_name: string; grantee: string; privilege_type: string }>;
   poolProductsPurchasePriceSelect?: boolean;
@@ -393,6 +396,8 @@ function buildComplete029Catalog(): SimulatedCatalogExtended {
       canLogin: boolean;
       hasRlsMember: boolean;
       hasRlsAmbientUsage: boolean;
+      hasRlsSet: boolean;
+      ownsPublicTables: boolean;
     }
   >();
   roles.set('hospitality_rls_enforced', {
@@ -402,6 +407,8 @@ function buildComplete029Catalog(): SimulatedCatalogExtended {
     canLogin: false,
     hasRlsMember: false,
     hasRlsAmbientUsage: false,
+    hasRlsSet: false,
+    ownsPublicTables: false,
   });
   roles.set('hos_app_pool', {
     isSuperuser: false,
@@ -410,6 +417,8 @@ function buildComplete029Catalog(): SimulatedCatalogExtended {
     canLogin: true,
     hasRlsMember: true,
     hasRlsAmbientUsage: false,
+    hasRlsSet: true,
+    ownsPublicTables: false,
   });
 
   const resultTypes = new Map<string, string>([
@@ -425,7 +434,18 @@ function buildComplete029Catalog(): SimulatedCatalogExtended {
     functions,
     policies: new Set(ALL_POLICIES),
     roles,
-    policyExprs: new Map(),
+    policyExprs: new Map([
+      [
+        'notifications.customer_self_notifications_insert',
+        {
+          command: 'INSERT',
+          rolesArr: ['hospitality_rls_enforced'],
+          qual: '',
+          withCheck:
+            "(NULLIF(current_setting('app.current_user_id', true), '') IS NOT NULL AND NULLIF(current_setting('app.current_customer_id', true), '') IS NOT NULL AND recipient_user_id = NULLIF(current_setting('app.current_user_id', true), '') AND recipient_role = 'customer' AND (business_id IS NULL OR EXISTS (SELECT 1 FROM public.orders o WHERE o.customer_id = NULLIF(current_setting('app.current_customer_id', true), '') AND o.business_id = notifications.business_id) OR EXISTS (SELECT 1 FROM public.reservations r WHERE r.customer_id = NULLIF(current_setting('app.current_customer_id', true), '') AND r.business_id = notifications.business_id) OR EXISTS (SELECT 1 FROM public.customer_folios cf WHERE cf.customer_id = NULLIF(current_setting('app.current_customer_id', true), '') AND cf.business_id = notifications.business_id)))",
+        },
+      ],
+    ]),
     resultTypes,
     grants: [],
     poolProductsPurchasePriceSelect: false,
@@ -550,6 +570,7 @@ function makeCatalogRunner(catalog: SimulatedCatalogExtended): PgQueryable {
             return {
               table_name,
               policy_name,
+              command: expr?.command ?? (policy_name === 'customer_self_notifications_insert' ? 'INSERT' : 'ALL'),
               roles_arr: expr?.rolesArr ?? [defaultRole],
               qual: expr?.qual ?? VALID_STRICT_EXPR,
               with_check: expr?.withCheck ?? VALID_STRICT_EXPR,
@@ -567,6 +588,8 @@ function makeCatalogRunner(catalog: SimulatedCatalogExtended): PgQueryable {
             can_login: meta.canLogin,
             has_rls_member: meta.hasRlsMember,
             has_rls_ambient_usage: meta.hasRlsAmbientUsage,
+            has_rls_set: meta.hasRlsSet,
+            owns_public_tables: meta.ownsPublicTables,
           })),
         };
       }
@@ -699,6 +722,8 @@ describe('Schema 020-029 Readiness Verification & Fail-Closed Diagnostics', () =
       canLogin: true,
       hasRlsMember: true,
       hasRlsAmbientUsage: true,
+      hasRlsSet: true,
+      ownsPublicTables: false,
     });
     const r029 = await evaluatePgReadiness(makeCatalogRunner(c029));
     expect(r029.ready).toBe(false);
@@ -709,6 +734,29 @@ describe('Schema 020-029 Readiness Verification & Fail-Closed Diagnostics', () =
     expect(r029.extendedSchemaDiag?.failedChecks).toContain(
       'role_membership:029:hos_app_pool_to_hospitality_rls_enforced'
     );
+
+    const noSetRole = buildComplete029Catalog();
+    const noSetRoleMeta = noSetRole.roles.get('hos_app_pool');
+    if (!noSetRoleMeta) throw new Error('Test catalog is missing hos_app_pool.');
+    noSetRoleMeta.hasRlsSet = false;
+    const noSetRoleResult = await evaluatePgReadiness(makeCatalogRunner(noSetRole));
+    expect(noSetRoleResult.extendedSchemaDiag?.failedChecks).toContain(
+      'role_membership:029:hos_app_pool_to_hospitality_rls_enforced'
+    );
+
+    const noLogin = buildComplete029Catalog();
+    const noLoginMeta = noLogin.roles.get('hos_app_pool');
+    if (!noLoginMeta) throw new Error('Test catalog is missing hos_app_pool.');
+    noLoginMeta.canLogin = false;
+    const noLoginResult = await evaluatePgReadiness(makeCatalogRunner(noLogin));
+    expect(noLoginResult.extendedSchemaDiag?.failedChecks).toContain('role_attrs:029:hos_app_pool');
+
+    const tableOwner = buildComplete029Catalog();
+    const tableOwnerMeta = tableOwner.roles.get('hos_app_pool');
+    if (!tableOwnerMeta) throw new Error('Test catalog is missing hos_app_pool.');
+    tableOwnerMeta.ownsPublicTables = true;
+    const tableOwnerResult = await evaluatePgReadiness(makeCatalogRunner(tableOwner));
+    expect(tableOwnerResult.extendedSchemaDiag?.failedChecks).toContain('role_ownership:029:hos_app_pool');
   });
 
   it('4. Rejects missing SECURITY DEFINER flag, missing FORCE RLS, and privileged database identity', async () => {
@@ -830,6 +878,29 @@ describe('Schema 020-029 Readiness Verification & Fail-Closed Diagnostics', () =
     );
     expect(rUnres.extendedSchemaDiag?.failedChecks).toContain(
       'secdef_broad_exec:031:auth_lookup_login_user_by_email(text)'
+    );
+  });
+
+  it('7. Requires customer notification inserts to be self-owned and associated with the customer tenant', async () => {
+    const missingPolicy = buildComplete029Catalog();
+    missingPolicy.policies.delete('notifications.customer_self_notifications_insert');
+    const missingRes = await evaluatePgReadiness(makeCatalogRunner(missingPolicy));
+    expect(missingRes.ready).toBe(false);
+    expect(missingRes.extendedSchemaDiag?.failedChecks).toContain(
+      'policy:032:notifications.customer_self_notifications_insert'
+    );
+
+    const unsafePolicy = buildComplete029Catalog();
+    unsafePolicy.policyExprs?.set('notifications.customer_self_notifications_insert', {
+      command: 'ALL',
+      rolesArr: ['public'],
+      qual: 'true',
+      withCheck: 'true',
+    });
+    const unsafeRes = await evaluatePgReadiness(makeCatalogRunner(unsafePolicy));
+    expect(unsafeRes.ready).toBe(false);
+    expect(unsafeRes.extendedSchemaDiag?.failedChecks).toContain(
+      'notification_insert_scope:032:notifications.customer_self_notifications_insert'
     );
   });
 });

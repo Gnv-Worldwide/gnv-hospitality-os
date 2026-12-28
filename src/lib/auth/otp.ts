@@ -257,10 +257,27 @@ export async function deliverIssuedOtpEmail(record: CreatedOtpRecord): Promise<{
       actorName: record.purpose === 'reset_password' ? 'Auth Password Reset' : 'Auth Email Verification',
     },
   });
+  const observedTestDelivery =
+    Boolean(testOtpObserver) &&
+    (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true') &&
+    delivery.channel === 'dev_console';
   return {
     deliveryChannel: delivery.channel,
-    deliveryError: delivery.channel === 'failed' ? delivery.error : undefined,
+    deliveryError:
+      delivery.delivered || observedTestDelivery
+        ? undefined
+        : delivery.error || 'Email provider did not accept the message.',
   };
+}
+
+async function invalidateUndeliveredOtp(db: DbClient, otpId: string): Promise<void> {
+  if (db.dialect === 'postgres' && !db.rlsContext) {
+    await db.prepare(`SELECT * FROM public.auth_consume_or_increment_otp(?, 'consume')`).get(otpId);
+    return;
+  }
+  await db
+    .prepare(`UPDATE email_otp_codes SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL`)
+    .run(nowIso(), otpId);
 }
 
 export async function issueEmailOtp(
@@ -281,6 +298,9 @@ export async function issueEmailOtp(
 }> {
   const created = await createEmailOtpRecord(db, params);
   const delivery = await deliverIssuedOtpEmail(created);
+  if (delivery.deliveryError) {
+    await invalidateUndeliveredOtp(db, created.otpId);
+  }
 
   return {
     otpId: created.otpId,

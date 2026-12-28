@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { DbClient } from '@/lib/db/client';
-import { newId, nowIso, withPlatformAdminTransaction, withTenantTransaction, withTransaction } from '@/lib/db/client';
+import { newId, nowIso, withTenantTransaction, withTransaction } from '@/lib/db/client';
 import { withPlatformReadOrWrite } from '@/lib/auth/pg-auth-rpc';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { getPublicBrandBaseUrl } from '@/lib/brand/assets';
@@ -134,7 +134,7 @@ function getAppBaseUrl(): string {
 }
 
 export async function getPlatformEmailSettings(db: DbClient): Promise<PlatformEmailSettings> {
-  const row = (await withPlatformReadOrWrite(db, 'gnv_email_settings', (exec) =>
+  const row = (await runEmailCentrePlatformTx(db, 'gnv_email_settings', (exec) =>
     exec
       .prepare(`SELECT value_json FROM platform_settings WHERE key = 'gnv_email_settings'`)
       .get()
@@ -224,7 +224,7 @@ export async function updatePlatformEmailSettings(
 }
 
 export async function ensureDefaultEmailTemplates(db: DbClient): Promise<void> {
-  await withPlatformReadOrWrite(db, 'gnv_email_templates', async (exec) => {
+  await runEmailCentrePlatformTx(db, 'gnv_email_templates', async (exec) => {
     const existing = (await exec.prepare(`SELECT code FROM email_templates`).all()) as Array<{ code: string }>;
     const existingCodes = new Set(existing.map((r) => r.code));
     const now = nowIso();
@@ -331,11 +331,16 @@ export async function syncBusinessEmailDirectory(db: DbClient, specificBusinessI
     return synced;
   };
 
-  if (db.dialect === 'postgres' && !db.rlsContext) {
-    if (specificBusinessId) {
+  if (db.dialect === 'postgres') {
+    if (db.rlsContext === 'customer' || db.rlsContext === 'rider') {
+      throw new DomainError('Tenant or platform transaction context required for email directory sync.', 403, 'EMAIL_CONTEXT_REQUIRED');
+    }
+    if (!db.rlsContext && specificBusinessId) {
       return withTenantTransaction(specificBusinessId, runSync);
     }
-    return withPlatformReadOrWrite(db, 'gnv_email_sync', runSync);
+    if (!db.rlsContext || (!specificBusinessId && db.rlsContext === 'tenant')) {
+      return runEmailCentrePlatformTx(db, 'gnv_email_sync', runSync);
+    }
   }
   return runSync(db);
 }
@@ -574,6 +579,9 @@ export async function sendSingleLoggedEmail(
     attachments?: EmailAttachmentInput[];
   }
 ): Promise<{ status: 'accepted' | 'failed'; messageId?: string; error?: string }> {
+  if (db.dialect === 'postgres' && db.rlsContext && !['tenant', 'platform'].includes(db.rlsContext)) {
+    throw new DomainError('Tenant or platform transaction context required for email delivery logs.', 403, 'EMAIL_CONTEXT_REQUIRED');
+  }
   const now = nowIso();
   const headers: Record<string, string> = {};
   if (!params.isMandatory && params.unsubscribeUrl) {
@@ -878,7 +886,7 @@ export async function executeEmailCampaign(
   campaignId: string,
   actor: { userId: string; fullName: string }
 ) {
-  const duePrep = await withPlatformReadOrWrite(db, actor.userId, async (exec) => {
+  const duePrep = await runEmailCentrePlatformTx(db, actor.userId, async (exec) => {
     const cRow = (await exec
       .prepare(`SELECT * FROM email_campaigns WHERE id = ?`)
       .get(campaignId)) as Record<string, unknown> | undefined;
@@ -1042,7 +1050,7 @@ export async function executeEmailCampaign(
     }
   }
 
-  return withPlatformReadOrWrite(db, actor.userId, async (exec) => {
+  return runEmailCentrePlatformTx(db, actor.userId, async (exec) => {
     await refreshCampaignCounters(exec, campaignId);
     await recordAuditLog(exec, {
       businessId: null,
@@ -1125,7 +1133,7 @@ export async function retryFailedEmailLogs(
   filter: { campaignId?: string; logId?: string },
   actor: { userId: string; fullName: string }
 ) {
-  const { settings, rows } = await withPlatformReadOrWrite(db, actor.userId, async (exec) => {
+  const { settings, rows } = await runEmailCentrePlatformTx(db, actor.userId, async (exec) => {
     const s = await getPlatformEmailSettings(exec);
     const clauses = ["status = 'failed'", 'retry_count < max_retries'];
     const args: unknown[] = [];
@@ -1152,7 +1160,7 @@ export async function retryFailedEmailLogs(
   for (const row of rows) {
     const id = String(row.id);
     const now = nowIso();
-    await withPlatformReadOrWrite(db, actor.userId, (exec) =>
+    await runEmailCentrePlatformTx(db, actor.userId, (exec) =>
       exec
         .prepare(`UPDATE email_delivery_logs SET retry_count = retry_count + 1, updated_at = ? WHERE id = ?`)
         .run(now, id)
@@ -1177,7 +1185,7 @@ export async function retryFailedEmailLogs(
   }
 
   if (affectedCampaigns.size > 0 || retried > 0) {
-    await withPlatformReadOrWrite(db, actor.userId, async (exec) => {
+    await runEmailCentrePlatformTx(db, actor.userId, async (exec) => {
       for (const cid of affectedCampaigns) {
         await refreshCampaignCounters(exec, cid);
       }
@@ -1451,10 +1459,7 @@ export async function processEmailWebhookEvent(
   if (db.dialect !== 'postgres') {
     return withTransaction(run);
   }
-  if (db.rlsContext) {
-    return run(db);
-  }
-  return withPlatformAdminTransaction('gnv_email_webhook', run);
+  return runEmailCentrePlatformTx(db, 'gnv_email_webhook', run);
 }
 
 /**
@@ -1467,7 +1472,7 @@ export async function runEmailCentreSweep(db: DbClient, referenceDate: Date = ne
   await syncBusinessEmailDirectory(db);
   const nowStr = referenceDate.toISOString();
 
-  const { dueCampaigns, dueRetries } = await withPlatformReadOrWrite(db, 'gnv_email_cron', async (exec) => {
+  const { dueCampaigns, dueRetries } = await runEmailCentrePlatformTx(db, 'gnv_email_cron', async (exec) => {
     const campaigns = (await exec
       .prepare(
         `SELECT id, created_by_user_id, created_by_name

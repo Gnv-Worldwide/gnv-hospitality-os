@@ -159,6 +159,47 @@ describe('HOSPITALITY OS — Official Contacts, Email Routing & Timezone Date Ha
     vi.stubGlobal('fetch', prevFetch);
   });
 
+  it('uses the verified Resend sender for unverified Hospitality OS domains and keeps provider errors private', async () => {
+    vi.stubEnv('RESEND_API_KEY', 're_test_unverified_domain_key');
+    vi.stubEnv('EMAIL_FROM', 'HOSPITALITY OS <no-reply@hospitalityos.ng>');
+    vi.stubEnv('RESEND_HOSPITALITYOS_VERIFIED', 'false');
+    vi.stubEnv('SMTP_HOST', '');
+    vi.stubEnv('SMTP_USER', '');
+    vi.stubEnv('SMTP_PASS', '');
+
+    const privateProviderResponse = 'Rejected recipient private@example.com with internal diagnostic details';
+    const successfulFetch = globalThis.fetch;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        if (init?.body) {
+          sentPayloads.push(JSON.parse(String(init.body)));
+        }
+        return new Response(privateProviderResponse, { status: 422 });
+      })
+    );
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const content = buildOtpEmailContent({
+      fullName: 'Test Account',
+      code: '482901',
+      purpose: 'reset_password',
+    });
+
+    const result = await sendTransactionalEmail({
+      to: 'verified-mailbox@example.net',
+      ...content,
+      retries: 0,
+    });
+
+    expect(result.delivered).toBe(false);
+    expect(result.error).not.toContain(privateProviderResponse);
+    expect(sentPayloads[0]?.from).toBe('HOSPITALITY OS <no-reply@send.gnvworldwide.com>');
+    expect(sentPayloads[0]?.text).toContain('482901');
+    expect(JSON.stringify(consoleError.mock.calls)).not.toContain(privateProviderResponse);
+    consoleError.mockRestore();
+    vi.stubGlobal('fetch', successfulFetch);
+  });
+
   it('delivers branded OTP, password reset, booking, order, payment, support, and general enquiry emails with official details', async () => {
     vi.stubEnv('RESEND_API_KEY', 're_test_official_email_suite_key');
     vi.stubEnv('NEXT_PUBLIC_APP_URL', 'https://hospitalityos.ng');

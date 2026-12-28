@@ -1,12 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { execFileSync, spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import ExcelJS from 'exceljs';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { NextRequest, NextResponse } from 'next/server';
+import { startEphemeralPg17 } from './helpers/pg17-harness';
 
 const TEST_DB_PATH = path.join(os.tmpdir(), `hospitality-sec-rem-${Date.now()}.db`);
 process.env.HOSPITALITY_DB_PATH = TEST_DB_PATH;
@@ -1207,76 +1207,13 @@ describe('Final Security Defect Remediation (Parts 1–5 & PG17 FORCE RLS)', () 
   });
 
   it('5. Part 3 (PostgreSQL 17.12 FORCE ROW LEVEL SECURITY): Migration 028 idempotency + table-owner vs NOBYPASSRLS verification', async () => {
-    const pgRunnerDir =
-      'C:\\Users\\Administrator\\.gemini\\antigravity\\brain\\7b823765-b57c-48a7-83e6-b0ff4fdcb728\\scratch\\pg17_runner';
-    const pgRunnerPkg = path.join(pgRunnerDir, 'package.json');
-    if (!fs.existsSync(pgRunnerPkg)) {
+    const pgSession = await startEphemeralPg17('hos-pg17-force');
+    if (!pgSession) {
       return;
     }
 
-    const workDir = path.join(os.tmpdir(), `hos-pg17-force-${Date.now()}`);
-    const dataDir = path.join(workDir, 'data');
-    const readyFile = path.join(workDir, 'ready.json');
-    const stopFile = path.join(workDir, 'stop.txt');
-    const errFile = path.join(workDir, 'err.txt');
-    const daemonScript = path.join(workDir, 'daemon.mjs');
-    const port = 55488;
-    fs.mkdirSync(workDir, { recursive: true });
-
-    fs.writeFileSync(
-      daemonScript,
-      `
-import fs from 'node:fs';
-import { createRequire } from 'node:module';
-const req = createRequire(${JSON.stringify(pgRunnerPkg)});
-const EmbeddedPostgres = req('embedded-postgres').default;
-const pg = new EmbeddedPostgres({
-  databaseDir: ${JSON.stringify(dataDir)},
-  user: 'postgres',
-  password: 'pg_staging_test_pw',
-  port: ${port},
-  persistent: false,
-});
-try {
-  await pg.initialise();
-  await pg.start();
-  fs.writeFileSync(${JSON.stringify(readyFile)}, 'ready');
-  while (!fs.existsSync(${JSON.stringify(stopFile)})) {
-    await new Promise((r) => setTimeout(r, 250));
-  }
-} catch (err) {
-  fs.writeFileSync(${JSON.stringify(errFile)}, String(err?.stack || err));
-} finally {
-  try { await pg.stop(); } catch {}
-}
-`,
-      'utf8'
-    );
-
-    let pool: Pool | null = null;
+    const { port, pool } = pgSession;
     try {
-      if (process.platform === 'win32') {
-        execFileSync('runas.exe', ['/trustlevel:0x20000', `"${process.execPath}" "${daemonScript}"`], {
-          stdio: 'ignore',
-        });
-      } else {
-        spawn(process.execPath, [daemonScript], { stdio: 'ignore', detached: true }).unref();
-      }
-
-      const deadline = Date.now() + 60_000;
-      while (!fs.existsSync(readyFile)) {
-        if (fs.existsSync(errFile)) throw new Error(fs.readFileSync(errFile, 'utf8'));
-        if (Date.now() > deadline) throw new Error('Timed out starting EmbeddedPostgres 17.12');
-        await new Promise((r) => setTimeout(r, 250));
-      }
-
-      pool = new Pool({
-        host: '127.0.0.1',
-        port,
-        user: 'postgres',
-        password: 'pg_staging_test_pw',
-        database: 'postgres',
-      });
 
       await pool.query(`
         DO $$
@@ -1508,12 +1445,9 @@ try {
         await rlsPool.end();
       }
     } finally {
-      if (pool) await pool.end().catch(() => {});
-      try { fs.writeFileSync(stopFile, 'stop'); } catch {}
-      await new Promise((r) => setTimeout(r, 800));
-      try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
+      await pgSession.stop();
     }
-  }, 90_000);
+  }, 120_000);
 
   it('6. Pre-Auth, Cron & Audit Security Audit: CRON_SECRET, archived/suspended safety, duplicate invoice lock, non-enumeration & /api/auth/me scope', async () => {
     const db = await getDb();

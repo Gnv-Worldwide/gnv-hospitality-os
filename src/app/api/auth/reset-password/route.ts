@@ -63,7 +63,10 @@ export async function POST(req: NextRequest) {
             purpose: 'reset_password',
           });
           if (issued.deliveryError) {
-            console.error('[Reset Password OTP Delivery Error]', { userId: user.id, error: issued.deliveryError });
+            console.error('[Reset Password OTP Delivery Error]', {
+              channel: issued.deliveryChannel,
+              reason: issued.deliveryError,
+            });
           }
         } catch (err) {
           if (err instanceof DomainError && err.code === 'OTP_COOLDOWN') {

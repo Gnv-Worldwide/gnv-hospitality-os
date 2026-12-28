@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { NextRequest } from 'next/server';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const TEST_DB_PATH = path.join(os.tmpdir(), `gnv-email-otp-${Date.now()}.db`);
 process.env.HOSPITALITY_DB_PATH = TEST_DB_PATH;
@@ -43,6 +43,21 @@ describe('Email 6-Digit OTP Verification (Business Registration & Forgot Passwor
   let activeCookie = '';
 
   beforeAll(async () => {
+    vi.stubEnv('RESEND_API_KEY', 're_test_email_otp_suite_key');
+    vi.stubEnv('EMAIL_FROM', 'HOSPITALITY OS <no-reply@send.gnvworldwide.com>');
+    vi.stubEnv('SMTP_HOST', '');
+    vi.stubEnv('SMTP_USER', '');
+    vi.stubEnv('SMTP_PASS', '');
+    vi.stubEnv('EMAIL_PROVIDER', '');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(JSON.stringify({ id: 're_test_email_otp_message' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+    );
     await getDb();
     setOtpTestObserver((ev) => {
       capturedOtps.push(ev);
@@ -51,6 +66,8 @@ describe('Email 6-Digit OTP Verification (Business Registration & Forgot Passwor
 
   afterAll(async () => {
     setOtpTestObserver(null);
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
     await closeDbForTest();
     try {
       fs.unlinkSync(TEST_DB_PATH);
@@ -284,6 +301,55 @@ describe('Email 6-Digit OTP Verification (Business Registration & Forgot Passwor
     );
     expect(expRes.status).toBe(400);
     expect((await expRes.json()).code).toBe('OTP_EXPIRED');
+  });
+
+  it('invalidates an OTP rejected by the mail provider and permits a fresh resend', async () => {
+    const db = await getDb();
+    const successfulFetch = globalThis.fetch;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('private provider response', { status: 422 }))
+    );
+
+    const failedRequest = await resetPasswordRoute(
+      makeJsonReq('http://localhost/api/auth/reset-password', 'POST', {
+        action: 'request',
+        email: ownerEmail,
+      })
+    );
+    expect(failedRequest.status).toBe(200);
+    expect(await failedRequest.json()).toEqual({
+      ok: true,
+      cooldownSeconds: 60,
+      message: 'If an account exists with that email, a 6-digit verification code has been sent.',
+    });
+
+    const failedOtp = capturedOtps[capturedOtps.length - 1]!;
+    const failedOtpRow = (await db
+      .prepare(`SELECT consumed_at FROM email_otp_codes WHERE user_id = ? AND code_hash = ?`)
+      .get(ownerUserId, hashOtpCode(ownerUserId, 'reset_password', failedOtp.code))) as {
+      consumed_at: string | null;
+    };
+    expect(failedOtpRow.consumed_at).toBeTruthy();
+
+    vi.stubGlobal('fetch', successfulFetch);
+    const retryRequest = await resetPasswordRoute(
+      makeJsonReq('http://localhost/api/auth/reset-password', 'POST', {
+        action: 'resend',
+        email: ownerEmail,
+      })
+    );
+    expect(retryRequest.status).toBe(200);
+
+    const freshOtp = capturedOtps[capturedOtps.length - 1]!;
+    expect(freshOtp.code).not.toBe(failedOtp.code);
+    const activeOtp = (await db
+      .prepare(
+        `SELECT code_hash FROM email_otp_codes
+         WHERE user_id = ? AND purpose = 'reset_password' AND consumed_at IS NULL`
+      )
+      .get(ownerUserId)) as { code_hash: string };
+    expect(activeOtp.code_hash).toBe(hashOtpCode(ownerUserId, 'reset_password', freshOtp.code));
   });
 
   it('3. Super Admin password reset via OTP updates hash cleanly and allows immediate sign-in and dashboard access', async () => {

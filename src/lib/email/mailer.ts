@@ -53,6 +53,18 @@ function isLegacyRootGnvAddress(value: string): boolean {
   return /@gnvworldwide\.com\b/i.test(value);
 }
 
+function isHospitalityOsSender(value: string): boolean {
+  const address = value.match(/<([^<>]+)>/)?.[1] || value;
+  return address.trim().toLowerCase().endsWith('@hospitalityos.ng');
+}
+
+function getResendFromAddress(from: string, brand: ReturnType<typeof getBrandContactConfig>): string {
+  if (isHospitalityOsSender(from) && process.env.RESEND_HOSPITALITYOS_VERIFIED !== 'true') {
+    return `${brand.brandName} <${brand.verifiedResendSenderEmail}>`;
+  }
+  return from;
+}
+
 export function getDefaultFromAddress(): string {
   const brand = getBrandContactConfig();
   const configuredFrom = process.env.EMAIL_FROM?.trim();
@@ -146,10 +158,7 @@ function shouldPreferSmtpForFrom(fromAddress: string, hasSmtp: boolean, hasResen
     return false;
   }
   // Until hospitalityos.ng is independently verified in Resend, route @hospitalityos.ng via verified Zoho SMTP
-  if (
-    fromAddress.toLowerCase().includes('@hospitalityos.ng') &&
-    process.env.RESEND_HOSPITALITYOS_VERIFIED !== 'true'
-  ) {
+  if (isHospitalityOsSender(fromAddress) && process.env.RESEND_HOSPITALITYOS_VERIFIED !== 'true') {
     return true;
   }
   return false;
@@ -217,9 +226,8 @@ async function sendViaResend(params: {
           messageId: json.id || `resend_${Date.now()}`,
         };
       }
-      const errText = await res.text();
-      lastError = `Resend API ${res.status}: ${errText.slice(0, 220)}`;
-      console.error('[Email Resend Error]', { attempt: attempt + 1, status: res.status, error: errText.slice(0, 180) });
+      lastError = `Resend API rejected the message (HTTP ${res.status}).`;
+      console.error('[Email Resend Error]', { attempt: attempt + 1, status: res.status });
       if (!isRetryableResendStatus(res.status)) {
         return {
           delivered: false,
@@ -229,8 +237,11 @@ async function sendViaResend(params: {
         };
       }
     } catch (err) {
-      lastError = err instanceof Error ? err.message : 'Resend request error';
-      console.error('[Email Resend Exception]', { attempt: attempt + 1, error: lastError });
+      lastError = 'Resend request failed.';
+      console.error('[Email Resend Exception]', {
+        attempt: attempt + 1,
+        errorType: err instanceof Error ? err.name : 'UnknownError',
+      });
     }
   }
 
@@ -292,18 +303,20 @@ async function sendViaSmtp(params: {
       messageId: info.messageId || `smtp_${Date.now()}`,
     };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'SMTP delivery failed';
-    console.error('[Email SMTP Error]', msg);
+    const errorCode =
+      err && typeof err === 'object' && 'code' in err && typeof err.code === 'string' &&
+      /^[A-Za-z0-9_-]{1,32}$/.test(err.code)
+        ? err.code
+        : undefined;
+    console.error('[Email SMTP Error]', { errorCode });
     if (process.env.NODE_ENV !== 'production') {
-      console.info(
-        `\n[DEV EMAIL FALLBACK AFTER SMTP ERROR]\nTo: ${params.to}\nFrom: ${params.from}\nSubject: ${params.subject}\n${params.text}\n`
-      );
+      console.info('[DEV EMAIL FALLBACK] SMTP delivery failed; no email content was written to the console.');
     }
     return {
       delivered: false,
       deliveryState: 'failed',
       channel: 'failed',
-      error: msg,
+      error: errorCode ? `SMTP delivery failed (${errorCode}).` : 'SMTP delivery failed.',
     };
   }
 }
@@ -408,6 +421,7 @@ export async function sendTransactionalEmail(input: SendEmailInput): Promise<Sen
     html: input.html,
     attachments: input.attachments,
   };
+  const resendCommon = { ...common, from: getResendFromAddress(from, brand) };
 
   let finalResult: SendEmailResult | null = null;
 
@@ -416,11 +430,8 @@ export async function sendTransactionalEmail(input: SendEmailInput): Promise<Sen
     const smtpRes = await sendViaSmtp(common);
     if (smtpRes?.delivered) {
       finalResult = smtpRes;
-    } else if (
-      resendKey &&
-      (process.env.RESEND_HOSPITALITYOS_VERIFIED === 'true' || from.toLowerCase().includes('@send.gnvworldwide.com'))
-    ) {
-      finalResult = await sendViaResend({ resendKey, ...common, retries: input.retries });
+    } else if (resendKey) {
+      finalResult = await sendViaResend({ resendKey, ...resendCommon, retries: input.retries });
     } else if (smtpRes) {
       finalResult = smtpRes;
     }
@@ -428,7 +439,7 @@ export async function sendTransactionalEmail(input: SendEmailInput): Promise<Sen
 
   // 2. Resend HTTP API
   if (!finalResult && resendKey) {
-    const resendRes = await sendViaResend({ resendKey, ...common, retries: input.retries });
+    const resendRes = await sendViaResend({ resendKey, ...resendCommon, retries: input.retries });
     if (resendRes.delivered || !hasSmtp) {
       finalResult = resendRes;
     }
@@ -446,9 +457,7 @@ export async function sendTransactionalEmail(input: SendEmailInput): Promise<Sen
   // 4. Safe development fallback when no email provider is configured yet
   if (!finalResult) {
     if (process.env.NODE_ENV !== 'production') {
-      console.info(
-        `\n[DEV EMAIL FALLBACK — Configure RESEND_API_KEY or SMTP_* in .env]\nTo: ${input.to}\nFrom: ${from}\nSubject: ${input.subject}\n${input.text}\n`
-      );
+      console.info('[DEV EMAIL FALLBACK] No live email provider is configured; no email content was written to the console.');
     }
     finalResult = {
       delivered: false,

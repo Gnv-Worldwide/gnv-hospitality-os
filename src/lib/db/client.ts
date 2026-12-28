@@ -37,6 +37,8 @@ export interface PgRuntimeRoleDiagnostic {
   canCreateRole: boolean;
   inheritEnabled: boolean;
   memberOfRlsRole: boolean;
+  canSetRlsRole: boolean;
+  ownsPublicTables: boolean;
   expectedRole: 'hos_app_pool';
   restrictedRuntimeCompliant: boolean;
   enforcementMode: 'strict_enforced' | 'advisory';
@@ -246,6 +248,7 @@ export function deferSqlitePostRollbackTask(task: (db: DbClient) => Promise<void
 
 function useSqlite(): boolean {
   loadDotEnvIfNeeded();
+  if (isRestrictedPgRoleEnforced()) return false;
   if (process.env.HOSPITALITY_DB_PATH && process.env.HOSPITALITY_DB_PATH.trim() !== '') {
     return true;
   }
@@ -1240,6 +1243,7 @@ function getPgPool(): Pool {
   }
   configurePgTypes();
   const connStr = process.env.DATABASE_URL!;
+  validateRestrictedRuntimeDatabaseUrl(connStr);
   const isLocal = connStr.includes('localhost') || connStr.includes('127.0.0.1');
   const isSessionPooler = connStr.includes('pooler.supabase.com:5432');
   const defaultPoolMax = isSessionPooler
@@ -1825,7 +1829,7 @@ const REQUIRED_FORCE_RLS_TABLES_024_TO_029: ReadonlyArray<{ migration: string; t
   { migration: '030', table: 'business_payment_methods' },
 ];
 
-const REQUIRED_POLICIES_025_TO_029: ReadonlyArray<{ migration: string; table: string; policy: string }> = [
+const REQUIRED_POLICIES_025_TO_032: ReadonlyArray<{ migration: string; table: string; policy: string }> = [
   { migration: '025', table: 'audit_logs', policy: 'tenant_isolation_audit_logs' },
   { migration: '025', table: 'platform_roles', policy: 'platform_admin_only_platform_roles' },
   { migration: '025', table: 'platform_staff_profiles', policy: 'platform_admin_only_platform_staff_profiles' },
@@ -1869,6 +1873,7 @@ const REQUIRED_POLICIES_025_TO_029: ReadonlyArray<{ migration: string; table: st
   { migration: '031', table: 'customers', policy: 'customer_self_customers_update' },
   { migration: '031', table: 'notifications', policy: 'recipient_read_own_notifications' },
   { migration: '031', table: 'notifications', policy: 'recipient_update_own_notifications' },
+  { migration: '032', table: 'notifications', policy: 'customer_self_notifications_insert' },
   { migration: '031', table: 'product_categories', policy: 'tenant_isolation_product_categories' },
   { migration: '031', table: 'product_categories', policy: 'customer_read_product_categories' },
   { migration: '031', table: 'customer_reviews', policy: 'tenant_isolation_customer_reviews' },
@@ -1986,8 +1991,9 @@ export async function verifyProductionSchema020To029(
   );
   const polRes = await queryable.query(
     `SELECT tablename::text AS table_name, policyname::text AS policy_name,
-            roles::text[] AS roles_arr,
-            COALESCE(qual::text, '') AS qual, COALESCE(with_check::text, '') AS with_check
+           cmd::text AS command,
+           roles::text[] AS roles_arr,
+           COALESCE(qual::text, '') AS qual, COALESCE(with_check::text, '') AS with_check
      FROM pg_catalog.pg_policies
      WHERE schemaname = 'public'`
   );
@@ -2020,6 +2026,14 @@ export async function verifyProductionSchema020To029(
        r.rolbypassrls AS has_bypass_rls,
        r.rolinherit AS inherit_enabled,
        r.rolcanlogin AS can_login,
+       EXISTS (
+         SELECT 1
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public'
+           AND c.relkind IN ('r', 'p')
+           AND c.relowner = r.oid
+       ) AS owns_public_tables,
        CASE
          WHEN r.rolname = 'hos_app_pool' AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'hospitality_rls_enforced')
          THEN pg_catalog.pg_has_role('hos_app_pool', 'hospitality_rls_enforced', 'MEMBER')
@@ -2029,7 +2043,12 @@ export async function verifyProductionSchema020To029(
          WHEN r.rolname = 'hos_app_pool' AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'hospitality_rls_enforced')
          THEN pg_catalog.pg_has_role('hos_app_pool', 'hospitality_rls_enforced', 'USAGE')
          ELSE FALSE
-       END AS has_rls_ambient_usage
+       END AS has_rls_ambient_usage,
+       CASE
+         WHEN r.rolname = 'hos_app_pool' AND EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'hospitality_rls_enforced')
+         THEN pg_catalog.pg_has_role('hos_app_pool', 'hospitality_rls_enforced', 'SET')
+         ELSE FALSE
+       END AS has_rls_set
      FROM pg_catalog.pg_roles r
      WHERE r.rolname IN ('hos_app_pool', 'hospitality_rls_enforced')`
   );
@@ -2083,6 +2102,7 @@ export async function verifyProductionSchema020To029(
     return {
       tableName: String(r.table_name),
       policyName: String(r.policy_name),
+      command: String(r.command || ''),
       rolesArr,
       qual: String(r.qual || ''),
       withCheck: String(r.with_check || ''),
@@ -2099,6 +2119,8 @@ export async function verifyProductionSchema020To029(
       canLogin: boolean;
       hasRlsMember: boolean;
       hasRlsAmbientUsage: boolean;
+      hasRlsSet: boolean;
+      ownsPublicTables: boolean;
     }
   >();
   for (const r of roleRes.rows) {
@@ -2109,6 +2131,8 @@ export async function verifyProductionSchema020To029(
       canLogin: Boolean(r.can_login),
       hasRlsMember: Boolean(r.has_rls_member),
       hasRlsAmbientUsage: Boolean(r.has_rls_ambient_usage),
+      hasRlsSet: Boolean(r.has_rls_set),
+      ownsPublicTables: Boolean(r.owns_public_tables),
     });
   }
 
@@ -2193,11 +2217,36 @@ export async function verifyProductionSchema020To029(
     }
   }
 
-  for (const reqPol of REQUIRED_POLICIES_025_TO_029) {
+  for (const reqPol of REQUIRED_POLICIES_025_TO_032) {
     if (!polSet.has(`${reqPol.table}.${reqPol.policy}`)) {
       failedChecks.push(`policy:${reqPol.migration}:${reqPol.table}.${reqPol.policy}`);
       reasons.push(
         `Missing required security policy ${reqPol.policy} on public.${reqPol.table} (Migration ${reqPol.migration}).`
+      );
+    }
+  }
+
+  const customerNotificationInsertPolicy = polExprs.find(
+    (policy) => policy.tableName === 'notifications' && policy.policyName === 'customer_self_notifications_insert'
+  );
+  if (customerNotificationInsertPolicy) {
+    const check = customerNotificationInsertPolicy.withCheck.toLowerCase().replace(/\s+/g, '');
+    const correctlyScoped =
+      customerNotificationInsertPolicy.command.toUpperCase() === 'INSERT' &&
+      customerNotificationInsertPolicy.rolesArr.length === 1 &&
+      customerNotificationInsertPolicy.rolesArr[0] === 'hospitality_rls_enforced' &&
+      check.includes("current_setting('app.current_user_id") &&
+      check.includes("current_setting('app.current_customer_id") &&
+      check.includes('recipient_user_id') &&
+      check.includes("recipient_role='customer'") &&
+      check.includes('business_idisnull') &&
+      check.includes('orders') &&
+      check.includes('reservations') &&
+      check.includes('customer_folios');
+    if (!correctlyScoped) {
+      failedChecks.push('notification_insert_scope:032:notifications.customer_self_notifications_insert');
+      reasons.push(
+        'Customer notification INSERT policy must require the customer identity, self recipient, and an associated tenant record (Migration 032).'
       );
     }
   }
@@ -2287,15 +2336,24 @@ export async function verifyProductionSchema020To029(
     failedChecks.push('role:029:hos_app_pool');
     reasons.push('Missing required runtime role hos_app_pool (Migration 029).');
   } else {
-    if (appPoolRole.isSuperuser || appPoolRole.hasBypassRls || appPoolRole.inheritEnabled) {
+    if (
+      appPoolRole.isSuperuser ||
+      appPoolRole.hasBypassRls ||
+      appPoolRole.inheritEnabled ||
+      !appPoolRole.canLogin
+    ) {
       failedChecks.push('role_attrs:029:hos_app_pool');
-      reasons.push('Runtime role hos_app_pool must have NOSUPERUSER NOBYPASSRLS NOINHERIT.');
+      reasons.push('Runtime role hos_app_pool must have LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT.');
     }
-    if (!appPoolRole.hasRlsMember || appPoolRole.hasRlsAmbientUsage) {
+    if (!appPoolRole.hasRlsMember || !appPoolRole.hasRlsSet || appPoolRole.hasRlsAmbientUsage) {
       failedChecks.push('role_membership:029:hos_app_pool_to_hospitality_rls_enforced');
       reasons.push(
-        'Runtime role hos_app_pool must be a NOINHERIT member of hospitality_rls_enforced (MEMBER=true, USAGE=false).'
+        'Runtime role hos_app_pool must be able to SET ROLE hospitality_rls_enforced without ambient USAGE (MEMBER=true, SET=true, USAGE=false).'
       );
+    }
+    if (appPoolRole.ownsPublicTables) {
+      failedChecks.push('role_ownership:029:hos_app_pool');
+      reasons.push('Runtime role hos_app_pool must not own public tables.');
     }
   }
 
@@ -2480,7 +2538,52 @@ export async function applyPgReadinessMigrations(
 }
 
 export function isRestrictedPgRoleEnforced(): boolean {
-  return String(process.env.ENFORCE_RESTRICTED_DB_ROLE || '').trim().toLowerCase() === 'true';
+  const explicitlyEnabled = String(process.env.ENFORCE_RESTRICTED_DB_ROLE || '').trim().toLowerCase() === 'true';
+  const productionDeployment = process.env.NODE_ENV === 'production' && Boolean(process.env.VERCEL);
+  return explicitlyEnabled || productionDeployment;
+}
+
+export function validateRestrictedRuntimeDatabaseUrl(
+  databaseUrl = process.env.DATABASE_URL,
+  supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
+): void {
+  if (!isRestrictedPgRoleEnforced()) return;
+
+  let database: URL;
+  let supabase: URL;
+  try {
+    if (!databaseUrl || !supabaseUrl) throw new Error();
+    database = new URL(databaseUrl);
+    supabase = new URL(supabaseUrl);
+  } catch {
+    throw new Error(
+      'RESTRICTED_DB_CONNECTION_VIOLATION: Production requires a valid DATABASE_URL and NEXT_PUBLIC_SUPABASE_URL.'
+    );
+  }
+
+  const projectRef = supabase.hostname.endsWith('.supabase.co')
+    ? supabase.hostname.slice(0, -'.supabase.co'.length)
+    : '';
+  const expectedLogin = projectRef ? `hos_app_pool.${projectRef}` : '';
+  let login = '';
+  try {
+    login = decodeURIComponent(database.username).split(':', 1)[0];
+  } catch {
+    login = '';
+  }
+  if (
+    !['postgres:', 'postgresql:'].includes(database.protocol) ||
+    !database.hostname.endsWith('.pooler.supabase.com') ||
+    database.port !== '6543' ||
+    database.pathname !== '/postgres' ||
+    !database.password ||
+    !expectedLogin ||
+    login !== expectedLogin
+  ) {
+    throw new Error(
+      'RESTRICTED_DB_CONNECTION_VIOLATION: Production DATABASE_URL must use the project-matched hos_app_pool login through Supavisor transaction pooling on port 6543.'
+    );
+  }
 }
 
 export async function inspectPgRuntimeRole(queryable: PgQueryable): Promise<PgRuntimeRoleDiagnostic> {
@@ -2494,7 +2597,16 @@ export async function inspectPgRuntimeRole(queryable: PgQueryable): Promise<PgRu
        r.rolcreatedb AS can_create_db,
        r.rolcreaterole AS can_create_role,
        r.rolinherit AS inherit_enabled,
-       pg_has_role(current_user, 'hospitality_rls_enforced', 'MEMBER') AS member_of_rls_role
+       pg_has_role(current_user, 'hospitality_rls_enforced', 'MEMBER') AS member_of_rls_role,
+       pg_has_role(current_user, 'hospitality_rls_enforced', 'SET') AS can_set_rls_role,
+       EXISTS (
+         SELECT 1
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public'
+           AND c.relkind IN ('r', 'p')
+           AND c.relowner = r.oid
+       ) AS owns_public_tables
      FROM pg_roles r
      WHERE r.rolname = current_user
      LIMIT 1`
@@ -2509,10 +2621,15 @@ export async function inspectPgRuntimeRole(queryable: PgQueryable): Promise<PgRu
   const canCreateRole = Boolean(row.can_create_role);
   const inheritEnabled = row.inherit_enabled !== false;
   const memberOfRlsRole = Boolean(row.member_of_rls_role);
+  const canSetRlsRole = Boolean(row.can_set_rls_role);
+  const ownsPublicTables = Boolean(row.owns_public_tables);
 
   const reasons: string[] = [];
   if (roleName !== 'hos_app_pool') {
     reasons.push(`Expected runtime role hos_app_pool, connected as ${roleName || 'unknown'}.`);
+  }
+  if (sessionUser !== 'hos_app_pool') {
+    reasons.push('Database connection must authenticate directly as hos_app_pool.');
   }
   if (roleName === 'postgres') {
     reasons.push('Runtime pool is connected as privileged postgres role.');
@@ -2532,6 +2649,12 @@ export async function inspectPgRuntimeRole(queryable: PgQueryable): Promise<PgRu
   if (!memberOfRlsRole) {
     reasons.push('Runtime role is not a member of hospitality_rls_enforced.');
   }
+  if (!canSetRlsRole) {
+    reasons.push('Runtime role cannot SET ROLE hospitality_rls_enforced.');
+  }
+  if (ownsPublicTables) {
+    reasons.push('Runtime role must not own public tables.');
+  }
 
   return {
     dialect: 'postgres',
@@ -2544,6 +2667,8 @@ export async function inspectPgRuntimeRole(queryable: PgQueryable): Promise<PgRu
     canCreateRole,
     inheritEnabled,
     memberOfRlsRole,
+    canSetRlsRole,
+    ownsPublicTables,
     expectedRole: 'hos_app_pool',
     restrictedRuntimeCompliant: reasons.length === 0,
     enforcementMode: isRestrictedPgRoleEnforced() ? 'strict_enforced' : 'advisory',
@@ -2564,6 +2689,8 @@ export async function getPgRuntimeRoleDiagnostic(): Promise<PgRuntimeRoleDiagnos
       canCreateRole: false,
       inheritEnabled: false,
       memberOfRlsRole: false,
+      canSetRlsRole: false,
+      ownsPublicTables: false,
       expectedRole: 'hos_app_pool',
       restrictedRuntimeCompliant: true,
       enforcementMode: isRestrictedPgRoleEnforced() ? 'strict_enforced' : 'advisory',
@@ -2615,15 +2742,19 @@ async function ensurePgReady(pool: Pool): Promise<void> {
         const preview = readiness.reasons.slice(0, 6).join(' ');
         const extra = readiness.reasons.length > 6 ? ` (+${readiness.reasons.length - 6} more)` : '';
         throw new Error(
-          `SCHEMA_READINESS_VIOLATION: Database schema readiness check failed (incomplete schema through Migration 029): ${preview}${extra} Run DBA migrations via DIRECT_URL before starting runtime.`
+          `SCHEMA_READINESS_VIOLATION: Database schema readiness check failed (incomplete schema through Migration 032): ${preview}${extra} Apply the reviewed migrations through the separate authorized migration workflow before starting runtime.`
         );
       }
 
       if (readiness.ready019 && readiness.extendedSchemaDiag && !readiness.extendedSchemaDiag.valid) {
         console.warn(
-          `[DB Schema Advisory] Migrations 020-029 incomplete: ${readiness.extendedSchemaDiag.reasons.slice(0, 4).join(' ')}`
+          `[DB Schema Advisory] Migrations 020-032 incomplete: ${readiness.extendedSchemaDiag.reasons.slice(0, 4).join(' ')}`
         );
         return;
+      }
+
+      if (isRestrictedPgRoleEnforced()) {
+        throw new Error('SCHEMA_READINESS_VIOLATION: Production runtime cannot apply database migrations.');
       }
 
       const existingTables = new Set<string>(
