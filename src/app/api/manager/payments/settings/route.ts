@@ -18,6 +18,7 @@ import {
   PaymentMethodKey,
   saveGatewayConfiguration,
 } from '@/lib/payments/business-config';
+import { assertGatewayActiveOrThrow } from '@/lib/payments/gateway-control';
 import { GatewayProviderId } from '@/lib/payments/providers';
 import { SAAS_FEATURES } from '@/lib/saas/plans';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
@@ -204,10 +205,16 @@ export async function POST(req: NextRequest) {
 
     if (action === 'save_gateway') {
       const provider = body.provider as GatewayProviderId;
-      if (provider !== 'paystack') {
-        return NextResponse.json({ error: 'Unsupported payment gateway provider. Only Paystack is supported.' }, { status: 400 });
+      if (provider !== 'paystack' && provider !== 'flutterwave') {
+        return NextResponse.json({ error: 'Unsupported payment gateway provider.' }, { status: 400 });
       }
       const db = await getDb();
+      await assertGatewayActiveOrThrow(db, provider, {
+        channel: 'manager_save_gateway',
+        businessId: session.businessId,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+      });
       await withTenantTransaction(session.businessId, (tx) =>
         assertSubscriptionAccess(tx, session.businessId, {
           feature: SAAS_FEATURES.PAYMENT_INTEGRATIONS,
@@ -240,9 +247,15 @@ export async function POST(req: NextRequest) {
 
       if (action === 'disconnect_gateway') {
         const provider = body.provider as GatewayProviderId;
-        if (provider !== 'paystack') {
-          return { status: 400, payload: { error: 'Unsupported payment gateway provider. Only Paystack is supported.' } };
+        if (provider !== 'paystack' && provider !== 'flutterwave') {
+          return { status: 400, payload: { error: 'Unsupported payment gateway provider.' } };
         }
+        await assertGatewayActiveOrThrow(tx, provider, {
+          channel: 'manager_disconnect_gateway',
+          businessId: session.businessId,
+          actorUserId: session.userId,
+          actorName: session.fullName,
+        });
         await disconnectGatewayConfig(tx, {
           businessId: session.businessId,
           provider,

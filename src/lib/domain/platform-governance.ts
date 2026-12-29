@@ -17,6 +17,14 @@ import {
 } from '@/lib/auth/platform-rbac';
 import { createNotification, recordAuditLog } from '@/lib/domain/audit';
 import {
+  activatePlatformFlutterwaveGateway,
+  configurePlatformFlutterwaveCredentials,
+  deactivatePlatformFlutterwaveGateway,
+  getCentralizedGatewayControlState,
+  validatePlatformFlutterwaveTestMode,
+  verifyPlatformFlutterwaveReadiness,
+} from '@/lib/payments/gateway-control';
+import {
   canPlatformCallerAccessTicket,
   deriveDefaultTicketRouting,
   listSupportSlaPolicies,
@@ -627,6 +635,7 @@ export async function getPlatformGovernanceWorkspace(db: DbClient, caller: Platf
             maintenanceBanner: '',
             enforceStrictVerification: true,
           },
+          gatewayControl: await getCentralizedGatewayControlState(db),
         }
       : null,
   };
@@ -1920,6 +1929,42 @@ export async function executePlatformGovernanceAction(
           resolutionMinutes: Number(input.resolutionMinutes ?? 480),
           warningThresholdPct: input.warningThresholdPct !== undefined ? Number(input.warningThresholdPct) : 75,
         });
+      }
+
+      if (action === 'configure_flutterwave_gateway') {
+        return configurePlatformFlutterwaveCredentials(tx, caller, {
+          mode: input.mode === 'live' ? 'live' : 'test',
+          publicKey: String(input.publicKey || ''),
+          secretKey: input.secretKey ? String(input.secretKey) : undefined,
+          encryptionKey: input.encryptionKey ? String(input.encryptionKey) : undefined,
+          webhookSecret: input.webhookSecret ? String(input.webhookSecret) : undefined,
+        });
+      }
+
+      if (action === 'validate_flutterwave_test_mode') {
+        return validatePlatformFlutterwaveTestMode(tx, caller, {
+          confirmTestModeValidated: input.confirmTestModeValidated === true,
+          testReference: input.testReference ? String(input.testReference) : undefined,
+        });
+      }
+
+      if (action === 'verify_flutterwave_readiness') {
+        return verifyPlatformFlutterwaveReadiness(tx, caller);
+      }
+
+      if (action === 'activate_flutterwave_gateway') {
+        return activatePlatformFlutterwaveGateway(tx, caller, {
+          confirmActivation: input.confirmActivation === true,
+          confirmationPhrase: input.confirmationPhrase ? String(input.confirmationPhrase) : undefined,
+        });
+      }
+
+      if (action === 'deactivate_flutterwave_gateway') {
+        return deactivatePlatformFlutterwaveGateway(
+          tx,
+          caller,
+          input.reason ? String(input.reason) : undefined
+        );
       }
 
       throw new AuthError('Unknown governance action', 400, 'INVALID_ACTION');

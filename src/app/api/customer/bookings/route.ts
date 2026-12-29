@@ -7,6 +7,7 @@ import {
   validateGuestRegistrationInput,
 } from '@/lib/domain/guest-registration';
 import { createReservation } from '@/lib/domain/reservations';
+import { assertGatewayActiveOrThrow } from '@/lib/payments/gateway-control';
 import { initializePaymentWithProvider } from '@/lib/payments/providers';
 import { isBusinessPaymentMethodEnabled, PaymentMethodKey } from '@/lib/payments/business-config';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
@@ -87,18 +88,22 @@ export async function POST(req: NextRequest) {
     const checkOutDate = String(body.checkOutDate || '');
     const rawPaymentMethod = String(body.paymentMethod || 'paystack');
     if (rawPaymentMethod === 'flutterwave') {
-      return NextResponse.json(
-        { error: 'Flutterwave is no longer supported. Please pay with Paystack or another enabled method.' },
-        { status: 400 }
-      );
+      await assertGatewayActiveOrThrow(db, 'flutterwave', {
+        channel: 'customer_booking_checkout',
+        businessId,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+      });
     }
     const paymentMethod = rawPaymentMethod as
       | 'cash'
       | 'pos_card'
       | 'bank_transfer'
       | 'paystack'
+      | 'flutterwave'
       | 'online';
-    const isOnlineGateway = paymentMethod === 'paystack' || paymentMethod === 'online';
+    const isOnlineGateway =
+      paymentMethod === 'paystack' || paymentMethod === 'flutterwave' || paymentMethod === 'online';
 
     const preflight = await withTenantTransaction(businessId, async (tx) => {
       await assertSubscriptionAccess(tx, businessId);
@@ -106,7 +111,9 @@ export async function POST(req: NextRequest) {
       const methodKey: PaymentMethodKey =
         paymentMethod === 'paystack' || paymentMethod === 'online'
           ? 'paystack'
-          : paymentMethod === 'bank_transfer'
+          : paymentMethod === 'flutterwave'
+            ? 'flutterwave'
+            : paymentMethod === 'bank_transfer'
             ? 'bank_transfer'
             : paymentMethod === 'pos_card'
               ? 'pos_card'
@@ -215,7 +222,10 @@ export async function POST(req: NextRequest) {
     const appBase = (process.env.NEXT_PUBLIC_APP_URL || '').trim().replace(/\/$/, '') || req.nextUrl.origin;
     const paymentGateway = await initializePaymentWithProvider(db, {
       businessId,
-      provider: paymentMethod === 'online' ? 'paystack' : (paymentMethod as 'paystack' | 'cash' | 'pos_card' | 'bank_transfer'),
+      provider:
+        paymentMethod === 'online'
+          ? 'paystack'
+          : (paymentMethod as 'paystack' | 'flutterwave' | 'cash' | 'pos_card' | 'bank_transfer'),
       amount: result.totalAmount,
       currency: biz?.currency || 'NGN',
       customerEmail: guestData.email || session.email,

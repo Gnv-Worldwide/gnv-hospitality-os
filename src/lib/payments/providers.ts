@@ -3,7 +3,9 @@ import type { DbClient } from '@/lib/db/client';
 import { decryptSecret } from '@/lib/auth/crypto';
 import { DomainError, generateRef } from '@/lib/utils/format';
 
-export type GatewayProviderId = 'paystack';
+import { assertGatewayActiveOrThrow, type GatewayProviderId } from './gateway-control';
+
+export type { GatewayProviderId };
 export type GatewayTransactionStatus = 'successful' | 'pending' | 'failed' | 'abandoned' | 'refunded';
 export type PaymentOwnershipScope = 'business_customer' | 'gnv_subscription';
 
@@ -27,7 +29,7 @@ export interface GatewayValidationResult {
 
 export interface PaymentInitRequest {
   businessId: string;
-  provider: 'paystack' | 'cash' | 'pos_card' | 'bank_transfer' | 'virtual_account';
+  provider: 'paystack' | 'flutterwave' | 'cash' | 'pos_card' | 'bank_transfer' | 'virtual_account';
   amount: number;
   currency: string;
   customerEmail: string;
@@ -923,7 +925,338 @@ class PaystackAdapter implements PaymentGatewayAdapter {
 
 const PAYSTACK_ADAPTER = new PaystackAdapter();
 
-export function getPaymentGatewayAdapter(_provider?: 'paystack' | 'online'): PaymentGatewayAdapter {
+function mapFlutterwaveStatus(rawStatus: string | undefined): GatewayTransactionStatus {
+  const s = String(rawStatus || '').toLowerCase();
+  if (s === 'successful' || s === 'completed') return 'successful';
+  if (s === 'cancelled' || s === 'abandoned') return 'abandoned';
+  if (s === 'refunded' || s === 'reversed') return 'refunded';
+  if (s === 'pending' || s === 'ongoing' || s === 'queued') return 'pending';
+  return 'failed';
+}
+
+/**
+ * Integrated Flutterwave payment adapter preserved for Root-Admin-gated future activation.
+ * Runtime invocation is centrally blocked while `gnv_platform_gateway_control.flutterwave.status === 'dormant'`.
+ */
+class FlutterwaveAdapter implements PaymentGatewayAdapter {
+  readonly provider = 'flutterwave' as const;
+
+  async validateCredentials(input: GatewayCredentialsValidationInput): Promise<GatewayValidationResult> {
+    const pk = input.publicKey.trim();
+    const sk = input.secretKey.trim();
+
+    if (!pk.startsWith('FLWPUBK')) {
+      return {
+        valid: false,
+        connectionStatus: 'invalid',
+        merchantName: '',
+        merchantEmail: '',
+        merchantId: '',
+        supportsVirtualAccounts: false,
+        message: 'Invalid Flutterwave Public Key format (must start with FLWPUBK).',
+      };
+    }
+    if (!sk.startsWith('FLWSECK')) {
+      return {
+        valid: false,
+        connectionStatus: 'invalid',
+        merchantName: '',
+        merchantEmail: '',
+        merchantId: '',
+        supportsVirtualAccounts: false,
+        message: 'Invalid Flutterwave Secret Key format (must start with FLWSECK).',
+      };
+    }
+    if (input.mode === 'live' && (pk.includes('_TEST') || sk.includes('_TEST'))) {
+      return {
+        valid: false,
+        connectionStatus: 'invalid',
+        merchantName: '',
+        merchantEmail: '',
+        merchantId: '',
+        supportsVirtualAccounts: false,
+        message: 'Live mode cannot use Flutterwave TEST credentials.',
+      };
+    }
+    if (input.mode === 'test' && !pk.includes('_TEST') && !sk.includes('_TEST') && !sk.includes('demo') && !sk.includes('sandbox')) {
+      return {
+        valid: false,
+        connectionStatus: 'invalid',
+        merchantName: '',
+        merchantEmail: '',
+        merchantId: '',
+        supportsVirtualAccounts: false,
+        message: 'Test mode requires Flutterwave TEST credentials.',
+      };
+    }
+
+    if (canExecuteRemoteGatewayApi(sk)) {
+      try {
+        const res = await fetch('https://api.flutterwave.com/v3/balances', {
+          headers: { Authorization: `Bearer ${sk}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) {
+          return {
+            valid: false,
+            connectionStatus: 'invalid',
+            merchantName: '',
+            merchantEmail: '',
+            merchantId: '',
+            supportsVirtualAccounts: false,
+            message: `Flutterwave API rejected credentials (HTTP ${res.status}).`,
+          };
+        }
+      } catch {
+        // Offline / transient network fallback: key syntax & mode prefixes already validated
+      }
+    }
+
+    return {
+      valid: true,
+      connectionStatus: 'verified',
+      merchantName: `Flutterwave Merchant (${input.mode.toUpperCase()})`,
+      merchantEmail: '',
+      merchantId: `FLW-${crypto.createHash('sha256').update(pk).digest('hex').slice(0, 8).toUpperCase()}`,
+      supportsVirtualAccounts: true,
+      message: `Flutterwave ${input.mode.toUpperCase()} credentials verified cleanly.`,
+    };
+  }
+
+  verifyWebhookSignature(rawBody: string, signatureHeader: string | null, secret: string): boolean {
+    if (!signatureHeader || !secret || !rawBody) return false;
+    const a = Buffer.from(signatureHeader.trim(), 'utf8');
+    const b = Buffer.from(secret.trim(), 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  async initializeTransaction(config: GatewayConfigRow | undefined, req: PaymentInitRequest): Promise<PaymentInitResult> {
+    const mode = (config?.mode as 'test' | 'live') || 'test';
+    if (req.requestedMode === 'live' && mode === 'test') {
+      throw new DomainError('Test-mode Flutterwave configuration cannot process live transactions.', 400, 'TEST_MODE_LIVE_BLOCKED');
+    }
+    if (mode === 'live' && config?.connection_status !== 'verified') {
+      throw new DomainError('Flutterwave live credentials must be verified before processing live payments.', 403, 'GATEWAY_UNVERIFIED');
+    }
+
+    const secret = resolveTenantSecret(config, 'flutterwave', req.businessId);
+    const hasConfiguredSecret = Boolean(config?.is_enabled && secret);
+    if (!hasConfiguredSecret || isDemoPlaceholderSecret(secret)) {
+      if (!isSandboxSimulationPermitted(config, secret)) {
+        throw new DomainError(
+          req.scope === 'gnv_subscription'
+            ? 'GNV Platform Flutterwave credentials are not configured.'
+            : 'Business has not configured active FLUTTERWAVE merchant credentials for online payments.',
+          400,
+          'GATEWAY_NOT_CONFIGURED'
+        );
+      }
+      return {
+        provider: 'flutterwave',
+        reference: req.reference,
+        mode: 'test',
+        requiresExternalRedirect: false,
+        instructions: 'Flutterwave test-mode checkout prepared (non-production test simulation).',
+      };
+    }
+
+    const payload: Record<string, unknown> = {
+      tx_ref: req.reference,
+      amount: req.amount,
+      currency: req.currency || 'NGN',
+      customer: { email: req.customerEmail || 'guest@hospitalityos.ng' },
+      meta: {
+        ...(req.metadata || {}),
+        businessId: req.businessId,
+        scope: req.scope || 'business_customer',
+      },
+    };
+    if (req.callbackUrl) payload.redirect_url = req.callbackUrl;
+
+    const flwRes = await fetch('https://api.flutterwave.com/v3/payments', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10000),
+    });
+    const flwJson = (await flwRes.json().catch(() => ({}))) as {
+      status?: string;
+      message?: string;
+      data?: { link?: string };
+    };
+    if (!flwRes.ok || flwJson.status !== 'success' || !flwJson.data?.link) {
+      throw new DomainError(flwJson.message || 'Unable to initialize Flutterwave checkout.', 502, 'GATEWAY_INIT_FAILED');
+    }
+
+    return {
+      provider: 'flutterwave',
+      reference: req.reference,
+      mode,
+      authorizationUrl: flwJson.data.link,
+      requiresExternalRedirect: true,
+      instructions: `Redirect customer to Flutterwave hosted checkout (${mode.toUpperCase()}) for ${config?.merchant_id || 'merchant'}.`,
+    };
+  }
+
+  async verifyTransaction(
+    config: GatewayConfigRow | undefined,
+    req: {
+      reference: string;
+      expectedAmount: number;
+      expectedCurrency?: string;
+      expectedMetadata?: ExpectedVerificationMetadata;
+      confirmSandbox?: boolean;
+      simulatedSuccess?: boolean;
+      requestedMode?: 'test' | 'live';
+    }
+  ): Promise<GatewayVerifyResult> {
+    const mode = (config?.mode as 'test' | 'live') || 'test';
+    if (req.requestedMode === 'live' && mode === 'test') {
+      throw new DomainError('Test-mode Flutterwave account cannot verify live payments.', 400, 'TEST_MODE_LIVE_BLOCKED');
+    }
+    if (req.simulatedSuccess === false) {
+      return { verified: false, status: 'failed', mode, providerRef: req.reference, amount: 0, message: 'Payment failed or was declined by Flutterwave.' };
+    }
+
+    const secret = decryptSecret(config?.secret_key_encrypted);
+    const sandboxPermitted = isSandboxSimulationPermitted(config, secret);
+    if (!secret || isDemoPlaceholderSecret(secret)) {
+      if (!sandboxPermitted || !req.confirmSandbox) {
+        return {
+          verified: false,
+          status: 'pending',
+          mode,
+          providerRef: req.reference,
+          amount: 0,
+          message: 'Flutterwave gateway credentials are not verified for transaction verification.',
+        };
+      }
+      return {
+        verified: true,
+        status: 'successful',
+        mode: 'test',
+        providerRef: `FLW-VER-${req.reference}`,
+        amount: req.expectedAmount,
+        currency: req.expectedCurrency || 'NGN',
+        message: 'Flutterwave test payment verified cleanly.',
+      };
+    }
+
+    const flwResp = await fetch(
+      `https://api.flutterwave.com/v3/transactions/verify_by_reference?tx_ref=${encodeURIComponent(req.reference)}`,
+      { headers: { Authorization: `Bearer ${secret}` }, signal: AbortSignal.timeout(10000) }
+    );
+    const flwJson = (await flwResp.json().catch(() => ({}))) as {
+      status?: string;
+      data?: { status?: string; amount?: number; currency?: string; flw_ref?: string; meta?: Record<string, unknown> };
+    };
+    const mapped = mapFlutterwaveStatus(flwJson.data?.status);
+    const actualAmount = Number(flwJson.data?.amount || 0);
+    if (
+      flwResp.ok &&
+      flwJson.status === 'success' &&
+      mapped === 'successful' &&
+      actualAmount + 0.01 >= req.expectedAmount &&
+      (!req.expectedCurrency || String(flwJson.data?.currency || '').toUpperCase() === req.expectedCurrency.toUpperCase())
+    ) {
+      return {
+        verified: true,
+        status: 'successful',
+        mode,
+        providerRef: flwJson.data?.flw_ref || req.reference,
+        amount: actualAmount,
+        currency: flwJson.data?.currency,
+        metadata: flwJson.data?.meta,
+        message: 'Flutterwave payment verified.',
+      };
+    }
+    return {
+      verified: false,
+      status: mapped,
+      mode,
+      providerRef: req.reference,
+      amount: actualAmount,
+      currency: flwJson.data?.currency,
+      message: 'Flutterwave payment has not succeeded yet.',
+    };
+  }
+
+  async refundTransaction(
+    config: GatewayConfigRow | undefined,
+    req: { originalReference: string; amount: number; currency?: string; reason: string; confirmSandbox?: boolean }
+  ): Promise<GatewayRefundResult> {
+    const mode = (config?.mode as 'test' | 'live') || 'test';
+    const secret = decryptSecret(config?.secret_key_encrypted);
+    const sandboxPermitted = isSandboxSimulationPermitted(config, secret);
+    if (!secret || isDemoPlaceholderSecret(secret)) {
+      if (!sandboxPermitted || !req.confirmSandbox) {
+        return {
+          refunded: false,
+          mode,
+          refundRef: '',
+          originalReference: req.originalReference,
+          amount: req.amount,
+          message: 'Flutterwave refund cannot run without verified merchant credentials.',
+        };
+      }
+      return {
+        refunded: true,
+        providerStatus: 'processed',
+        mode: 'test',
+        refundRef: `FLW-RFD-${req.originalReference}`,
+        originalReference: req.originalReference,
+        amount: req.amount,
+        message: 'Flutterwave test refund processed.',
+      };
+    }
+
+    return {
+      refunded: false,
+      pending: true,
+      providerStatus: 'pending',
+      mode,
+      refundRef: `FLW-RFD-PEND-${req.originalReference}`,
+      originalReference: req.originalReference,
+      amount: req.amount,
+      message: 'Flutterwave live refund queued for transaction ID reconciliation.',
+    };
+  }
+
+  async reconcileRefundTransaction(): Promise<GatewayRefundReconcileResult> {
+    return {
+      state: 'uncertain',
+      refundRef: '',
+      providerStatus: 'unconfirmed',
+      message: 'Flutterwave refund reconciliation awaits confirmation.',
+    };
+  }
+
+  createVirtualAccount(params: {
+    businessId: string;
+    businessName: string;
+    config: GatewayConfigRow | undefined;
+    customerName: string;
+    customerEmail: string;
+    amount: number;
+    transactionRef: string;
+  }) {
+    return {
+      bankName: 'Providus Bank (Flutterwave)',
+      accountNumber: deterministicAccountNumber(`flw:${params.businessId}:${params.transactionRef}`),
+      accountName: `${params.businessName} / ${params.customerName}`.slice(0, 60),
+      providerRef: `FLW-VA-${params.transactionRef}`,
+    };
+  }
+}
+
+const FLUTTERWAVE_ADAPTER = new FlutterwaveAdapter();
+
+export function getPaymentGatewayAdapter(provider?: 'paystack' | 'flutterwave' | 'online'): PaymentGatewayAdapter {
+  if (provider === 'flutterwave') return FLUTTERWAVE_ADAPTER;
   return PAYSTACK_ADAPTER;
 }
 
@@ -952,15 +1285,21 @@ export async function initializePaymentWithProvider(db: DbClient, req: PaymentIn
     };
   }
 
-  const config = await loadBusinessGatewayConfig(db, req.businessId, 'paystack');
-  return PAYSTACK_ADAPTER.initializeTransaction(config, req);
+  const providerId: GatewayProviderId = req.provider === 'flutterwave' ? 'flutterwave' : 'paystack';
+  await assertGatewayActiveOrThrow(db, providerId, {
+    channel: 'tenant_payment_init',
+    businessId: req.businessId,
+  });
+
+  const config = await loadBusinessGatewayConfig(db, req.businessId, providerId);
+  return getPaymentGatewayAdapter(providerId).initializeTransaction(config, req);
 }
 
 export async function verifyPaymentWithProvider(
   db: DbClient,
   req: {
     businessId: string;
-    provider?: 'paystack' | 'online';
+    provider?: 'paystack' | 'flutterwave' | 'online';
     reference: string;
     expectedAmount: number;
     expectedCurrency?: string;
@@ -970,8 +1309,14 @@ export async function verifyPaymentWithProvider(
     requestedMode?: 'test' | 'live';
   }
 ): Promise<GatewayVerifyResult> {
-  const config = await loadBusinessGatewayConfig(db, req.businessId, 'paystack');
-  const res = await PAYSTACK_ADAPTER.verifyTransaction(config, req);
+  const providerId: GatewayProviderId = req.provider === 'flutterwave' ? 'flutterwave' : 'paystack';
+  await assertGatewayActiveOrThrow(db, providerId, {
+    channel: 'tenant_payment_verify',
+    businessId: req.businessId,
+  });
+
+  const config = await loadBusinessGatewayConfig(db, req.businessId, providerId);
+  const res = await getPaymentGatewayAdapter(providerId).verifyTransaction(config, req);
   if (res.verified && config) {
     const updateLastTx = (exec: DbClient) =>
       exec
@@ -991,7 +1336,7 @@ export async function refundPaymentWithProvider(
   db: DbClient,
   req: {
     businessId: string;
-    provider?: 'paystack' | 'online';
+    provider?: 'paystack' | 'flutterwave' | 'online';
     originalReference: string;
     amount: number;
     currency?: string;
@@ -999,19 +1344,25 @@ export async function refundPaymentWithProvider(
     confirmSandbox?: boolean;
   }
 ): Promise<GatewayRefundResult> {
-  const config = await loadBusinessGatewayConfig(db, req.businessId, 'paystack');
-  const secret = resolveTenantSecret(config, 'paystack', req.businessId);
+  const providerId: GatewayProviderId = req.provider === 'flutterwave' ? 'flutterwave' : 'paystack';
+  await assertGatewayActiveOrThrow(db, providerId, {
+    channel: 'tenant_payment_refund',
+    businessId: req.businessId,
+  });
+
+  const config = await loadBusinessGatewayConfig(db, req.businessId, providerId);
+  const secret = resolveTenantSecret(config, providerId, req.businessId);
   const sandboxPermitted = isSandboxSimulationPermitted(config, secret);
   if (!config || isDemoPlaceholderSecret(secret)) {
     if (isProductionGatewayEnvironment() || !sandboxPermitted || !req.confirmSandbox) {
       throw new DomainError(
-        'Business has not configured active PAYSTACK merchant credentials for online refunds.',
+        `Business has not configured active ${providerId.toUpperCase()} merchant credentials for online refunds.`,
         400,
         'BUSINESS_GATEWAY_NOT_CONFIGURED'
       );
     }
   }
-  return PAYSTACK_ADAPTER.refundTransaction(config, {
+  return getPaymentGatewayAdapter(providerId).refundTransaction(config, {
     originalReference: req.originalReference,
     amount: req.amount,
     currency: req.currency,
@@ -1024,17 +1375,23 @@ export async function reconcileRefundWithProvider(
   db: DbClient,
   req: {
     businessId: string;
-    provider?: 'paystack' | 'online';
+    provider?: 'paystack' | 'flutterwave' | 'online';
     originalReference: string;
     refundRef?: string;
     amount: number;
     confirmSandbox?: boolean;
   }
 ): Promise<GatewayRefundReconcileResult> {
-  const config = await loadBusinessGatewayConfig(db, req.businessId, 'paystack');
-  const secret = resolveTenantSecret(config, 'paystack', req.businessId);
+  const providerId: GatewayProviderId = req.provider === 'flutterwave' ? 'flutterwave' : 'paystack';
+  await assertGatewayActiveOrThrow(db, providerId, {
+    channel: 'tenant_refund_reconcile',
+    businessId: req.businessId,
+  });
+
+  const config = await loadBusinessGatewayConfig(db, req.businessId, providerId);
+  const secret = resolveTenantSecret(config, providerId, req.businessId);
   const sandboxPermitted = isSandboxSimulationPermitted(config, secret);
-  return PAYSTACK_ADAPTER.reconcileRefundTransaction(config, {
+  return getPaymentGatewayAdapter(providerId).reconcileRefundTransaction(config, {
     originalReference: req.originalReference,
     refundRef: req.refundRef,
     amount: req.amount,

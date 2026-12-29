@@ -5,6 +5,7 @@ import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { generateLicenceCertificateData, verifyBusinessLicenceServerSide } from '@/lib/saas/licensing';
 import { listSubscriptionPlans } from '@/lib/saas/plans';
+import { assertGatewayActiveOrThrow, type GatewayProviderId } from '@/lib/payments/gateway-control';
 import {
   createSubscriptionInvoice,
   getBusinessSubscriptionSummary,
@@ -57,19 +58,19 @@ export async function POST(req: NextRequest) {
     const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
     const action = String(body.action || '');
 
-    if (action === 'initiate_gateway' && body.provider === 'flutterwave') {
-      return NextResponse.json(
-        { error: 'Flutterwave has been removed. Only Paystack is supported for subscription billing.' },
-        { status: 400 }
-      );
-    }
-
     if (action === 'initiate_gateway') {
       const db = await getDb();
+      const provider = (body.provider === 'flutterwave' ? 'flutterwave' : 'paystack') as GatewayProviderId;
+      await assertGatewayActiveOrThrow(db, provider, {
+        channel: 'tenant_subscription_checkout',
+        businessId: session.businessId,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+      });
       const init = await initiateGnvSubscriptionGatewayPayment(db, {
         businessId: session.businessId,
         invoiceId: String(body.invoiceId || ''),
-        provider: 'paystack',
+        provider,
         payerEmail: String(body.payerEmail || session.email),
         callbackUrl: body.callbackUrl ? String(body.callbackUrl) : undefined,
       });

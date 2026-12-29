@@ -1426,6 +1426,23 @@ export function PlatformAuditSecurityAndAccountPanel({
   activeSessions: Array<Record<string, unknown>>;
   platformSettings: {
     opsConfig?: { supportEmail?: string; supportPhone?: string; maintenanceBanner?: string; enforceStrictVerification?: boolean };
+    gatewayControl?: {
+      paystack?: { enabled: boolean; status: string; productionReady: boolean };
+      flutterwave?: {
+        enabled: boolean;
+        status: string;
+        customerAccessible: boolean;
+        webhookProcessingEnabled: boolean;
+        credentialsConfigured: boolean;
+        credentialsVerified: boolean;
+        testModeValidated: boolean;
+        readinessChecksPassed: boolean;
+        mode: string;
+        activatedByName?: string | null;
+        activatedAt?: string | null;
+        notice: string;
+      };
+    };
   } | null;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, isErr?: boolean) => void;
@@ -1435,6 +1452,13 @@ export function PlatformAuditSecurityAndAccountPanel({
     supportPhone: platformSettings?.opsConfig?.supportPhone || '',
     maintenanceBanner: platformSettings?.opsConfig?.maintenanceBanner || '',
     enforceStrictVerification: Boolean(platformSettings?.opsConfig?.enforceStrictVerification ?? true),
+  });
+  const [flwForm, setFlwForm] = useState({
+    mode: 'test' as 'test' | 'live',
+    publicKey: '',
+    secretKey: '',
+    webhookSecret: '',
+    confirmationPhrase: '',
   });
   const [busy, setBusy] = useState(false);
 
@@ -1623,6 +1647,161 @@ export function PlatformAuditSecurityAndAccountPanel({
             Save Platform Settings
           </button>
         </form>
+
+        <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4">
+          <h3 className="text-sm font-bold">Centralized Payment Gateway Control</h3>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3.5 space-y-1">
+              <div className="flex items-center justify-between">
+                <strong className="text-emerald-300">Paystack</strong>
+                <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 text-[10px] font-bold uppercase">
+                  Active
+                </span>
+              </div>
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                Production Ready:{' '}
+                <strong>{platformSettings?.gatewayControl?.paystack?.productionReady ? 'Verified' : 'Check env/merchant keys'}</strong>
+              </div>
+            </div>
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3.5 space-y-1">
+              <div className="flex items-center justify-between">
+                <strong className="text-amber-300">Flutterwave</strong>
+                <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 text-[10px] font-bold uppercase">
+                  {platformSettings?.gatewayControl?.flutterwave?.enabled ? 'Active' : 'Dormant'}
+                </span>
+              </div>
+              <div className="text-[11px] text-[var(--text-secondary)]">
+                {platformSettings?.gatewayControl?.flutterwave?.notice ||
+                  'Flutterwave integration is prepared but currently inactive. Contact GNV platform administration for activation.'}
+              </div>
+            </div>
+          </div>
+
+          {callerAuthority.isRootAdmin && (
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] p-4 space-y-3">
+              <div className="font-semibold text-[var(--text-primary)]">
+                Root Admin Staged Flutterwave Activation Checklist
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                <div>1. Credentials: <strong>{platformSettings?.gatewayControl?.flutterwave?.credentialsVerified ? 'Verified' : 'Pending'}</strong></div>
+                <div>2. Test Validation: <strong>{platformSettings?.gatewayControl?.flutterwave?.testModeValidated ? 'Passed' : 'Pending'}</strong></div>
+                <div>3. Readiness Checks: <strong>{platformSettings?.gatewayControl?.flutterwave?.readinessChecksPassed ? 'Passed' : 'Pending'}</strong></div>
+                <div>4. Root Activation: <strong>{platformSettings?.gatewayControl?.flutterwave?.enabled ? 'Enabled' : 'Dormant'}</strong></div>
+              </div>
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  await runGov(
+                    {
+                      action: 'configure_flutterwave_gateway',
+                      mode: flwForm.mode,
+                      publicKey: flwForm.publicKey,
+                      secretKey: flwForm.secretKey || undefined,
+                      webhookSecret: flwForm.webhookSecret || undefined,
+                    },
+                    'Flutterwave credentials verified & encrypted cleanly (remains DORMANT).'
+                  );
+                  setFlwForm((f) => ({ ...f, secretKey: '', webhookSecret: '' }));
+                }}
+                className="grid grid-cols-1 sm:grid-cols-2 gap-2"
+              >
+                <select
+                  value={flwForm.mode}
+                  onChange={(e) => setFlwForm((f) => ({ ...f, mode: e.target.value === 'live' ? 'live' : 'test' }))}
+                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2"
+                >
+                  <option value="test">Test Mode</option>
+                  <option value="live">Live Mode</option>
+                </select>
+                <input
+                  placeholder="Flutterwave Public Key (FLWPUBK...)"
+                  value={flwForm.publicKey}
+                  onChange={(e) => setFlwForm((f) => ({ ...f, publicKey: e.target.value }))}
+                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono"
+                />
+                <input
+                  type="password"
+                  placeholder="Flutterwave Secret Key (FLWSECK...)"
+                  value={flwForm.secretKey}
+                  onChange={(e) => setFlwForm((f) => ({ ...f, secretKey: e.target.value }))}
+                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono"
+                />
+                <input
+                  type="password"
+                  placeholder="Webhook Secret Hash (verif-hash)"
+                  value={flwForm.webhookSecret}
+                  onChange={(e) => setFlwForm((f) => ({ ...f, webhookSecret: e.target.value }))}
+                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono"
+                />
+                <div className="sm:col-span-2 flex flex-wrap gap-2">
+                  <button type="submit" disabled={busy} className="rounded-lg bg-slate-700 text-white px-3 py-1.5 font-semibold">
+                    Save &amp; Verify Credentials (Keep Dormant)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      runGov(
+                        { action: 'validate_flutterwave_test_mode', confirmTestModeValidated: true },
+                        'Flutterwave test-mode validation recorded.'
+                      )
+                    }
+                    className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 font-semibold"
+                  >
+                    Mark Test-Mode Validated
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      runGov({ action: 'verify_flutterwave_readiness' }, 'Flutterwave production readiness verified.')
+                    }
+                    className="rounded-lg border border-[var(--border-subtle)] px-3 py-1.5 font-semibold"
+                  >
+                    Run Readiness Check
+                  </button>
+                </div>
+              </form>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <input
+                  placeholder="Type ACTIVATE FLUTTERWAVE to confirm"
+                  value={flwForm.confirmationPhrase}
+                  onChange={(e) => setFlwForm((f) => ({ ...f, confirmationPhrase: e.target.value }))}
+                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono"
+                />
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    runGov(
+                      {
+                        action: 'activate_flutterwave_gateway',
+                        confirmActivation: true,
+                        confirmationPhrase: flwForm.confirmationPhrase,
+                      },
+                      'Flutterwave gateway explicitly activated by Root Admin.'
+                    )
+                  }
+                  className="rounded-lg bg-emerald-600 text-white px-3 py-1.5 font-semibold"
+                >
+                  Confirm &amp; Activate Flutterwave
+                </button>
+                {platformSettings?.gatewayControl?.flutterwave?.enabled && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      runGov({ action: 'deactivate_flutterwave_gateway', reason: 'Disabled by Root Admin' }, 'Flutterwave returned to Dormant.')
+                    }
+                    className="rounded-lg border border-rose-500/40 text-rose-300 px-3 py-1.5 font-semibold"
+                  >
+                    Return to Dormant
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
 
         {activeSessions.length > 0 && (
           <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">

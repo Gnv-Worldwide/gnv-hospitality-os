@@ -3,6 +3,7 @@ import { getDb, withCustomerTransaction, withTenantTransaction } from '@/lib/db/
 import { requireSession } from '@/lib/auth/session';
 import { createAndRouteOrder } from '@/lib/domain/orders';
 import { calculateDeliveryQuote } from '@/lib/domain/delivery';
+import { assertGatewayActiveOrThrow } from '@/lib/payments/gateway-control';
 import { initializePaymentWithProvider } from '@/lib/payments/providers';
 import { isBusinessPaymentMethodEnabled, PaymentMethodKey } from '@/lib/payments/business-config';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
@@ -241,21 +242,30 @@ export async function POST(req: NextRequest) {
     }
     const rawChoice = String(body.paymentChoice || body.paymentMethod || 'online_paystack');
     if (rawChoice === 'flutterwave' || rawChoice === 'online_flutterwave') {
-      return NextResponse.json(
-        { error: 'Flutterwave is no longer supported. Please select Paystack or another enabled payment method.' },
-        { status: 400 }
-      );
+      await assertGatewayActiveOrThrow(db, 'flutterwave', {
+        channel: 'customer_order_checkout',
+        businessId,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+      });
     }
-    const paymentChoice = rawChoice === 'paystack' ? 'online_paystack' : rawChoice;
+    const paymentChoice =
+      rawChoice === 'paystack'
+        ? 'online_paystack'
+        : rawChoice === 'flutterwave'
+          ? 'online_flutterwave'
+          : rawChoice;
 
-    const gatewayProvider: 'paystack' | 'cash' | 'bank_transfer' =
+    const gatewayProvider: 'paystack' | 'flutterwave' | 'cash' | 'bank_transfer' =
       paymentChoice === 'online_paystack'
         ? 'paystack'
-        : paymentChoice === 'bank_transfer'
-          ? 'bank_transfer'
-          : 'cash';
+        : paymentChoice === 'online_flutterwave'
+          ? 'flutterwave'
+          : paymentChoice === 'bank_transfer'
+            ? 'bank_transfer'
+            : 'cash';
 
-    const isOnlineGateway = paymentChoice === 'online_paystack';
+    const isOnlineGateway = paymentChoice === 'online_paystack' || paymentChoice === 'online_flutterwave';
     const gatewayRef = isOnlineGateway ? generateRef('GW') : '';
 
     const orderType = (body.orderType || 'dine_in') as
@@ -301,7 +311,9 @@ export async function POST(req: NextRequest) {
         const methodCheckKey: PaymentMethodKey =
           paymentChoice === 'online_paystack'
             ? 'paystack'
-            : paymentChoice === 'bank_transfer'
+            : paymentChoice === 'online_flutterwave'
+              ? 'flutterwave'
+              : paymentChoice === 'bank_transfer'
               ? 'bank_transfer'
               : paymentChoice === 'virtual_account'
                 ? 'virtual_account'

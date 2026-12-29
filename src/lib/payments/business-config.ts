@@ -4,9 +4,14 @@ import { encryptSecret, maskSecret, decryptSecret } from '@/lib/auth/crypto';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { DomainError, safeJsonParse } from '@/lib/utils/format';
 import { GatewayConfigRow, GatewayProviderId, getPaymentGatewayAdapter } from './providers';
+import {
+  assertGatewayActiveOrThrow,
+  getCentralizedGatewayControlState,
+} from './gateway-control';
 
 export type PaymentMethodKey =
   | 'paystack'
+  | 'flutterwave'
   | 'bank_transfer'
   | 'virtual_account'
   | 'cash'
@@ -121,17 +126,31 @@ export async function getPublicCheckoutPaymentConfig(db: DbClient, businessId: s
     .all(businessId)) as Array<Record<string, unknown>>;
 
   const paystackCfg = providerConfigs.find((p) => p.provider === 'paystack');
+  const flwCfg = providerConfigs.find((p) => p.provider === 'flutterwave');
+  const gatewayControl = await getCentralizedGatewayControlState(db);
+  const flwAccessible = gatewayControl.flutterwave.customerAccessible;
 
   const methods = methodRows
-    .filter((m) => m.method_key !== 'flutterwave')
+    .filter((m) => m.method_key !== 'flutterwave' || flwAccessible)
     .map((m) => ({
       key: m.method_key as PaymentMethodKey,
       enabled:
         Number(m.is_enabled) === 1 &&
-        (m.method_key !== 'bank_transfer' || bankAccounts.length > 0),
+        (m.method_key !== 'bank_transfer' || bankAccounts.length > 0) &&
+        (m.method_key !== 'flutterwave' || flwAccessible),
       displayName: m.display_name,
-      mode: m.method_key === 'paystack' ? paystackCfg?.mode || 'test' : undefined,
-      publicKey: m.method_key === 'paystack' ? paystackCfg?.public_key || '' : undefined,
+      mode:
+        m.method_key === 'paystack'
+          ? paystackCfg?.mode || 'test'
+          : m.method_key === 'flutterwave'
+            ? flwCfg?.mode || 'test'
+            : undefined,
+      publicKey:
+        m.method_key === 'paystack'
+          ? paystackCfg?.public_key || ''
+          : m.method_key === 'flutterwave' && flwAccessible
+            ? flwCfg?.public_key || ''
+            : undefined,
     }));
 
   return {
@@ -146,6 +165,11 @@ export async function getPublicCheckoutPaymentConfig(db: DbClient, businessId: s
 }
 
 export async function getManagerPaymentSettings(db: DbClient, businessId: string) {
+  const gatewayControl = await getCentralizedGatewayControlState(db);
+  const activeProviderIds: GatewayProviderId[] = gatewayControl.flutterwave.enabled
+    ? ['paystack', 'flutterwave']
+    : ['paystack'];
+
   const run = async (exec: DbClient) => {
     await ensureDefaultBusinessPaymentMethods(exec, businessId);
 
@@ -157,7 +181,7 @@ export async function getManagerPaymentSettings(db: DbClient, businessId: string
       .prepare(`SELECT * FROM payment_provider_configs WHERE business_id = ?`)
       .all(businessId)) as unknown as GatewayConfigRow[];
 
-    const gateways = (['paystack'] as GatewayProviderId[]).map((provider) => {
+    const gateways = activeProviderIds.map((provider) => {
       const row = gwRaw.find((r) => r.provider === provider);
       const decSecret = decryptSecret(row?.secret_key_encrypted);
       const decEnc = decryptSecret(row?.encryption_key_encrypted);
@@ -192,7 +216,11 @@ export async function getManagerPaymentSettings(db: DbClient, businessId: string
       .all(businessId);
 
     const methods = await exec
-      .prepare(`SELECT * FROM business_payment_methods WHERE business_id = ? AND method_key != 'flutterwave' ORDER BY method_key ASC`)
+      .prepare(
+        gatewayControl.flutterwave.customerAccessible
+          ? `SELECT * FROM business_payment_methods WHERE business_id = ? ORDER BY method_key ASC`
+          : `SELECT * FROM business_payment_methods WHERE business_id = ? AND method_key != 'flutterwave' ORDER BY method_key ASC`
+      )
       .all(businessId);
 
     const pendingTransfers = await exec
@@ -261,6 +289,18 @@ export async function getManagerPaymentSettings(db: DbClient, businessId: string
     return {
       business: biz,
       gateways,
+      gatewayControl,
+      dormantGateways: gatewayControl.flutterwave.enabled
+        ? []
+        : [
+            {
+              provider: 'flutterwave' as const,
+              integrated: true,
+              enabled: false,
+              status: 'dormant' as const,
+              message: gatewayControl.flutterwave.notice,
+            },
+          ],
       bankAccounts,
       methods,
       pendingTransfers,
@@ -293,6 +333,13 @@ export async function saveGatewayConfiguration(
     actorName: string;
   }
 ) {
+  await assertGatewayActiveOrThrow(db, params.provider, {
+    channel: 'tenant_gateway_config',
+    businessId: params.businessId,
+    actorUserId: params.actorUserId,
+    actorName: params.actorName,
+  });
+
   const existing = (await (db.dialect === 'postgres' && !db.rlsContext
     ? withTenantTransaction(params.businessId, (tx) =>
         tx.prepare(`SELECT * FROM payment_provider_configs WHERE business_id = ? AND provider = ?`).get(params.businessId, params.provider)

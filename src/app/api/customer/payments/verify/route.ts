@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, nowIso, withCustomerTransaction, withTenantTransaction } from '@/lib/db/client';
 import { requireSession } from '@/lib/auth/session';
 import { withPlatformReadOrWrite } from '@/lib/auth/pg-auth-rpc';
+import { assertGatewayActiveOrThrow, type GatewayProviderId } from '@/lib/payments/gateway-control';
 import { verifyPaymentWithProvider } from '@/lib/payments/providers';
 import { applyPaymentToFolio } from '@/lib/domain/folios';
 import { createNotification, recordAuditLog } from '@/lib/domain/audit';
@@ -19,13 +20,10 @@ export async function POST(req: NextRequest) {
     const orderId = body.orderId ? String(body.orderId) : null;
     const reservationId = body.reservationId ? String(body.reservationId) : null;
     const rawProvider = String(body.provider || 'paystack');
-    if (rawProvider === 'flutterwave') {
-      return NextResponse.json(
-        { error: 'Flutterwave has been removed. Only Paystack verification is supported.' },
-        { status: 400 }
-      );
+    if (rawProvider !== 'paystack' && rawProvider !== 'flutterwave') {
+      return NextResponse.json({ error: 'Unsupported payment provider.' }, { status: 400 });
     }
-    const provider = 'paystack' as const;
+    const provider = rawProvider as GatewayProviderId;
     const gatewayRef = String(body.gatewayRef || '').trim();
     const allowSandboxFlags = process.env.NODE_ENV !== 'production';
     const confirmSandbox = allowSandboxFlags && Boolean(body.confirmSandbox);
@@ -38,6 +36,11 @@ export async function POST(req: NextRequest) {
     }
 
     const db = await getDb();
+    await assertGatewayActiveOrThrow(db, provider, {
+      channel: 'customer_payment_verify',
+      actorUserId: session.userId,
+      actorName: session.fullName,
+    });
     let businessId = '';
     let folioId = '';
     let expectedAmount = 0;

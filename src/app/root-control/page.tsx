@@ -129,6 +129,7 @@ export default function RootControlCentrePage() {
   const activeSessions = (workspace.activeSessions || []) as Array<Record<string, unknown>>;
   const platformSettings = (workspace.platformSettings || null) as {
     opsConfig?: { supportEmail?: string; supportPhone?: string; maintenanceBanner?: string; enforceStrictVerification?: boolean };
+    gatewayControl?: NonNullable<React.ComponentProps<typeof PlatformAuditSecurityAndAccountPanel>['platformSettings']>['gatewayControl'];
   } | null;
 
   const unreadNotifs = notifications.filter((n) => Number(n.is_read) === 0).length;

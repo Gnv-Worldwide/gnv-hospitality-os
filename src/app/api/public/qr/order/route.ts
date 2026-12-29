@@ -3,6 +3,7 @@ import { getDb, withTenantTransaction } from '@/lib/db/client';
 import { getCurrentSession } from '@/lib/auth/session';
 import { createAndRouteOrder } from '@/lib/domain/orders';
 import { isBusinessPaymentMethodEnabled } from '@/lib/payments/business-config';
+import { assertGatewayActiveOrThrow } from '@/lib/payments/gateway-control';
 import { initializePaymentWithProvider } from '@/lib/payments/providers';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
@@ -73,24 +74,26 @@ export async function POST(req: NextRequest) {
 
     const rawPaymentMethod = String(body.paymentMethod || 'cash');
     if (rawPaymentMethod === 'flutterwave') {
-      return NextResponse.json(
-        { error: 'Flutterwave is no longer supported. Please select Paystack or pay at the business.' },
-        { status: 400 }
-      );
+      await assertGatewayActiveOrThrow(db, 'flutterwave', {
+        channel: 'public_qr_order',
+        businessId: targetRow.business_id,
+      });
     }
     const paymentMethod = rawPaymentMethod as
       | 'cash'
       | 'pos_card'
       | 'bank_transfer'
       | 'paystack'
+      | 'flutterwave'
       | 'online';
-    const isOnlineGateway = paymentMethod === 'paystack' || paymentMethod === 'online';
-    const gatewayProvider = 'paystack';
+    const isOnlineGateway =
+      paymentMethod === 'paystack' || paymentMethod === 'flutterwave' || paymentMethod === 'online';
+    const gatewayProvider = paymentMethod === 'flutterwave' ? 'flutterwave' : 'paystack';
 
     const bizCheck = await withTenantTransaction(targetRow.business_id, async (tx) => {
       await assertSubscriptionAccess(tx, targetRow!.business_id);
       const methodKey = isOnlineGateway
-        ? 'paystack'
+        ? gatewayProvider
         : paymentMethod === 'bank_transfer'
           ? 'bank_transfer'
           : paymentMethod === 'pos_card'

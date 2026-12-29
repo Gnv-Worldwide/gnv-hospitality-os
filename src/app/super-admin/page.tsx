@@ -1536,6 +1536,20 @@ export default function GnvSuperAdminPage() {
               <button type="submit" className="w-full rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white py-2.5 font-semibold">
                 Verify &amp; Save Subscription Gateway Keys
               </button>
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 space-y-1 text-[11px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-amber-300">Flutterwave Subscription Gateway</span>
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 text-[10px] font-bold uppercase">
+                    {String((data.platformGateways as Record<string, Record<string, unknown>>)?.flutterwave?.status || 'dormant')}
+                  </span>
+                </div>
+                <p className="text-[var(--text-secondary)]">
+                  {String(
+                    (data.platformGateways as Record<string, Record<string, unknown>>)?.flutterwave?.notice ||
+                      'Flutterwave integration is prepared but currently inactive. Contact GNV platform administration for activation.'
+                  )}
+                </p>
+              </div>
             </form>
 
             <div className="lg:col-span-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">

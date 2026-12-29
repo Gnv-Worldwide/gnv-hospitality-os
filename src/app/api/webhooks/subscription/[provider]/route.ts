@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, nowIso, withPlatformAdminTransaction, withTenantTransaction } from '@/lib/db/client';
 import { recordAuditLog } from '@/lib/domain/audit';
-import { GatewayProviderId, getPaymentGatewayAdapter } from '@/lib/payments/providers';
+import { assertGatewayActiveOrThrow, type GatewayProviderId } from '@/lib/payments/gateway-control';
+import { getPaymentGatewayAdapter } from '@/lib/payments/providers';
 import {
   activateOrRenewSubscriptionFromVerifiedPayment,
   resolvePlatformGatewayCredentials,
@@ -38,12 +39,15 @@ export async function POST(
 ) {
   try {
     const { provider: rawProvider } = await context.params;
-    const provider = (rawProvider === 'paystack' ? 'paystack' : null) as GatewayProviderId | null;
-    if (!provider) {
-      return NextResponse.json({ error: 'Unsupported subscription webhook provider. Only Paystack is supported.' }, { status: 400 });
+    if (rawProvider !== 'paystack' && rawProvider !== 'flutterwave') {
+      return NextResponse.json({ error: 'Unsupported subscription webhook provider.' }, { status: 400 });
     }
+    const provider = rawProvider as GatewayProviderId;
 
     const rawBody = await readBoundedRawBody(req, DEFAULT_WEBHOOK_MAX_BODY_BYTES);
+    const db = await getDb();
+    await assertGatewayActiveOrThrow(db, provider, { channel: 'webhook_gnv_subscription' });
+
     let payload: Record<string, unknown>;
     try {
       payload = JSON.parse(rawBody);
@@ -61,10 +65,8 @@ export async function POST(
       );
     }
 
-    const db = await getDb();
     const runPlatLookup = async (exec: Awaited<ReturnType<typeof getDb>>) => {
-      const platCreds = await resolvePlatformGatewayCredentials(exec, provider);
-      return platCreds;
+      return resolvePlatformGatewayCredentials(exec, provider);
     };
     const creds =
       db.dialect === 'postgres'
@@ -72,7 +74,10 @@ export async function POST(
         : await runPlatLookup(db);
     const secret = creds.webhookSecret;
 
-    const sigHeader = req.headers.get('x-paystack-signature');
+    const sigHeader =
+      provider === 'flutterwave'
+        ? req.headers.get('verif-hash')
+        : req.headers.get('x-paystack-signature');
 
     const adapter = getPaymentGatewayAdapter(provider);
     if (!adapter.verifyWebhookSignature(rawBody, sigHeader, secret)) {

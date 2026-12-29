@@ -3,7 +3,8 @@ import { getDb, newId, nowIso, withPlatformAdminTransaction, withTenantTransacti
 import { decryptSecret } from '@/lib/auth/crypto';
 import { applyPaymentToFolio, refundFolioPayment } from '@/lib/domain/folios';
 import { createNotification, notifyManagement, recordAuditLog } from '@/lib/domain/audit';
-import { GatewayConfigRow, GatewayProviderId, getPaymentGatewayAdapter } from '@/lib/payments/providers';
+import { assertGatewayActiveOrThrow, type GatewayProviderId } from '@/lib/payments/gateway-control';
+import { GatewayConfigRow, getPaymentGatewayAdapter } from '@/lib/payments/providers';
 import { DEFAULT_WEBHOOK_MAX_BODY_BYTES, handleApiError, readBoundedRawBody, roundMoney, safeJsonParse } from '@/lib/utils/format';
 
 function classifyBusinessWebhookEvent(
@@ -33,13 +34,15 @@ export async function POST(
 ) {
   try {
     const { provider: rawProvider } = await context.params;
-    const provider = (rawProvider === 'paystack' ? 'paystack' : null) as GatewayProviderId | null;
-
-    if (!provider) {
-      return NextResponse.json({ error: 'Unsupported webhook provider. Only Paystack is supported.' }, { status: 400 });
+    if (rawProvider !== 'paystack' && rawProvider !== 'flutterwave') {
+      return NextResponse.json({ error: 'Unsupported webhook provider.' }, { status: 400 });
     }
+    const provider = rawProvider as GatewayProviderId;
 
     const rawBody = await readBoundedRawBody(req, DEFAULT_WEBHOOK_MAX_BODY_BYTES);
+    const db = await getDb();
+    await assertGatewayActiveOrThrow(db, provider, { channel: 'webhook_business_customer' });
+
     let payload: Record<string, unknown>;
     try {
       payload = JSON.parse(rawBody);
@@ -47,7 +50,6 @@ export async function POST(
       return NextResponse.json({ error: 'Invalid webhook JSON payload' }, { status: 400 });
     }
 
-    const db = await getDb();
     const dataObj = (payload.data || payload) as Record<string, unknown>;
     const meta = (dataObj.metadata || payload.meta || {}) as Record<string, unknown>;
 
@@ -136,7 +138,10 @@ export async function POST(
       decryptSecret(config?.secret_key_encrypted) ||
       '';
 
-    const sigHeader = req.headers.get('x-paystack-signature');
+    const sigHeader =
+      provider === 'flutterwave'
+        ? req.headers.get('verif-hash')
+        : req.headers.get('x-paystack-signature');
 
     const adapter = getPaymentGatewayAdapter(provider);
     if (!adapter.verifyWebhookSignature(rawBody, sigHeader, secret)) {

@@ -8,10 +8,12 @@ export async function POST(req: NextRequest) {
     const body = await parseBoundedJson<Record<string, unknown>>(req, 32 * 1024);
     const action = String(body.action || '').trim();
 
-    if (action === 'decide_business_deletion') {
+    if (action === 'decide_business_deletion' || action === 'activate_flutterwave_gateway') {
       const res = await runWithPlatformAdminContext(
         req,
-        PLATFORM_PERMISSIONS.BUSINESS_DELETE_APPROVE,
+        action === 'activate_flutterwave_gateway'
+          ? PLATFORM_PERMISSIONS.ROOT_OVERRIDE
+          : PLATFORM_PERMISSIONS.BUSINESS_DELETE_APPROVE,
         ({ authority, tx }) => executePlatformGovernanceAction(authority, body, tx),
         { requireRoot: true, recentAuthMaxAgeMs: 15 * 60 * 1000 }
       );

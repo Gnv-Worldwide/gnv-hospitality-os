@@ -288,7 +288,7 @@ export async function applyPaymentToFolio(
     businessId: string;
     folioId: string;
     payments: Array<{
-      method: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'virtual_account' | 'online';
+      method: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'flutterwave' | 'virtual_account' | 'online';
       amount: number;
       providerRef?: string;
     }>;
@@ -604,7 +604,7 @@ export async function refundFolioPayment(
     businessId: string;
     folioId: string;
     folioChargeId?: string | null;
-    paymentMethod: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'online';
+    paymentMethod: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'flutterwave' | 'online';
     amount: number;
     reason: string;
     providerRef?: string;

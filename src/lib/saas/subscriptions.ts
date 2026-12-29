@@ -5,7 +5,11 @@ import { AuthError } from '@/lib/auth/errors';
 import { decryptSecret, encryptSecret, maskSecret } from '@/lib/auth/crypto';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { getPublicBrandBaseUrl } from '@/lib/brand/assets';
-import { getPaymentGatewayAdapter } from '@/lib/payments/providers';
+import { getPaymentGatewayAdapter, type GatewayProviderId } from '@/lib/payments/providers';
+import {
+  assertGatewayActiveOrThrow,
+  getCentralizedGatewayControlState,
+} from '@/lib/payments/gateway-control';
 import { DomainError, generateRef, safeJsonParse } from '@/lib/utils/format';
 import { issueOrUpdateLicenceForSubscription, LicenceStatus } from './licensing';
 import {
@@ -316,16 +320,17 @@ export async function updatePlatformBankConfig(
 }
 
 interface StoredPlatformGatewayEntry {
-  provider: 'paystack';
+  provider: GatewayProviderId;
   mode: 'test' | 'live';
   publicKey: string;
   secretKeyEncrypted: string;
+  encryptionKeyEncrypted?: string;
   webhookSecretEncrypted: string;
   connectionStatus: string;
   lastVerifiedAt?: string;
 }
 
-type StoredPlatformGatewaysMap = Partial<Record<'paystack', StoredPlatformGatewayEntry>>;
+type StoredPlatformGatewaysMap = Partial<Record<GatewayProviderId, StoredPlatformGatewayEntry>>;
 
 async function getStoredPlatformGatewaysMap(db: DbClient): Promise<StoredPlatformGatewaysMap> {
   if (db.dialect === 'postgres' && !db.rlsContext) {
@@ -340,7 +345,7 @@ async function getStoredPlatformGatewaysMap(db: DbClient): Promise<StoredPlatfor
 
 export async function resolvePlatformGatewayCredentials(
   db: DbClient,
-  provider: 'paystack' = 'paystack'
+  provider: GatewayProviderId = 'paystack'
 ): Promise<{
   publicKey: string;
   secretKey: string;
@@ -349,38 +354,54 @@ export async function resolvePlatformGatewayCredentials(
   hasModeMismatch: boolean;
   source: 'env' | 'platform_settings' | 'none';
 }> {
-  if ((provider as string) !== 'paystack') {
-    throw new DomainError('Only Paystack is supported for GNV subscription billing.', 400);
-  }
-  const stored = (await getStoredPlatformGatewaysMap(db)).paystack;
+  await assertGatewayActiveOrThrow(db, provider, { channel: 'gnv_subscription_credentials' });
+
+  const stored = (await getStoredPlatformGatewaysMap(db))[provider];
   const dbSecret = decryptSecret(stored?.secretKeyEncrypted);
   const dbWebhook = decryptSecret(stored?.webhookSecretEncrypted);
   const dbPublic = stored?.publicKey || '';
 
-  const envSecret = process.env.GNV_PAYSTACK_SECRET_KEY || '';
-  const envPublic = process.env.GNV_PAYSTACK_PUBLIC_KEY || process.env.NEXT_PUBLIC_GNV_PAYSTACK_PUBLIC_KEY || '';
-  const envWebhook = process.env.GNV_PAYSTACK_WEBHOOK_SECRET || '';
+  const envSecret =
+    provider === 'paystack'
+      ? process.env.GNV_PAYSTACK_SECRET_KEY || ''
+      : process.env.GNV_FLUTTERWAVE_SECRET_KEY || '';
+  const envPublic =
+    provider === 'paystack'
+      ? process.env.GNV_PAYSTACK_PUBLIC_KEY || process.env.NEXT_PUBLIC_GNV_PAYSTACK_PUBLIC_KEY || ''
+      : process.env.GNV_FLUTTERWAVE_PUBLIC_KEY || '';
+  const envWebhook =
+    provider === 'paystack'
+      ? process.env.GNV_PAYSTACK_WEBHOOK_SECRET || ''
+      : process.env.GNV_FLUTTERWAVE_WEBHOOK_HASH || '';
 
   const secretKey = dbSecret || envSecret;
   const publicKey = dbPublic || envPublic;
   const rawWebhookSecret = dbWebhook || envWebhook;
   // Paystack signs webhooks with the account secret key; ignore accidental Stripe-style placeholders in production.
   const sanitizedWebhook =
-    process.env.NODE_ENV === 'production' && rawWebhookSecret.startsWith('whsec_')
+    provider === 'paystack' && process.env.NODE_ENV === 'production' && rawWebhookSecret.startsWith('whsec_')
       ? ''
       : rawWebhookSecret;
-  const webhookSecret = sanitizedWebhook || secretKey;
+  const webhookSecret = provider === 'paystack' ? sanitizedWebhook || secretKey : rawWebhookSecret;
 
-  const secretIsLive = secretKey.startsWith('sk_live_');
-  const publicIsLive = publicKey.startsWith('pk_live_');
+  const secretIsLive =
+    provider === 'paystack'
+      ? secretKey.startsWith('sk_live_')
+      : Boolean(secretKey && !secretKey.includes('_TEST') && !secretKey.includes('demo') && !secretKey.includes('sandbox'));
+  const publicIsLive =
+    provider === 'paystack'
+      ? publicKey.startsWith('pk_live_')
+      : Boolean(publicKey && !publicKey.includes('_TEST'));
   const hasModeMismatch =
-    Boolean(secretKey && publicKey) &&
-    ((secretKey.startsWith('sk_live_') && publicKey.startsWith('pk_test_')) ||
-      (secretKey.startsWith('sk_test_') && publicKey.startsWith('pk_live_')));
+    provider === 'paystack'
+      ? Boolean(secretKey && publicKey) &&
+        ((secretKey.startsWith('sk_live_') && publicKey.startsWith('pk_test_')) ||
+          (secretKey.startsWith('sk_test_') && publicKey.startsWith('pk_live_')))
+      : Boolean(secretKey && publicKey) && secretIsLive !== publicIsLive;
   const isLive = secretKey ? secretIsLive : publicIsLive;
 
   const resolvedMode: 'test' | 'live' =
-    stored?.mode && !(stored.mode === 'test' && isLive) && !(stored.mode === 'live' && secretKey.startsWith('sk_test_'))
+    stored?.mode && !(stored.mode === 'test' && isLive) && !(stored.mode === 'live' && !secretIsLive)
       ? stored.mode
       : isLive
         ? 'live'
@@ -399,7 +420,7 @@ export async function resolvePlatformGatewayCredentials(
 export async function savePlatformGatewayConfig(
   db: DbClient,
   params: {
-    provider: 'paystack';
+    provider: GatewayProviderId;
     mode: 'test' | 'live';
     publicKey: string;
     secretKey?: string;
@@ -408,6 +429,11 @@ export async function savePlatformGatewayConfig(
     actorName: string;
   }
 ) {
+  await assertGatewayActiveOrThrow(db, params.provider, {
+    channel: 'gnv_platform_gateway_config',
+    actorUserId: params.actorUserId,
+    actorName: params.actorName,
+  });
   const existingMap = await getStoredPlatformGatewaysMap(db);
   const prev = existingMap[params.provider];
   const resolvedPublic = params.publicKey.trim() || prev?.publicKey || '';
@@ -478,9 +504,18 @@ export async function savePlatformGatewayConfig(
 }
 
 export async function getPlatformGatewayPublicStatus(db: DbClient) {
-  const ps = await resolvePlatformGatewayCredentials(db, 'paystack');
+  const [ps, control] = await Promise.all([
+    resolvePlatformGatewayCredentials(db, 'paystack'),
+    getCentralizedGatewayControlState(db),
+  ]);
+  const storedFlw = control.flutterwave.enabled
+    ? await resolvePlatformGatewayCredentials(db, 'flutterwave')
+    : null;
   return {
     paystack: {
+      integrated: true,
+      enabled: true,
+      status: 'active' as const,
       configuredLive: Boolean(ps.secretKey && !ps.secretKey.includes('demo')),
       hasSecretKey: Boolean(ps.secretKey),
       secretMask: maskSecret(ps.secretKey),
@@ -488,6 +523,20 @@ export async function getPlatformGatewayPublicStatus(db: DbClient) {
       publicKey: ps.publicKey,
       source: ps.source,
     },
+    flutterwave: {
+      integrated: true,
+      enabled: control.flutterwave.enabled,
+      status: control.flutterwave.status,
+      customerAccessible: control.flutterwave.customerAccessible,
+      webhookProcessingEnabled: control.flutterwave.webhookProcessingEnabled,
+      configuredLive: Boolean(storedFlw?.secretKey && !storedFlw.secretKey.includes('demo')),
+      hasSecretKey: control.flutterwave.credentialsConfigured,
+      secretMask: storedFlw ? maskSecret(storedFlw.secretKey) : '',
+      mode: storedFlw?.mode || control.flutterwave.mode,
+      publicKey: storedFlw?.publicKey || '',
+      notice: control.flutterwave.notice,
+    },
+    control,
   };
 }
 
@@ -1408,7 +1457,7 @@ export async function activateOrRenewSubscriptionFromVerifiedPayment(
     invoiceId: string;
     paymentId: string;
     paymentRef: string;
-    provider: 'paystack' | 'bank_transfer' | 'manual_comp';
+    provider: 'paystack' | 'flutterwave' | 'bank_transfer' | 'manual_comp';
     providerRef: string;
     paidAmount: number;
     paidCurrency?: string;
@@ -1703,14 +1752,15 @@ export async function initiateGnvSubscriptionGatewayPayment(
   params: {
     businessId: string;
     invoiceId: string;
-    provider: 'paystack';
+    provider: GatewayProviderId;
     payerEmail: string;
     callbackUrl?: string;
   }
 ) {
-  if ((params.provider as string) !== 'paystack') {
-    throw new DomainError('Only Paystack is supported for subscription gateway payments.', 400);
-  }
+  await assertGatewayActiveOrThrow(db, params.provider, {
+    channel: 'gnv_subscription_init',
+    businessId: params.businessId,
+  });
   const platCreds = await resolvePlatformGatewayCredentials(db, params.provider);
   if (platCreds.hasModeMismatch) {
     throw new DomainError(
@@ -1854,12 +1904,15 @@ export async function verifyGnvSubscriptionGatewayPayment(
     };
   }
 
-  const provider = String(payment.provider);
-  if (provider !== 'paystack') {
-    throw new DomainError('Only Paystack transactions use gateway verification.', 400);
-  }
+  const provider = String(payment.provider) as GatewayProviderId;
+  await assertGatewayActiveOrThrow(db, provider, {
+    channel: 'gnv_subscription_verify',
+    businessId: params.businessId,
+    actorUserId: params.actorUserId,
+    actorName: params.actorName,
+  });
 
-  const { secretKey, mode, hasModeMismatch } = await resolvePlatformGatewayCredentials(db, 'paystack');
+  const { secretKey, mode, hasModeMismatch } = await resolvePlatformGatewayCredentials(db, provider);
   if (hasModeMismatch) {
     throw new DomainError(
       'GNV Paystack public and secret keys have mismatched test/live modes.',

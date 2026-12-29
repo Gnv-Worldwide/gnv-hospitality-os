@@ -71,7 +71,7 @@ export async function createReservation(
     checkInDate: string;
     checkOutDate: string;
     depositAmount?: number;
-    paymentMethod?: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'online';
+    paymentMethod?: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'flutterwave' | 'online';
     source?: 'online' | 'walk_in' | 'offline_sync';
     immediateCheckIn?: boolean;
     createdByUserId?: string | null;

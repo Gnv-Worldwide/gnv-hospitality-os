@@ -17,6 +17,7 @@ import {
   recoverSingleStaleRefundOperation,
   type RefundSyncRecordPayload,
 } from '@/lib/domain/refund-recovery';
+import { assertGatewayActiveOrThrow } from '@/lib/payments/gateway-control';
 import { reconcileRefundWithProvider, refundPaymentWithProvider } from '@/lib/payments/providers';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { DomainError, generateRef, handleApiError, parseBoundedJson, roundMoney, safeJsonParse } from '@/lib/utils/format';
@@ -26,7 +27,7 @@ interface RefundSyncState {
   clientTxId: string | null;
   folioId: string;
   folioChargeId: string | null;
-  paymentMethod: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'online';
+  paymentMethod: 'cash' | 'pos_card' | 'bank_transfer' | 'paystack' | 'flutterwave' | 'online';
   amount: number;
   reason: string;
   origRef: string;
@@ -182,12 +183,16 @@ export async function POST(
       | 'pos_card'
       | 'bank_transfer'
       | 'paystack'
+      | 'flutterwave'
       | 'online';
-    if ((method as string) === 'flutterwave') {
-      return NextResponse.json(
-        { error: 'Flutterwave has been removed. Only Paystack is supported for online refunds.' },
-        { status: 400 }
-      );
+    if (method === 'flutterwave') {
+      const db = await getDb();
+      await assertGatewayActiveOrThrow(db, 'flutterwave', {
+        channel: 'accountant_folio_refund',
+        businessId: session.businessId,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+      });
     }
 
     const refundAmount = roundMoney(Number(body.amount || 0));

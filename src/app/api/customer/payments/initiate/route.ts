@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withCustomerTransaction, withTenantTransaction } from '@/lib/db/client';
 import { requireSession } from '@/lib/auth/session';
 import { isBusinessPaymentMethodEnabled } from '@/lib/payments/business-config';
+import { assertGatewayActiveOrThrow, type GatewayProviderId } from '@/lib/payments/gateway-control';
 import { initializePaymentWithProvider } from '@/lib/payments/providers';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { generateRef, handleApiError, parseBoundedJson } from '@/lib/utils/format';
@@ -26,12 +27,16 @@ export async function POST(req: NextRequest) {
     }
 
     const rawProvider = String(body.provider || 'paystack');
-    if (rawProvider === 'flutterwave') {
-      return NextResponse.json(
-        { error: 'Flutterwave has been removed. Only Paystack online payments are supported.' },
-        { status: 400 }
-      );
+    if (rawProvider !== 'paystack' && rawProvider !== 'flutterwave') {
+      return NextResponse.json({ error: 'Unsupported payment provider.' }, { status: 400 });
     }
+    const provider = rawProvider as GatewayProviderId;
+    const db = await getDb();
+    await assertGatewayActiveOrThrow(db, provider, {
+      channel: 'customer_payment_initiate',
+      actorUserId: session.userId,
+      actorName: session.fullName,
+    });
 
     const targetRow = await withCustomerTransaction(session.userId, session.customerId, async (tx) => {
       if (orderId) {
@@ -128,10 +133,9 @@ export async function POST(req: NextRequest) {
         ? `${appBase}/customer?tab=orders&gatewayRef=${encodeURIComponent(gatewayRef)}&orderId=${encodeURIComponent(targetRow.entityId)}`
         : `${appBase}/customer?tab=bookings&gatewayRef=${encodeURIComponent(gatewayRef)}&reservationId=${encodeURIComponent(targetRow.entityId)}`;
 
-    const db = await getDb();
     const paymentGateway = await initializePaymentWithProvider(db, {
       businessId: targetRow.businessId,
-      provider: 'paystack',
+      provider,
       amount: targetRow.remainingAmount,
       currency: bizCheck.biz!.currency || 'NGN',
       customerEmail: (targetRow.kind === 'reservation' ? targetRow.guestEmail : null) || session.email,
@@ -154,10 +158,10 @@ export async function POST(req: NextRequest) {
         await tx
           .prepare(
             `UPDATE orders
-             SET gateway_ref = ?, gateway_provider = 'paystack', updated_at = datetime('now')
+             SET gateway_ref = ?, gateway_provider = ?, updated_at = datetime('now')
              WHERE id = ? AND business_id = ? AND payment_status != 'paid'`
           )
-          .run(effectiveRef, targetRow.entityId, targetRow.businessId);
+          .run(effectiveRef, provider, targetRow.entityId, targetRow.businessId);
       } else {
         await tx
           .prepare(

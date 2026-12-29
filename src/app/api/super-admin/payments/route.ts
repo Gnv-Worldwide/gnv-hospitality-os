@@ -6,6 +6,7 @@ import {
   runWithPlatformAdminContext,
 } from '@/lib/auth/platform-rbac';
 import { requireSession } from '@/lib/auth/session';
+import { assertGatewayActiveOrThrow } from '@/lib/payments/gateway-control';
 import { savePlatformGatewayConfig, updatePlatformBankConfig } from '@/lib/saas/subscriptions';
 import { adminRefundSubscriptionPayment, adminReviewSubscriptionTransfer } from '@/lib/saas/super-admin';
 import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
@@ -91,13 +92,12 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === 'update_platform_gateway') {
-      if (body.provider === 'flutterwave') {
-        return NextResponse.json(
-          { error: 'Flutterwave has been removed. Only Paystack is supported for GNV subscriptions.' },
-          { status: 400 }
-        );
-      }
-      const provider = 'paystack' as const;
+      const provider = body.provider === 'flutterwave' ? 'flutterwave' : 'paystack';
+      await assertGatewayActiveOrThrow(db, provider, {
+        channel: 'super_admin_platform_gateway',
+        actorUserId: rawSession.userId,
+        actorName: rawSession.fullName,
+      });
       const mode = body.mode === 'live' ? 'live' : 'test';
       const validation = await runWithPlatformAdminContext(
         rawSession,

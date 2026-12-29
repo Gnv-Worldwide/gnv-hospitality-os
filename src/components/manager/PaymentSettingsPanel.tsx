@@ -71,6 +71,7 @@ export function PaymentSettingsPanel({
   const [data, setData] = useState<{
     business: { id: string; name: string; currency: string };
     gateways: GatewayInfo[];
+    dormantGateways?: Array<{ provider: string; integrated: boolean; enabled: boolean; status: string; message: string }>;
     bankAccounts: BankAccountRow[];
     methods: Array<{ method_key: string; is_enabled: number; display_name: string; config_json: string }>;
     pendingTransfers: Array<Record<string, unknown>>;
@@ -332,9 +333,9 @@ export function PaymentSettingsPanel({
         </div>
       )}
 
-      {/* 2. ONLINE PAYMENT GATEWAYS (PAYSTACK) */}
+      {/* 2. ONLINE PAYMENT GATEWAYS (PAYSTACK ACTIVE, FLUTTERWAVE DORMANT) */}
       {sub === 'gateways' && (
-        <div className="max-w-2xl">
+        <div className="max-w-2xl space-y-4">
           {/* PAYSTACK */}
           <form
             onSubmit={async (e) => {
@@ -452,6 +453,21 @@ export function PaymentSettingsPanel({
               )}
             </div>
           </form>
+
+          {(data.dormantGateways || []).map((dg) => (
+            <div
+              key={dg.provider}
+              className="rounded-2xl border border-amber-500/30 bg-amber-500/5 p-5 space-y-2 text-xs"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold capitalize">{dg.provider} Online Gateway</h3>
+                <span className="px-2.5 py-1 rounded-full bg-amber-500/15 text-amber-300 text-[10px] font-bold uppercase">
+                  Dormant / Inactive
+                </span>
+              </div>
+              <p className="text-[12px] text-[var(--text-secondary)]">{dg.message}</p>
+            </div>
+          ))}
         </div>
       )}
 

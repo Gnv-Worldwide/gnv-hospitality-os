@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, withCustomerTransaction, withTenantTransaction } from '@/lib/db/client';
 import { requireSession } from '@/lib/auth/session';
 import { isBusinessPaymentMethodEnabled } from '@/lib/payments/business-config';
+import { assertGatewayActiveOrThrow } from '@/lib/payments/gateway-control';
 import { GatewayConfigRow, GatewayProviderId, getPaymentGatewayAdapter } from '@/lib/payments/providers';
 import { generateRef, handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
@@ -19,14 +20,14 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'orderId or reservationId required' }, { status: 400 });
     }
 
-    if (body.provider === 'flutterwave') {
-      return NextResponse.json(
-        { error: 'Flutterwave virtual accounts have been removed. Only Paystack virtual accounts are supported.' },
-        { status: 400 }
-      );
-    }
-
     const db = await getDb();
+    const preferredProvider: GatewayProviderId =
+      body.provider === 'flutterwave' ? 'flutterwave' : 'paystack';
+    await assertGatewayActiveOrThrow(db, preferredProvider, {
+      channel: 'customer_virtual_account',
+      actorUserId: session.userId,
+      actorName: session.fullName,
+    });
     const targetRow = await withCustomerTransaction(session.userId, session.customerId, async (tx) => {
       if (orderId) {
         const ord = (await tx
@@ -55,8 +56,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: orderId ? 'Order not found' : 'Booking not found' }, { status: 404 });
     }
     const { businessId, branchId, folioId, expectedAmount } = targetRow;
-
-    const preferredProvider: GatewayProviderId = 'paystack';
     const prep = await withTenantTransaction(businessId, async (tx) => {
       if (!(await isBusinessPaymentMethodEnabled(tx, businessId, 'virtual_account'))) {
         return { error: 'Dedicated virtual bank accounts are not enabled for this business.', status: 400 as const };
