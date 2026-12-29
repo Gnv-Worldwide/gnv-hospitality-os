@@ -255,11 +255,13 @@ export async function registerCustomerAccountRpc(
     phoneNormalized: string;
     passwordHash: string;
     fullName: string;
+    emailVerified?: boolean;
   }
 ): Promise<void> {
+  const emailVerifiedInt = params.emailVerified === false ? 0 : 1;
   if (db.dialect === 'postgres') {
     await db
-      .prepare(`SELECT public.auth_register_customer_account(?, ?, ?, ?, ?, ?, ?, 1)`)
+      .prepare(`SELECT public.auth_register_customer_account(?, ?, ?, ?, ?, ?, ?, ?)`)
       .get(
         params.userId,
         params.customerId,
@@ -267,19 +269,29 @@ export async function registerCustomerAccountRpc(
         params.email,
         params.phoneNormalized || params.phone,
         params.passwordHash,
-        params.fullName
+        params.fullName,
+        emailVerifiedInt
       );
     return;
   }
 
   const { withTransaction } = await import('@/lib/db/client');
+  const verifiedAt = emailVerifiedInt === 1 ? nowIso() : null;
   await withTransaction(async (tx) => {
     await tx
       .prepare(
-        `INSERT INTO users (id, email, phone, password_hash, full_name, portal_type)
-         VALUES (?, ?, ?, ?, ?, 'customer')`
+        `INSERT INTO users (id, email, phone, password_hash, full_name, portal_type, email_verified, email_verified_at)
+         VALUES (?, ?, ?, ?, ?, 'customer', ?, ?)`
       )
-      .run(params.userId, params.email, params.phone, params.passwordHash, params.fullName);
+      .run(
+        params.userId,
+        params.email,
+        params.phone,
+        params.passwordHash,
+        params.fullName,
+        emailVerifiedInt,
+        verifiedAt
+      );
 
     await tx
       .prepare(

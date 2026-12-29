@@ -10,7 +10,7 @@ process.env.AUTH_SECRET = 'test-official-contact-secret-key-at-least-32-chars';
 
 import { closeDbForTest, getDb } from '@/lib/db/client';
 import { getBrandContactConfig } from '@/lib/config/brand-contact';
-import { getDefaultFromAddress, getEmailIdentityForPurpose, getEmailProviderConfigStatus, sendTransactionalEmail } from '@/lib/email/mailer';
+import { getDefaultFromAddress, getEmailIdentityForPurpose, getEmailProviderConfigStatus, normalizeEmailFromHeader, sendTransactionalEmail } from '@/lib/email/mailer';
 import { renderBrandedPlatformEmail } from '@/lib/email/templates';
 import { buildOtpEmailContent } from '@/lib/auth/otp';
 import { formatLocalDateInTimezone } from '@/lib/domain/shifts';
@@ -92,6 +92,20 @@ describe('HOSPITALITY OS — Official Contacts, Email Routing & Timezone Date Ha
 
     vi.stubEnv('EMAIL_FROM', 'HOSPITALITY OS <no-reply@hospitalityos.ng>');
     expect(getDefaultFromAddress()).toBe('HOSPITALITY OS <no-reply@hospitalityos.ng>');
+
+    // Repairs missing angle brackets or accidental surrounding quotes cleanly
+    expect(normalizeEmailFromHeader('GNV Hospitality Management no-reply@send.gnvworldwide.com')).toBe(
+      'GNV Hospitality Management <no-reply@send.gnvworldwide.com>'
+    );
+    expect(normalizeEmailFromHeader('"GNV Hospitality Management <no-reply@send.gnvworldwide.com>"')).toBe(
+      'GNV Hospitality Management <no-reply@send.gnvworldwide.com>'
+    );
+    vi.stubEnv('EMAIL_FROM', 'GNV Hospitality Management no-reply@send.gnvworldwide.com');
+    expect(getDefaultFromAddress()).toBe('GNV Hospitality Management <no-reply@send.gnvworldwide.com>');
+    await sendTransactionalEmail({ to: 'owner@venue.ng', subject: 'Format Test', text: 'Hi', html: '<p>Hi</p>' });
+    expect(sentPayloads[sentPayloads.length - 1]?.from).toBe(
+      'GNV Hospitality Management <no-reply@send.gnvworldwide.com>'
+    );
   });
 
   it('assigns distinct reply-to and purpose emails for admin, general, support, and automated messages', () => {
@@ -196,6 +210,26 @@ describe('HOSPITALITY OS — Official Contacts, Email Routing & Timezone Date Ha
     expect(sentPayloads[0]?.from).toBe('HOSPITALITY OS <no-reply@send.gnvworldwide.com>');
     expect(sentPayloads[0]?.text).toContain('482901');
     expect(JSON.stringify(consoleError.mock.calls)).not.toContain(privateProviderResponse);
+
+    // Structured Resend error code name is preserved safely while message body remains redacted
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({ name: 'validation_error', message: 'secret@private-recipient.test not permitted' }),
+          { status: 422, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+    );
+    const structuredErrRes = await sendTransactionalEmail({
+      to: 'verified-mailbox@example.net',
+      ...content,
+      retries: 0,
+    });
+    expect(structuredErrRes.delivered).toBe(false);
+    expect(structuredErrRes.error).toContain('HTTP 422, validation_error');
+    expect(structuredErrRes.error).not.toContain('secret@private-recipient.test');
+
     consoleError.mockRestore();
     vi.stubGlobal('fetch', successfulFetch);
   });

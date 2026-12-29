@@ -53,21 +53,59 @@ function isLegacyRootGnvAddress(value: string): boolean {
   return /@gnvworldwide\.com\b/i.test(value);
 }
 
+/**
+ * Normalizes EMAIL_FROM values into valid RFC 5322 `"Display Name <email@domain>"` or `"email@domain"`.
+ * Repairs missing angle brackets (e.g. `"GNV Hospitality Management no-reply@send.gnvworldwide.com"`)
+ * and strips accidental outer quotes while rejecting unparseable strings.
+ */
+export function normalizeEmailFromHeader(raw: string | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  let cleaned = raw.trim().replace(/[\r\n]+/g, ' ').trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  if (!cleaned) return null;
+
+  const angleMatch = cleaned.match(/^([^<>]*?)\s*<\s*([^<>\s@]+@[^<>\s@]+\.[^<>\s@]+)\s*>$/);
+  if (angleMatch) {
+    const display = angleMatch[1].trim().replace(/^["']|["']$/g, '').trim();
+    const addr = angleMatch[2].trim();
+    return display ? `${display} <${addr}>` : addr;
+  }
+
+  if (/^[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+$/.test(cleaned)) {
+    return cleaned;
+  }
+
+  const spaceDelimitedMatch = cleaned.match(/^(.+?)\s+([^<>\s@]+@[^<>\s@]+\.[^<>\s@]+)$/);
+  if (spaceDelimitedMatch) {
+    const display = spaceDelimitedMatch[1].trim().replace(/^["']|["']$/g, '').trim();
+    const addr = spaceDelimitedMatch[2].trim();
+    return display ? `${display} <${addr}>` : addr;
+  }
+
+  return null;
+}
+
 function isHospitalityOsSender(value: string): boolean {
   const address = value.match(/<([^<>]+)>/)?.[1] || value;
   return address.trim().toLowerCase().endsWith('@hospitalityos.ng');
 }
 
 function getResendFromAddress(from: string, brand: ReturnType<typeof getBrandContactConfig>): string {
-  if (isHospitalityOsSender(from) && process.env.RESEND_HOSPITALITYOS_VERIFIED !== 'true') {
+  const normalized = normalizeEmailFromHeader(from) || `${brand.brandName} <${brand.verifiedResendSenderEmail}>`;
+  if (isHospitalityOsSender(normalized) && process.env.RESEND_HOSPITALITYOS_VERIFIED !== 'true') {
     return `${brand.brandName} <${brand.verifiedResendSenderEmail}>`;
   }
-  return from;
+  return normalized;
 }
 
 export function getDefaultFromAddress(): string {
   const brand = getBrandContactConfig();
-  const configuredFrom = process.env.EMAIL_FROM?.trim();
+  const configuredFrom = normalizeEmailFromHeader(process.env.EMAIL_FROM);
   if (configuredFrom && !isLegacyRootGnvAddress(configuredFrom)) {
     return configuredFrom;
   }
@@ -226,8 +264,22 @@ async function sendViaResend(params: {
           messageId: json.id || `resend_${Date.now()}`,
         };
       }
-      lastError = `Resend API rejected the message (HTTP ${res.status}).`;
-      console.error('[Email Resend Error]', { attempt: attempt + 1, status: res.status });
+      let errCode = '';
+      try {
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.toLowerCase().includes('application/json')) {
+          const errJson = (await res.json()) as { name?: unknown };
+          if (typeof errJson?.name === 'string' && /^[A-Za-z0-9_]{2,48}$/.test(errJson.name)) {
+            errCode = errJson.name;
+          }
+        }
+      } catch {
+        // Ignore unparseable provider bodies; never surface free-text provider error messages
+      }
+      lastError = errCode
+        ? `Resend API rejected the message (HTTP ${res.status}, ${errCode}).`
+        : `Resend API rejected the message (HTTP ${res.status}).`;
+      console.error('[Email Resend Error]', { attempt: attempt + 1, status: res.status, code: errCode || undefined });
       if (!isRetryableResendStatus(res.status)) {
         return {
           delivered: false,
@@ -404,7 +456,8 @@ export async function recordTransactionalEmailDeliveryLog(params: {
 
 export async function sendTransactionalEmail(input: SendEmailInput): Promise<SendEmailResult> {
   const brand = getBrandContactConfig();
-  const from = input.from?.trim() || getDefaultFromAddress();
+  const rawFrom = input.from?.trim();
+  const from = normalizeEmailFromHeader(rawFrom) || getDefaultFromAddress();
   const replyTo = input.replyTo?.trim() || brand.replyToEmail;
   const resendKey = process.env.RESEND_API_KEY?.trim() || '';
   const hasSmtp = Boolean(
@@ -424,6 +477,7 @@ export async function sendTransactionalEmail(input: SendEmailInput): Promise<Sen
   const resendCommon = { ...common, from: getResendFromAddress(from, brand) };
 
   let finalResult: SendEmailResult | null = null;
+  let resendFailure: SendEmailResult | null = null;
 
   // 1. Verified Zoho SMTP transport first when explicitly preferred or sending unverified @hospitalityos.ng
   if (preferSmtp) {
@@ -431,7 +485,13 @@ export async function sendTransactionalEmail(input: SendEmailInput): Promise<Sen
     if (smtpRes?.delivered) {
       finalResult = smtpRes;
     } else if (resendKey) {
-      finalResult = await sendViaResend({ resendKey, ...resendCommon, retries: input.retries });
+      const resendRes = await sendViaResend({ resendKey, ...resendCommon, retries: input.retries });
+      finalResult = resendRes.delivered || !smtpRes
+        ? resendRes
+        : {
+            ...resendRes,
+            error: `${resendRes.error || 'Resend failed.'} Prior SMTP attempt: ${smtpRes.error || 'failed.'}`,
+          };
     } else if (smtpRes) {
       finalResult = smtpRes;
     }
@@ -442,6 +502,8 @@ export async function sendTransactionalEmail(input: SendEmailInput): Promise<Sen
     const resendRes = await sendViaResend({ resendKey, ...resendCommon, retries: input.retries });
     if (resendRes.delivered || !hasSmtp) {
       finalResult = resendRes;
+    } else {
+      resendFailure = resendRes;
     }
   }
 
@@ -451,7 +513,17 @@ export async function sendTransactionalEmail(input: SendEmailInput): Promise<Sen
       ? `${brand.brandName} <${process.env.SMTP_USER?.trim() || brand.adminEmail}>`
       : common.from;
     const smtpRes = await sendViaSmtp({ ...common, from: smtpFrom });
-    if (smtpRes) finalResult = smtpRes;
+    if (smtpRes) {
+      finalResult =
+        !smtpRes.delivered && resendFailure?.error
+          ? {
+              ...smtpRes,
+              error: `${resendFailure.error} SMTP fallback failed: ${smtpRes.error || 'error.'}`,
+            }
+          : smtpRes;
+    } else if (resendFailure) {
+      finalResult = resendFailure;
+    }
   }
 
   // 4. Safe development fallback when no email provider is configured yet

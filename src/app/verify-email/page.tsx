@@ -11,13 +11,18 @@ function VerifyEmailForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const initialEmail = searchParams.get('email') || '';
+  const initialDeliveryFailed = searchParams.get('delivery') === 'failed';
   const nextUrl = searchParams.get('next') || '/manager';
 
   const [email, setEmail] = useState(initialEmail);
   const [code, setCode] = useState('');
-  const [cooldown, setCooldown] = useState(initialEmail ? 60 : 0);
+  const [cooldown, setCooldown] = useState(initialEmail && !initialDeliveryFailed ? 60 : 0);
   const [message, setMessage] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState(
+    initialDeliveryFailed
+      ? 'We could not deliver your initial verification email. Please confirm your email address and tap Resend Verification Code.'
+      : ''
+  );
   const [loading, setLoading] = useState(false);
   const [resending, setResending] = useState(false);
 
@@ -45,7 +50,11 @@ function VerifyEmailForm() {
         setError(data.error || 'Verification failed');
         return;
       }
-      setMessage('Email verified! Redirecting to your business dashboard...');
+      setMessage(
+        (data.redirectTo || nextUrl) === '/customer'
+          ? 'Email verified successfully! Redirecting to your customer account...'
+          : 'Email verified successfully! Redirecting to your business dashboard...'
+      );
       router.push(data.redirectTo || nextUrl);
     } finally {
       setLoading(false);

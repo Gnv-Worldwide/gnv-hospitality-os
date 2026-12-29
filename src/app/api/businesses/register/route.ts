@@ -8,7 +8,12 @@ import {
   validateNewPasswordPolicy,
   verifyPasswordAsync,
 } from '@/lib/auth/crypto';
-import { createEmailOtpRecord, deliverIssuedOtpEmail, type CreatedOtpRecord } from '@/lib/auth/otp';
+import {
+  createEmailOtpRecord,
+  deliverIssuedOtpEmail,
+  invalidateEmailOtpById,
+  type CreatedOtpRecord,
+} from '@/lib/auth/otp';
 import { ROLE_DEFAULT_PERMISSIONS } from '@/lib/auth/permissions';
 import { createUserSession, SESSION_COOKIE_NAME, sessionCookieOptions } from '@/lib/auth/session';
 import { recordAuditLog } from '@/lib/domain/audit';
@@ -579,13 +584,10 @@ export async function POST(req: NextRequest) {
     }
 
     // External HTTP/SMTP dispatches execute strictly AFTER DB transaction commit (zero connection lock)
-    await Promise.allSettled([
+    const [otpDeliveryOutcome] = await Promise.allSettled([
       txOutcome.otpRecord
-        ? Promise.race([
-            deliverIssuedOtpEmail(txOutcome.otpRecord),
-            new Promise((resolve) => setTimeout(resolve, 6500)),
-          ])
-        : Promise.resolve(),
+        ? deliverIssuedOtpEmail(txOutcome.otpRecord)
+        : Promise.resolve<{ deliveryChannel: string; deliveryError?: string } | null>(null),
       txOutcome.deferredNotice
         ? Promise.race([
             deliverDeferredSubscriptionNotice(db, txOutcome.deferredNotice),
@@ -594,8 +596,31 @@ export async function POST(req: NextRequest) {
         : Promise.resolve(),
     ]);
 
+    const otpDeliveryFailed = Boolean(
+      txOutcome.otpRecord &&
+        (otpDeliveryOutcome.status === 'rejected' || otpDeliveryOutcome.value?.deliveryError)
+    );
+    if (otpDeliveryFailed && txOutcome.otpRecord) {
+      const reason =
+        otpDeliveryOutcome.status === 'rejected'
+          ? 'Email dispatch exception'
+          : otpDeliveryOutcome.value?.deliveryError || 'Email provider rejected message';
+      console.error('[Business Register OTP Delivery Error]', { reason });
+      try {
+        await invalidateEmailOtpById(db, txOutcome.otpRecord.otpId);
+      } catch {
+        // Non-fatal: DB transaction already committed cleanly
+      }
+    }
+
     if (enforceEmailOtp) {
-      return NextResponse.json(txOutcome.responsePayload, { status: 201 });
+      const payload = { ...txOutcome.responsePayload } as Record<string, unknown>;
+      if (otpDeliveryFailed && typeof payload.redirectTo === 'string') {
+        payload.emailDeliveryWarning =
+          'We could not deliver your verification email yet. Tap Resend Code on the next screen.';
+        payload.redirectTo = `${payload.redirectTo}&delivery=failed`;
+      }
+      return NextResponse.json(payload, { status: 201 });
     }
 
     const session = await createUserSession({

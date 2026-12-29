@@ -16,6 +16,7 @@ import { loginPlatformAdminWithMfaInTest } from './helpers/platform-mfa';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
 import { POST as authRegisterRoute } from '@/app/api/auth/register/route';
 import { POST as verifyEmailRoute } from '@/app/api/auth/verify-email/route';
+import { GET as customerBookingsRoute } from '@/app/api/customer/bookings/route';
 import { POST as loginRoute } from '@/app/api/auth/login/route';
 import { POST as changePasswordRoute } from '@/app/api/auth/change-password/route';
 import { GET as authMeRoute } from '@/app/api/auth/me/route';
@@ -44,6 +45,7 @@ describe('Email 6-Digit OTP Verification (Business Registration & Forgot Passwor
 
   beforeAll(async () => {
     vi.stubEnv('RESEND_API_KEY', 're_test_email_otp_suite_key');
+    vi.stubEnv('AUTH_SECRET', 'test-email-otp-auth-secret-at-least-32-chars');
     vi.stubEnv('EMAIL_FROM', 'HOSPITALITY OS <no-reply@send.gnvworldwide.com>');
     vi.stubEnv('SMTP_HOST', '');
     vi.stubEnv('SMTP_USER', '');
@@ -530,5 +532,279 @@ describe('Email 6-Digit OTP Verification (Business Registration & Forgot Passwor
     expect(custLoginRes.status).toBe(200);
     expect((await custLoginRes.json()).redirectTo).toBe('/customer');
     expect(hashPassword(custPassword).split(':').length).toBe(2);
+  });
+
+  it('5. Invalidates business registration OTP on mail provider failure and permits immediate verify-email resend', async () => {
+    const db = await getDb();
+    const prevFetch = globalThis.fetch;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(JSON.stringify({ name: 'validation_error', message: 'Invalid from field' }), {
+          status: 422,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+    );
+
+    const failEmail = `failreg_${newId('b')}@hospitality.test`;
+    const regRes = await registerBusinessRoute(
+      makeJsonReq('http://localhost/api/businesses/register', 'POST', {
+        businessName: 'Retry Harbor Suites',
+        category: 'Hotels',
+        address: '14 Marina Way',
+        city: 'Lagos',
+        ownerName: 'Ada Harbor',
+        ownerEmail: failEmail,
+        ownerPassword: 'HarborPassword123!',
+        planCode: 'essential',
+        requireEmailVerification: true,
+      })
+    );
+    expect(regRes.status).toBe(201);
+    const regJson = await regRes.json();
+    expect(regJson.requiresEmailVerification).toBe(true);
+    expect(regJson.emailDeliveryWarning).toBeTruthy();
+    expect(regJson.redirectTo).toContain('&delivery=failed');
+
+    const failOtp = capturedOtps.find((o) => o.email === failEmail && o.purpose === 'verify_email')!;
+    expect(failOtp).toBeTruthy();
+    const userRow = (await db.prepare(`SELECT id FROM users WHERE LOWER(email) = ?`).get(failEmail)) as { id: string };
+
+    // Initial OTP must have been invalidated immediately because delivery failed
+    const otpRow = (await db
+      .prepare(`SELECT consumed_at FROM email_otp_codes WHERE user_id = ? AND purpose = 'verify_email'`)
+      .get(userRow.id)) as { consumed_at: string | null };
+    expect(otpRow.consumed_at).toBeTruthy();
+
+    // Restore working provider and verify founder can immediately resend without hitting 60s cooldown
+    vi.stubGlobal('fetch', prevFetch);
+    const resendRes = await verifyEmailRoute(
+      makeJsonReq('http://localhost/api/auth/verify-email', 'POST', { action: 'resend', email: failEmail })
+    );
+    expect(resendRes.status).toBe(200);
+    const activeOtp = (await db
+      .prepare(`SELECT code_hash, consumed_at FROM email_otp_codes WHERE user_id = ? AND purpose = 'verify_email' AND consumed_at IS NULL`)
+      .get(userRow.id)) as { code_hash: string; consumed_at: string | null } | undefined;
+    expect(activeOtp).toBeTruthy();
+    expect(activeOtp!.consumed_at).toBeNull();
+  });
+
+  it('6. Customer registration enforces email OTP, blocks unverified access & enumeration, handles concurrency/expiry/cooldown/rate-limits, and unlocks only /customer', async () => {
+    const db = await getDb();
+    const prevEnv = process.env.NODE_ENV;
+    const custEmail = `cust_otp_${newId('c')}@lagosguest.ng`;
+    const custPassword = 'CustomerOtpPass2027!';
+
+    // 1. Even if a client sends requireEmailVerification: false in production, OTP verification is strictly enforced
+    vi.stubEnv('NODE_ENV', 'production');
+    const regRes = await authRegisterRoute(
+      makeJsonReq('http://localhost/api/auth/register', 'POST', {
+        fullName: 'Toluwase Guest',
+        email: custEmail,
+        phone: '+2348091112233',
+        password: custPassword,
+        requireEmailVerification: false,
+      })
+    );
+    vi.stubEnv('NODE_ENV', prevEnv || 'test');
+
+    expect(regRes.status).toBe(201);
+    const regJson = await regRes.json();
+    expect(regJson.requiresEmailVerification).toBe(true);
+    expect(regJson.emailVerified).toBe(false);
+    expect(regJson.user).toBeUndefined();
+    expect(regJson.redirectTo).toContain('/verify-email?email=');
+    // No session cookie granted before OTP verification
+    expect(regRes.cookies.get(SESSION_COOKIE_NAME)).toBeUndefined();
+
+    const custUser = (await db
+      .prepare(`SELECT id, email_verified FROM users WHERE LOWER(email) = ?`)
+      .get(custEmail)) as { id: string; email_verified: number };
+    expect(custUser.email_verified).toBe(0);
+
+    // 2. OTP email was generated & hashed cleanly
+    const initialOtp = capturedOtps.find((o) => o.email === custEmail && o.purpose === 'verify_email')!;
+    expect(initialOtp.code).toMatch(/^\d{6}$/);
+
+    // 3. Duplicate registration prevention & anti-enumeration (returns identical generic 201, creates zero duplicates)
+    const dupRegRes = await authRegisterRoute(
+      makeJsonReq('http://localhost/api/auth/register', 'POST', {
+        fullName: 'Attacker Probe',
+        email: custEmail,
+        password: 'WrongPassword999!',
+        requireEmailVerification: true,
+      })
+    );
+    expect(dupRegRes.status).toBe(201);
+    const dupJson = await dupRegRes.json();
+    expect(dupJson.requiresEmailVerification).toBe(true);
+    expect(dupJson.emailVerified).toBe(false);
+    expect(dupJson.user).toBeUndefined();
+    const userCount = (await db
+      .prepare(`SELECT COUNT(*) AS cnt FROM users WHERE LOWER(email) = ?`)
+      .get(custEmail)) as { cnt: number };
+    expect(Number(userCount.cnt)).toBe(1);
+
+    // 4. Unverified customer cannot sign in or reach protected routes
+    const blockedLogin = await loginRoute(
+      makeJsonReq('http://localhost/api/auth/login', 'POST', { email: custEmail, password: custPassword })
+    );
+    expect(blockedLogin.status).toBe(403);
+    expect((await blockedLogin.json()).code).toBe('EMAIL_NOT_VERIFIED');
+    expect((await customerBookingsRoute(makeJsonReq('http://localhost/api/customer/bookings', 'GET'))).status).toBe(401);
+
+    // 5. Resend cooldown silently blocks re-issuing within 60s
+    const countBeforeCooldown = capturedOtps.filter((o) => o.email === custEmail).length;
+    const cooldownRes = await verifyEmailRoute(
+      makeJsonReq('http://localhost/api/auth/verify-email', 'POST', { action: 'resend', email: custEmail })
+    );
+    expect(cooldownRes.status).toBe(200);
+    expect(capturedOtps.filter((o) => o.email === custEmail).length).toBe(countBeforeCooldown);
+
+    // 6. Invalid OTP rejected (400 OTP_MISMATCH)
+    const badCodeRes = await verifyEmailRoute(
+      makeJsonReq('http://localhost/api/auth/verify-email', 'POST', {
+        action: 'verify',
+        email: custEmail,
+        code: initialOtp.code === '000000' ? '111111' : '000000',
+      })
+    );
+    expect(badCodeRes.status).toBe(400);
+    expect((await badCodeRes.json()).code).toBe('OTP_MISMATCH');
+
+    // 7. Expired OTP rejected cleanly (400 OTP_EXPIRED)
+    await db
+      .prepare(`UPDATE email_otp_codes SET expires_at = ?, last_sent_at = ? WHERE user_id = ? AND consumed_at IS NULL`)
+      .run(new Date(Date.now() - 5_000).toISOString(), new Date(Date.now() - 65_000).toISOString(), custUser.id);
+    const expiredRes = await verifyEmailRoute(
+      makeJsonReq('http://localhost/api/auth/verify-email', 'POST', {
+        action: 'verify',
+        email: custEmail,
+        code: initialOtp.code,
+      })
+    );
+    expect(expiredRes.status).toBe(400);
+    expect((await expiredRes.json()).code).toBe('OTP_EXPIRED');
+
+    // 8. Resend fresh OTP after expiry & verify concurrent double-redemption only succeeds once
+    const resendOk = await verifyEmailRoute(
+      makeJsonReq('http://localhost/api/auth/verify-email', 'POST', { action: 'resend', email: custEmail })
+    );
+    expect(resendOk.status).toBe(200);
+    const freshOtp = capturedOtps[capturedOtps.length - 1]!;
+    expect(freshOtp.code).toMatch(/^\d{6}$/);
+
+    const [concA, concB] = await Promise.all([
+      verifyEmailRoute(
+        makeJsonReq('http://localhost/api/auth/verify-email', 'POST', {
+          action: 'verify',
+          email: custEmail,
+          code: freshOtp.code,
+        })
+      ),
+      verifyEmailRoute(
+        makeJsonReq('http://localhost/api/auth/verify-email', 'POST', {
+          action: 'verify',
+          email: custEmail,
+          code: freshOtp.code,
+        })
+      ),
+    ]);
+    const statuses = [concA.status, concB.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 400]);
+
+    const winner = concA.status === 200 ? concA : concB;
+    const winnerJson = await winner.json();
+    expect(winnerJson.verified).toBe(true);
+    expect(winnerJson.redirectTo).toBe('/customer');
+    const verifiedCookie = winner.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    expect(verifiedCookie).toBeTruthy();
+
+    // Reusing the consumed OTP fails cleanly
+    const reuseRes = await verifyEmailRoute(
+      makeJsonReq('http://localhost/api/auth/verify-email', 'POST', {
+        action: 'verify',
+        email: custEmail,
+        code: freshOtp.code,
+      })
+    );
+    expect(reuseRes.status).toBe(400);
+
+    // 9. Verified customer can log in, access /api/customer/bookings, and remains blocked from cross-tenant/platform portals
+    const custLogin = await loginRoute(
+      makeJsonReq('http://localhost/api/auth/login', 'POST', { email: custEmail, password: custPassword })
+    );
+    expect(custLogin.status).toBe(200);
+    expect((await custLogin.json()).redirectTo).toBe('/customer');
+    expect(
+      (await customerBookingsRoute(makeJsonReq('http://localhost/api/customer/bookings', 'GET', undefined, verifiedCookie))).status
+    ).toBe(200);
+    expect(
+      (await managerOverviewRoute(makeJsonReq('http://localhost/api/manager/overview', 'GET', undefined, verifiedCookie))).status
+    ).toBe(403);
+    expect(
+      (await superAdminHealthRoute(makeJsonReq('http://localhost/api/super-admin/health', 'GET', undefined, verifiedCookie))).status
+    ).toBe(403);
+
+    // 10. Rate limiting enforces 429 on excessive verify-email resend requests for the email
+    for (let i = 0; i < 6; i++) {
+      await verifyEmailRoute(
+        makeJsonReq('http://localhost/api/auth/verify-email', 'POST', { action: 'resend', email: custEmail })
+      );
+    }
+    const limitedRes = await verifyEmailRoute(
+      makeJsonReq('http://localhost/api/auth/verify-email', 'POST', { action: 'resend', email: custEmail })
+    );
+    expect(limitedRes.status).toBe(429);
+  });
+
+  it('7. Invalidates customer registration OTP on mail provider failure and allows immediate resend', async () => {
+    const db = await getDb();
+    const prevFetch = globalThis.fetch;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(JSON.stringify({ name: 'validation_error', message: 'Invalid from field' }), {
+          status: 422,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+    );
+
+    const failCustEmail = `failcust_${newId('c')}@lagosguest.ng`;
+    const regRes = await authRegisterRoute(
+      makeJsonReq('http://localhost/api/auth/register', 'POST', {
+        fullName: 'Ada FailTest',
+        email: failCustEmail,
+        phone: '+2348092223344',
+        password: 'FailCustPass2027!',
+        requireEmailVerification: true,
+      })
+    );
+    expect(regRes.status).toBe(201);
+    const regJson = await regRes.json();
+    expect(regJson.requiresEmailVerification).toBe(true);
+    expect(regJson.emailDeliveryWarning).toBeTruthy();
+    expect(regJson.cooldownSeconds).toBe(0);
+    expect(regJson.redirectTo).toContain('&delivery=failed');
+    expect(regRes.cookies.get(SESSION_COOKIE_NAME)).toBeUndefined();
+
+    const uRow = (await db.prepare(`SELECT id FROM users WHERE LOWER(email) = ?`).get(failCustEmail)) as { id: string };
+    const failedOtpRow = (await db
+      .prepare(`SELECT consumed_at FROM email_otp_codes WHERE user_id = ? AND purpose = 'verify_email'`)
+      .get(uRow.id)) as { consumed_at: string | null };
+    expect(failedOtpRow.consumed_at).toBeTruthy();
+
+    // Restore working provider -> customer can immediately resend without hitting 60s cooldown
+    vi.stubGlobal('fetch', prevFetch);
+    const resendRes = await verifyEmailRoute(
+      makeJsonReq('http://localhost/api/auth/verify-email', 'POST', { action: 'resend', email: failCustEmail })
+    );
+    expect(resendRes.status).toBe(200);
+    const activeOtp = (await db
+      .prepare(`SELECT code_hash FROM email_otp_codes WHERE user_id = ? AND purpose = 'verify_email' AND consumed_at IS NULL`)
+      .get(uRow.id)) as { code_hash: string } | undefined;
+    expect(activeOtp).toBeTruthy();
   });
 });

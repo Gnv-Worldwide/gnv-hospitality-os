@@ -280,6 +280,13 @@ async function invalidateUndeliveredOtp(db: DbClient, otpId: string): Promise<vo
     .run(nowIso(), otpId);
 }
 
+/**
+ * Invalidates an issued OTP record if downstream email delivery fails so the user can retry immediately.
+ */
+export async function invalidateEmailOtpById(db: DbClient, otpId: string): Promise<void> {
+  return invalidateUndeliveredOtp(db, otpId);
+}
+
 export async function issueEmailOtp(
   db: DbClient,
   params: {
