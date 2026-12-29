@@ -32,9 +32,21 @@ export const ALL_PAYMENT_METHODS: Array<{
 ];
 
 export async function ensureDefaultBusinessPaymentMethods(db: DbClient, businessId: string): Promise<void> {
+  const cleanBusinessId = String(businessId || '').trim();
+  if (!cleanBusinessId) {
+    throw new DomainError('Business not found', 404);
+  }
+
+  const businessExists = (await db
+    .prepare(`SELECT id FROM businesses WHERE id = ?`)
+    .get(cleanBusinessId)) as { id: string } | undefined;
+  if (!businessExists) {
+    throw new DomainError('Business not found', 404);
+  }
+
   const existing = (await db
     .prepare(`SELECT method_key FROM business_payment_methods WHERE business_id = ?`)
-    .all(businessId)) as Array<{ method_key: string }>;
+    .all(cleanBusinessId)) as Array<{ method_key: string }>;
   const existingSet = new Set(existing.map((r) => r.method_key));
 
   for (const m of ALL_PAYMENT_METHODS) {
@@ -44,7 +56,7 @@ export async function ensureDefaultBusinessPaymentMethods(db: DbClient, business
           `INSERT INTO business_payment_methods (business_id, method_key, is_enabled, display_name, config_json)
            VALUES (?, ?, ?, ?, ?)`
         )
-        .run(businessId, m.key, m.defaultEnabled ? 1 : 0, m.defaultDisplayName, '{}');
+        .run(cleanBusinessId, m.key, m.defaultEnabled ? 1 : 0, m.defaultDisplayName, '{}');
     }
   }
 }
@@ -91,23 +103,28 @@ export async function resolveDestinationBankAccount(
 }
 
 export async function getPublicCheckoutPaymentConfig(db: DbClient, businessId: string) {
-  await ensureDefaultBusinessPaymentMethods(db, businessId);
+  const cleanBusinessId = String(businessId || '').trim();
+  if (!cleanBusinessId) {
+    throw new DomainError('Business not found', 404);
+  }
 
   const biz = (await db
     .prepare(`SELECT id, name, slug, currency FROM businesses WHERE id = ? AND status = 'active'`)
-    .get(businessId)) as { id: string; name: string; slug: string; currency: string } | undefined;
+    .get(cleanBusinessId)) as { id: string; name: string; slug: string; currency: string } | undefined;
   if (!biz) throw new DomainError('Business not found', 404);
+
+  await ensureDefaultBusinessPaymentMethods(db, cleanBusinessId);
 
   const methodRows = (await db
     .prepare(`SELECT method_key, is_enabled, display_name, config_json FROM business_payment_methods WHERE business_id = ?`)
-    .all(businessId)) as Array<{ method_key: string; is_enabled: number; display_name: string; config_json: string }>;
+    .all(cleanBusinessId)) as Array<{ method_key: string; is_enabled: number; display_name: string; config_json: string }>;
 
   const providerConfigs = (await db
     .prepare(
       `SELECT provider, public_key, is_enabled, mode, connection_status, supports_virtual_accounts
        FROM payment_provider_configs WHERE business_id = ?`
     )
-    .all(businessId)) as Array<{
+    .all(cleanBusinessId)) as Array<{
     provider: GatewayProviderId;
     public_key: string;
     is_enabled: number;
@@ -123,7 +140,7 @@ export async function getPublicCheckoutPaymentConfig(db: DbClient, businessId: s
        WHERE business_id = ? AND is_active = 1
        ORDER BY is_default DESC, created_at ASC`
     )
-    .all(businessId)) as Array<Record<string, unknown>>;
+    .all(cleanBusinessId)) as Array<Record<string, unknown>>;
 
   const paystackCfg = providerConfigs.find((p) => p.provider === 'paystack');
   const flwCfg = providerConfigs.find((p) => p.provider === 'flutterwave');

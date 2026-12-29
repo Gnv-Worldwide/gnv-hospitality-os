@@ -24,6 +24,7 @@ import {
   validatePlatformFlutterwaveTestMode,
   verifyPlatformFlutterwaveReadiness,
 } from '@/lib/payments/gateway-control';
+import { ensureDefaultBusinessPaymentMethods } from '@/lib/payments/business-config';
 import { initializePaymentWithProvider } from '@/lib/payments/providers';
 import { loginPlatformAdminWithMfaInTest } from './helpers/platform-mfa';
 import { POST as registerBusinessRoute } from '@/app/api/businesses/register/route';
@@ -555,5 +556,87 @@ describe('Centralized Payment Gateway Control (Paystack Active & Flutterwave Dor
     expect(deactRes.gatewayControl.flutterwave.enabled).toBe(false);
     expect(deactRes.gatewayControl.flutterwave.status).toBe('dormant');
     expect(deactRes.gatewayControl.flutterwave.customerAccessible).toBe(false);
+  });
+
+  it('6. Checkout options safely reject nonexistent, archived, and inactive business IDs with 404 without writing payment rows, while preserving active Paystack & tenant isolation', async () => {
+    const db = await getDb();
+
+    // Missing / whitespace businessId -> 400
+    const missingRes = await checkoutOptionsGet(
+      new NextRequest('http://localhost/api/customer/checkout-options?businessId=%20%20')
+    );
+    expect(missingRes.status).toBe(400);
+
+    // Nonexistent businessId -> 404 (not 500 FK violation) and zero rows created in business_payment_methods
+    const probeBizId = 'biz_probe_nonexistent_check';
+    const nonexistentRes = await checkoutOptionsGet(
+      new NextRequest(`http://localhost/api/customer/checkout-options?businessId=${probeBizId}`)
+    );
+    expect(nonexistentRes.status).toBe(404);
+    const nonexistentJson = await nonexistentRes.json();
+    expect(nonexistentJson.error).toBe('Business not found');
+
+    const probeMethodCount = (await db
+      .prepare(`SELECT COUNT(*) AS cnt FROM business_payment_methods WHERE business_id = ?`)
+      .get(probeBizId)) as { cnt: number };
+    expect(Number(probeMethodCount.cnt)).toBe(0);
+
+    await expect(ensureDefaultBusinessPaymentMethods(db, probeBizId)).rejects.toMatchObject({
+      status: 404,
+    });
+
+    // Archived / suspended / restricted / deactivated businesses -> 404 and zero rows created
+    const nonActiveStatuses = ['archived', 'suspended', 'restricted', 'deactivated'] as const;
+    for (const status of nonActiveStatuses) {
+      const inactiveId = newId('biz');
+      await db
+        .prepare(
+          `INSERT INTO businesses (id, slug, name, category, currency, status)
+           VALUES (?, ?, ?, 'hotel', 'NGN', ?)`
+        )
+        .run(inactiveId, `inactive-${status}-${inactiveId.slice(-6)}`, `Inactive ${status} Hotel`, status);
+
+      const res = await checkoutOptionsGet(
+        new NextRequest(`http://localhost/api/customer/checkout-options?businessId=${inactiveId}`)
+      );
+      expect(res.status).toBe(404);
+
+      const cntRow = (await db
+        .prepare(`SELECT COUNT(*) AS cnt FROM business_payment_methods WHERE business_id = ?`)
+        .get(inactiveId)) as { cnt: number };
+      expect(Number(cntRow.cnt)).toBe(0);
+    }
+
+    // Active businessId -> 200 with Paystack ACTIVE, Flutterwave hidden/dormant, and strict tenant scoping
+    const activeRes = await checkoutOptionsGet(
+      new NextRequest(`http://localhost/api/customer/checkout-options?businessId=${hotelAId}`)
+    );
+    expect(activeRes.status).toBe(200);
+    const activeJson = await activeRes.json();
+    expect(activeJson.business.id).toBe(hotelAId);
+    expect(activeJson.methods.some((m: { key: string; enabled: boolean }) => m.key === 'paystack' && m.enabled)).toBe(true);
+    expect(activeJson.methods.some((m: { key: string }) => m.key === 'flutterwave')).toBe(false);
+    expect(JSON.stringify(activeJson)).not.toContain(hotelBId);
+    expect(JSON.stringify(activeJson)).not.toContain('sk_test_');
+
+    // Unauthorized businessId access on tenant-private payment settings endpoints
+    const unauthSettings = await managerPaySettingsGet(
+      req(`http://localhost/api/manager/payments/settings?businessId=${hotelAId}`, 'GET')
+    );
+    expect(unauthSettings.status).toBe(401);
+
+    const customerSettings = await managerPaySettingsGet(
+      req(`http://localhost/api/manager/payments/settings?businessId=${hotelAId}`, 'GET', undefined, customerCookie)
+    );
+    expect(customerSettings.status).toBe(403);
+
+    // Cross-tenant CEO querying with ?businessId=<hotelAId> stays scoped to Hotel B and cannot inspect Hotel A settings
+    const crossTenantSettings = await managerPaySettingsGet(
+      req(`http://localhost/api/manager/payments/settings?businessId=${hotelAId}`, 'GET', undefined, hotelBCeoCookie)
+    );
+    expect(crossTenantSettings.status).toBe(200);
+    const crossJson = await crossTenantSettings.json();
+    expect(crossJson.business.id).toBe(hotelBId);
+    expect(crossJson.business.id).not.toBe(hotelAId);
   });
 });
