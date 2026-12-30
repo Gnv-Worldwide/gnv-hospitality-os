@@ -99,6 +99,7 @@ describe('Business User Session Management & 5-Minute Inactivity Policy', () => 
         ownerEmail: ceoEmail,
         ownerPhone: '+2348099988801',
         ownerPassword: staffPassword,
+        ownerDateOfBirth: '1988-05-14',
         city: 'Lagos',
         state: 'Lagos',
         country: 'Nigeria',

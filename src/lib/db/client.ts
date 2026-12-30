@@ -246,7 +246,7 @@ export function deferSqlitePostRollbackTask(task: (db: DbClient) => Promise<void
   return true;
 }
 
-function useSqlite(): boolean {
+export function useSqlite(): boolean {
   loadDotEnvIfNeeded();
   if (isRestrictedPgRoleEnforced()) return false;
   if (process.env.HOSPITALITY_DB_PATH && process.env.HOSPITALITY_DB_PATH.trim() !== '') {
@@ -408,6 +408,22 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
   ensureColumnSqlite(database, 'support_tickets', 'client_tx_id', 'TEXT');
   ensureColumnSqlite(database, 'support_ticket_attachments', 'business_id', 'TEXT REFERENCES businesses(id) ON DELETE CASCADE');
   ensureColumnSqlite(database, 'support_ticket_attachments', 'storage_provider', "TEXT NOT NULL DEFAULT 'local_encrypted'");
+  ensureColumnSqlite(database, 'global_food_catalogue', 'brand', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'global_food_catalogue', 'barcode', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'global_food_catalogue', 'sku', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'global_food_catalogue', 'size_label', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'global_food_catalogue', 'bottle_volume_ml', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'global_food_catalogue', 'serving_size_ml', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'global_food_catalogue', 'available_sizes_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumnSqlite(database, 'global_food_catalogue', 'is_fractional', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'global_food_catalogue', 'abv', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnSqlite(database, 'room_categories', 'bed_type', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'rooms', 'room_name', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'rooms', 'bed_type', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'rooms', 'max_occupancy', 'INTEGER NOT NULL DEFAULT 2');
+  ensureColumnSqlite(database, 'rooms', 'facilities_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumnSqlite(database, 'rooms', 'primary_image_url', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnSqlite(database, 'tables', 'department_id', 'TEXT REFERENCES departments(id) ON DELETE SET NULL');
 
   // Upgrade legacy email_otp_codes CHECK constraint safely to include MFA purposes
   const otpTableMeta = database
@@ -1202,6 +1218,74 @@ function ensureSchemaUpgradesSqlite(database: NodeDatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_sync_receipts_client_tx_entity ON sync_receipts(client_tx_id, entity_type);
     CREATE INDEX IF NOT EXISTS idx_auth_rate_limit_expires ON auth_rate_limit_buckets(expires_at_ms);
     CREATE INDEX IF NOT EXISTS idx_auth_rate_limit_lock ON auth_rate_limit_buckets(key_hash, locked_until_ms);
+    CREATE INDEX IF NOT EXISTS idx_global_catalogue_dept_cat ON global_food_catalogue(department_type, product_type, super_category, is_active);
+    CREATE INDEX IF NOT EXISTS idx_expenses_biz_branch_date ON expenses(business_id, branch_id, expense_date DESC, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_expenses_biz_status ON expenses(business_id, status);
+    CREATE INDEX IF NOT EXISTS idx_expenses_biz_cashier_session ON expenses(business_id, cashier_session_id) WHERE cashier_session_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_payments_biz_status_type_created ON payments(business_id, status, payment_type, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_payments_branch_status ON payments(branch_id, status);
+    CREATE INDEX IF NOT EXISTS idx_payments_cashier_session ON payments(business_id, cashier_session_id) WHERE cashier_session_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_payments_order_id ON payments(order_id) WHERE order_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_payments_reservation_id ON payments(reservation_id) WHERE reservation_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_dept_orders_shift ON department_orders(shift_id);
+    CREATE INDEX IF NOT EXISTS idx_dept_orders_escalation ON department_orders(status, escalated_at, response_deadline_at);
+    CREATE INDEX IF NOT EXISTS idx_stock_movements_shift_product ON stock_movements(shift_id, product_id, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_stock_movements_biz_type_created ON stock_movements(business_id, movement_type, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_stock_movements_biz_dept_created ON stock_movements(business_id, department_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_recipes_biz ON recipes(business_id);
+    CREATE INDEX IF NOT EXISTS idx_recipes_ingredient ON recipes(ingredient_product_id);
+    CREATE INDEX IF NOT EXISTS idx_menu_publish_logs_biz_pub ON menu_publish_logs(business_id, published_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_special_override_items_ov ON special_menu_override_items(override_id);
+    CREATE INDEX IF NOT EXISTS idx_po_biz_branch_created ON purchase_orders(business_id, branch_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_poi_po_id ON purchase_order_items(purchase_order_id);
+    CREATE INDEX IF NOT EXISTS idx_suppliers_biz_name ON suppliers(business_id, name);
+    CREATE INDEX IF NOT EXISTS idx_products_biz_active_qty ON products(business_id, is_active, current_qty);
+    CREATE INDEX IF NOT EXISTS idx_products_biz_type_active ON products(business_id, product_type, is_active);
+    CREATE INDEX IF NOT EXISTS idx_notifications_biz_user_cat_created ON notifications(business_id, recipient_user_id, category, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_sync_receipts_type_status_created ON sync_receipts(entity_type, status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_email_campaigns_created ON email_campaigns(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_reservations_biz_created ON reservations(business_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_shifts_status_close ON shifts(status, scheduled_close_at);
+    CREATE TABLE IF NOT EXISTS ceo_birthday_profiles (
+      id TEXT PRIMARY KEY,
+      business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      date_of_birth TEXT NOT NULL DEFAULT '',
+      birthday_greetings_enabled INTEGER NOT NULL DEFAULT 1 CHECK(birthday_greetings_enabled IN (0, 1)),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(business_id, user_id),
+      UNIQUE(user_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_ceo_birthday_profiles_dob_enabled
+      ON ceo_birthday_profiles(birthday_greetings_enabled, date_of_birth)
+      WHERE date_of_birth != '' AND birthday_greetings_enabled = 1;
+    CREATE TABLE IF NOT EXISTS ceo_birthday_greetings (
+      id TEXT PRIMARY KEY,
+      business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      celebration_year INTEGER NOT NULL,
+      celebration_date TEXT NOT NULL,
+      recipient_email TEXT NOT NULL,
+      recipient_name TEXT NOT NULL DEFAULT '',
+      business_name TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'processing' CHECK(status IN ('processing', 'sent', 'retrying', 'failed', 'skipped')),
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 3,
+      next_retry_at TEXT,
+      lease_token TEXT NOT NULL DEFAULT '',
+      lease_expires_at TEXT,
+      provider TEXT NOT NULL DEFAULT '',
+      provider_message_id TEXT NOT NULL DEFAULT '',
+      last_error TEXT NOT NULL DEFAULT '',
+      scheduled_for_lagos_at TEXT NOT NULL DEFAULT '',
+      sent_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(business_id, user_id, celebration_year)
+    );
+    CREATE INDEX IF NOT EXISTS idx_ceo_birthday_greetings_year_status ON ceo_birthday_greetings(celebration_year, status, next_retry_at);
+    CREATE INDEX IF NOT EXISTS idx_ceo_birthday_greetings_biz_year ON ceo_birthday_greetings(business_id, celebration_year);
   `);
 }
 
@@ -1237,7 +1321,7 @@ function getSqliteInstance(): NodeDatabaseSync {
   return database;
 }
 
-function getPgPool(): Pool {
+export function getPgPool(): Pool {
   if (globalForDb.__hospitalityPgPool) {
     return globalForDb.__hospitalityPgPool;
   }
@@ -1266,8 +1350,9 @@ function getPgPool(): Pool {
     application_name: 'hospitality_os',
     ssl: isLocal && !connStr.includes('sslmode=require') ? undefined : { rejectUnauthorized: false },
   });
-  pool.on('error', () => {
-    // Prevent idle pooled Supavisor socket termination from crashing Node workers
+  pool.on('error', (err) => {
+    // Log idle pooled socket termination safely without crashing Node workers
+    console.warn('[PG Pool] Client error:', err?.message || String(err));
   });
   globalForDb.__hospitalityPgPool = pool;
   return pool;
@@ -1525,6 +1610,7 @@ export interface ExtendedSchemaReadinessDiagnostic {
   checkedSummary: {
     tablesChecked: number;
     columnsChecked: number;
+    indexesChecked: number;
     functionsChecked: number;
     forceRlsChecked: number;
     policiesChecked: number;
@@ -1896,6 +1982,107 @@ const REQUIRED_POLICIES_025_TO_032: ReadonlyArray<{ migration: string; table: st
   { migration: '031', table: 'promotional_offers', policy: 'promotional_offers_platform_admin_write' },
 ];
 
+const REQUIRED_TABLES_033: ReadonlyArray<{ migration: string; table: string }> = [
+  { migration: '033', table: 'damaged_goods_reports' },
+  { migration: '033', table: 'cron_job_executions' },
+  { migration: '033', table: 'ceo_birthday_profiles' },
+  { migration: '033', table: 'ceo_birthday_greetings' },
+];
+
+const REQUIRED_FORCE_RLS_TABLES_033: ReadonlyArray<{ migration: string; table: string }> = [
+  { migration: '033', table: 'damaged_goods_reports' },
+  { migration: '033', table: 'cron_job_executions' },
+  { migration: '033', table: 'ceo_birthday_profiles' },
+  { migration: '033', table: 'ceo_birthday_greetings' },
+];
+
+const REQUIRED_COLUMNS_033: ReadonlyArray<{ migration: string; table: string; column: string }> = [
+  { migration: '033', table: 'global_food_catalogue', column: 'brand' },
+  { migration: '033', table: 'global_food_catalogue', column: 'barcode' },
+  { migration: '033', table: 'global_food_catalogue', column: 'sku' },
+  { migration: '033', table: 'global_food_catalogue', column: 'size_label' },
+  { migration: '033', table: 'global_food_catalogue', column: 'bottle_volume_ml' },
+  { migration: '033', table: 'global_food_catalogue', column: 'serving_size_ml' },
+  { migration: '033', table: 'global_food_catalogue', column: 'available_sizes_json' },
+  { migration: '033', table: 'global_food_catalogue', column: 'is_fractional' },
+  { migration: '033', table: 'global_food_catalogue', column: 'abv' },
+  { migration: '033', table: 'room_categories', column: 'bed_type' },
+  { migration: '033', table: 'rooms', column: 'room_name' },
+  { migration: '033', table: 'rooms', column: 'bed_type' },
+  { migration: '033', table: 'rooms', column: 'max_occupancy' },
+  { migration: '033', table: 'rooms', column: 'facilities_json' },
+  { migration: '033', table: 'rooms', column: 'primary_image_url' },
+  { migration: '033', table: 'tables', column: 'department_id' },
+  { migration: '033', table: 'ceo_birthday_profiles', column: 'date_of_birth' },
+  { migration: '033', table: 'ceo_birthday_profiles', column: 'birthday_greetings_enabled' },
+  { migration: '033', table: 'ceo_birthday_greetings', column: 'lease_token' },
+  { migration: '033', table: 'ceo_birthday_greetings', column: 'lease_expires_at' },
+];
+
+const REQUIRED_INDEXES_033: ReadonlyArray<string> = [
+  'idx_global_catalogue_dept_cat',
+  'idx_damaged_goods_biz_status',
+  'idx_damaged_goods_biz_branch',
+  'idx_damaged_goods_biz_dept',
+  'idx_damaged_goods_client_tx_unique',
+  'idx_cron_exec_key_started',
+  'idx_cron_exec_status_started',
+  'idx_expenses_biz_branch_date',
+  'idx_expenses_biz_status',
+  'idx_expenses_biz_cashier_session',
+  'idx_payments_biz_status_type_created',
+  'idx_payments_branch_status',
+  'idx_payments_cashier_session',
+  'idx_payments_order_id',
+  'idx_payments_reservation_id',
+  'idx_dept_orders_shift',
+  'idx_dept_orders_escalation',
+  'idx_stock_movements_shift_product',
+  'idx_stock_movements_biz_type_created',
+  'idx_stock_movements_biz_dept_created',
+  'idx_recipes_biz',
+  'idx_recipes_ingredient',
+  'idx_menu_publish_logs_biz_pub',
+  'idx_special_override_items_ov',
+  'idx_po_biz_branch_created',
+  'idx_poi_po_id',
+  'idx_suppliers_biz_name',
+  'idx_products_biz_active_qty',
+  'idx_products_biz_type_active',
+  'idx_notifications_biz_user_cat_created',
+  'idx_sync_receipts_type_status_created',
+  'idx_email_campaigns_created',
+  'idx_reservations_biz_created',
+  'idx_shifts_status_close',
+  'idx_ceo_birthday_profiles_dob_enabled',
+  'idx_ceo_birthday_greetings_year_status',
+  'idx_ceo_birthday_greetings_biz_year',
+];
+
+const REQUIRED_FUNCTIONS_033: ReadonlyArray<{
+  migration: string;
+  name: string;
+  argTypes: string;
+  secDef: boolean;
+  grantHosAppPool?: boolean;
+  grantRlsRole?: boolean;
+}> = [
+  {
+    migration: '033',
+    name: 'public_opt_out_ceo_birthday_by_token',
+    argTypes: 'text',
+    secDef: true,
+    grantHosAppPool: true,
+  },
+];
+
+const REQUIRED_POLICIES_033: ReadonlyArray<{ migration: string; table: string; policy: string }> = [
+  { migration: '033', table: 'damaged_goods_reports', policy: 'tenant_isolation_damaged_goods_reports' },
+  { migration: '033', table: 'cron_job_executions', policy: 'platform_admin_cron_job_executions' },
+  { migration: '033', table: 'ceo_birthday_profiles', policy: 'ceo_self_birthday_profiles_isolation' },
+  { migration: '033', table: 'ceo_birthday_greetings', policy: 'tenant_isolation_ceo_birthday_greetings' },
+];
+
 const FORBIDDEN_LEGACY_POLICIES_030: ReadonlyArray<{ table: string; policy: string }> = [
   { table: 'businesses', policy: 'app_server_access_businesses' },
   { table: 'sessions', policy: 'tenant_isolation_sessions' },
@@ -1949,8 +2136,11 @@ const UNSAFE_NULL_BUSINESS_FALLBACK_RE =
   /(?:current_setting\s*\(\s*'app\.current_business_id'(?:\s*::\s*text)?\s*,\s*true\s*\)|nullif\s*\(\s*(?:\(\s*)?current_setting\s*\(\s*'app\.current_business_id'(?:\s*::\s*text)?\s*,\s*true\s*\)(?:\s*\))?(?:\s*::\s*text)?\s*,\s*''(?:\s*::\s*text)?\s*\))\s*is\s+null/i;
 
 export async function verifyProductionSchema020To029(
-  queryable: PgQueryable
+  queryable: PgQueryable,
+  options?: { scope?: '029' | '032' | '033' }
 ): Promise<ExtendedSchemaReadinessDiagnostic> {
+  const targetScope = options?.scope ?? '033';
+  const include033 = targetScope === '033';
   const tableRes = await queryable.query(
     `SELECT c.relname::text AS table_name, c.relrowsecurity AS rls_enabled, c.relforcerowsecurity AS force_rls
      FROM pg_catalog.pg_class c
@@ -2001,8 +2191,15 @@ export async function verifyProductionSchema020To029(
     `SELECT table_name::text AS table_name, grantee::text AS grantee, privilege_type::text AS privilege_type
      FROM information_schema.role_table_grants
      WHERE table_schema = 'public'
-       AND grantee IN ('PUBLIC', 'anon', 'authenticated', 'service_role', 'hos_app_pool')`
+       AND grantee IN ('PUBLIC', 'anon', 'authenticated', 'service_role', 'hos_app_pool', 'hospitality_rls_enforced')`
   );
+  const idxRes = include033
+    ? await queryable.query(
+        `SELECT indexname::text AS index_name
+         FROM pg_catalog.pg_indexes
+         WHERE schemaname = 'public'`
+      )
+    : { rows: [] as Array<{ index_name?: string }> };
   const colPrivRes = await queryable.query(
     `SELECT
        CASE
@@ -2109,6 +2306,16 @@ export async function verifyProductionSchema020To029(
     };
   });
   const trigSet = new Set<string>(trigRes.rows.map((r) => `${String(r.table_name)}.${String(r.trigger_name)}`));
+  const idxSet = new Set<string>(idxRes.rows.map((r) => String(r.index_name || '')));
+  const rlsRoleGrantsMap = new Map<string, Set<string>>();
+  for (const g of grantRes.rows) {
+    if (String(g.grantee) === 'hospitality_rls_enforced') {
+      const tbl = String(g.table_name);
+      const privSet = rlsRoleGrantsMap.get(tbl) || new Set<string>();
+      privSet.add(String(g.privilege_type).toUpperCase());
+      rlsRoleGrantsMap.set(tbl, privSet);
+    }
+  }
 
   const roleMap = new Map<
     string,
@@ -2139,14 +2346,14 @@ export async function verifyProductionSchema020To029(
   const reasons: string[] = [];
   const failedChecks: string[] = [];
 
-  for (const reqTbl of REQUIRED_TABLES_020_TO_029) {
+  for (const reqTbl of [...REQUIRED_TABLES_020_TO_029, ...(include033 ? REQUIRED_TABLES_033 : [])]) {
     if (!tableMap.has(reqTbl.table)) {
       failedChecks.push(`table:${reqTbl.migration}:${reqTbl.table}`);
       reasons.push(`Missing required table public.${reqTbl.table} (Migration ${reqTbl.migration}).`);
     }
   }
 
-  for (const reqCol of REQUIRED_COLUMNS_020_TO_029) {
+  for (const reqCol of [...REQUIRED_COLUMNS_020_TO_029, ...(include033 ? REQUIRED_COLUMNS_033 : [])]) {
     if (!colSet.has(`${reqCol.table}.${reqCol.column}`)) {
       failedChecks.push(`column:${reqCol.migration}:${reqCol.table}.${reqCol.column}`);
       reasons.push(
@@ -2155,7 +2362,16 @@ export async function verifyProductionSchema020To029(
     }
   }
 
-  for (const reqFn of REQUIRED_FUNCTIONS_020_TO_029) {
+  if (include033) {
+    for (const idxName of REQUIRED_INDEXES_033) {
+      if (!idxSet.has(idxName)) {
+        failedChecks.push(`index:033:${idxName}`);
+        reasons.push(`Missing required index public.${idxName} (Migration 033).`);
+      }
+    }
+  }
+
+  for (const reqFn of [...REQUIRED_FUNCTIONS_020_TO_029, ...(include033 ? REQUIRED_FUNCTIONS_033 : [])]) {
     const sig = `${reqFn.name}(${reqFn.argTypes})`;
     const found = fnMap.get(sig);
     if (!found) {
@@ -2179,7 +2395,7 @@ export async function verifyProductionSchema020To029(
     }
   }
 
-  for (const reqForce of REQUIRED_FORCE_RLS_TABLES_024_TO_029) {
+  for (const reqForce of [...REQUIRED_FORCE_RLS_TABLES_024_TO_029, ...(include033 ? REQUIRED_FORCE_RLS_TABLES_033 : [])]) {
     const meta = tableMap.get(reqForce.table);
     if (!meta) continue; // Missing table already recorded above
     if (!meta.rlsEnabled || !meta.forceRls) {
@@ -2217,12 +2433,116 @@ export async function verifyProductionSchema020To029(
     }
   }
 
-  for (const reqPol of REQUIRED_POLICIES_025_TO_032) {
+  for (const reqPol of [...REQUIRED_POLICIES_025_TO_032, ...(include033 ? REQUIRED_POLICIES_033 : [])]) {
     if (!polSet.has(`${reqPol.table}.${reqPol.policy}`)) {
       failedChecks.push(`policy:${reqPol.migration}:${reqPol.table}.${reqPol.policy}`);
       reasons.push(
         `Missing required security policy ${reqPol.policy} on public.${reqPol.table} (Migration ${reqPol.migration}).`
       );
+    }
+  }
+
+  if (include033) {
+    const dmgPol = polExprs.find(
+      (p) => p.tableName === 'damaged_goods_reports' && p.policyName === 'tenant_isolation_damaged_goods_reports'
+    );
+    if (dmgPol) {
+      const qualNorm = dmgPol.qual.toLowerCase().replace(/\s+/g, '');
+      const checkNorm = dmgPol.withCheck.toLowerCase().replace(/\s+/g, '');
+      const validDmgPol =
+        dmgPol.command.toUpperCase() === 'ALL' &&
+        dmgPol.rolesArr.length === 1 &&
+        dmgPol.rolesArr[0] === 'hospitality_rls_enforced' &&
+        qualNorm.includes("current_setting('app.current_business_id'") &&
+        qualNorm.includes('business_id=') &&
+        checkNorm.includes("current_setting('app.current_business_id'") &&
+        checkNorm.includes('business_id=');
+      if (!validDmgPol) {
+        failedChecks.push('policy_scope:033:damaged_goods_reports.tenant_isolation_damaged_goods_reports');
+        reasons.push(
+          'Policy tenant_isolation_damaged_goods_reports must isolate rows per business_id (or platform admin) exclusively for hospitality_rls_enforced (Migration 033).'
+        );
+      }
+    }
+
+    const cronPol = polExprs.find(
+      (p) => p.tableName === 'cron_job_executions' && p.policyName === 'platform_admin_cron_job_executions'
+    );
+    if (cronPol) {
+      const qualNorm = cronPol.qual.toLowerCase().replace(/\s+/g, '');
+      const checkNorm = cronPol.withCheck.toLowerCase().replace(/\s+/g, '');
+      const validCronPol =
+        cronPol.command.toUpperCase() === 'ALL' &&
+        cronPol.rolesArr.length === 1 &&
+        cronPol.rolesArr[0] === 'hospitality_rls_enforced' &&
+        qualNorm.includes("current_setting('app.is_platform_admin'") &&
+        !qualNorm.includes('app.current_business_id') &&
+        checkNorm.includes("current_setting('app.is_platform_admin'") &&
+        !checkNorm.includes('app.current_business_id');
+      if (!validCronPol) {
+        failedChecks.push('policy_scope:033:cron_job_executions.platform_admin_cron_job_executions');
+        reasons.push(
+          'Policy platform_admin_cron_job_executions must restrict cron telemetry exclusively to platform admins under hospitality_rls_enforced (Migration 033).'
+        );
+      }
+    }
+
+    const bdayPol = polExprs.find(
+      (p) => p.tableName === 'ceo_birthday_greetings' && p.policyName === 'tenant_isolation_ceo_birthday_greetings'
+    );
+    if (bdayPol) {
+      const qualNorm = bdayPol.qual.toLowerCase().replace(/\s+/g, '');
+      const checkNorm = bdayPol.withCheck.toLowerCase().replace(/\s+/g, '');
+      const validBdayPol =
+        bdayPol.command.toUpperCase() === 'ALL' &&
+        bdayPol.rolesArr.length === 1 &&
+        bdayPol.rolesArr[0] === 'hospitality_rls_enforced' &&
+        qualNorm.includes("current_setting('app.current_business_id'") &&
+        qualNorm.includes('business_id=') &&
+        checkNorm.includes("current_setting('app.current_business_id'") &&
+        checkNorm.includes('business_id=');
+      if (!validBdayPol) {
+        failedChecks.push('policy_scope:033:ceo_birthday_greetings.tenant_isolation_ceo_birthday_greetings');
+        reasons.push(
+          'Policy tenant_isolation_ceo_birthday_greetings must isolate rows per business_id (or platform admin) exclusively for hospitality_rls_enforced (Migration 033).'
+        );
+      }
+    }
+
+    const bdayProfilePol = polExprs.find(
+      (p) => p.tableName === 'ceo_birthday_profiles' && p.policyName === 'ceo_self_birthday_profiles_isolation'
+    );
+    if (bdayProfilePol) {
+      const qualNorm = bdayProfilePol.qual.toLowerCase().replace(/\s+/g, '');
+      const checkNorm = bdayProfilePol.withCheck.toLowerCase().replace(/\s+/g, '');
+      const validProfPol =
+        bdayProfilePol.command.toUpperCase() === 'ALL' &&
+        bdayProfilePol.rolesArr.length === 1 &&
+        bdayProfilePol.rolesArr[0] === 'hospitality_rls_enforced' &&
+        qualNorm.includes("current_setting('app.current_business_id'") &&
+        qualNorm.includes("current_setting('app.current_user_id'") &&
+        qualNorm.includes('owner_user_id') &&
+        checkNorm.includes("current_setting('app.current_business_id'") &&
+        checkNorm.includes("current_setting('app.current_user_id'") &&
+        checkNorm.includes('owner_user_id');
+      if (!validProfPol) {
+        failedChecks.push('policy_scope:033:ceo_birthday_profiles.ceo_self_birthday_profiles_isolation');
+        reasons.push(
+          'Policy ceo_self_birthday_profiles_isolation must restrict CEO DOB access exclusively to the verified business owner or platform admin (Migration 033).'
+        );
+      }
+    }
+
+    for (const reqTbl of REQUIRED_TABLES_033) {
+      if (!tableMap.has(reqTbl.table)) continue;
+      const rlsPrivs = rlsRoleGrantsMap.get(reqTbl.table);
+      const missingCrud = ['SELECT', 'INSERT', 'UPDATE', 'DELETE'].filter((p) => !rlsPrivs?.has(p));
+      if (missingCrud.length > 0) {
+        failedChecks.push(`grant_rls_role:033:${reqTbl.table}`);
+        reasons.push(
+          `Role hospitality_rls_enforced lacks ${missingCrud.join(', ')} grants on public.${reqTbl.table} (Migration 033).`
+        );
+      }
     }
   }
 
@@ -2363,7 +2683,8 @@ export async function verifyProductionSchema020To029(
     failedChecks,
     checkedSummary: {
       tablesChecked: tableMap.size,
-      columnsChecked: REQUIRED_COLUMNS_020_TO_029.length,
+      columnsChecked: REQUIRED_COLUMNS_020_TO_029.length + (include033 ? REQUIRED_COLUMNS_033.length : 0),
+      indexesChecked: include033 ? REQUIRED_INDEXES_033.length : 0,
       functionsChecked: fnMap.size,
       forceRlsChecked: tableMap.size,
       policiesChecked: polExprs.length,
@@ -2374,9 +2695,9 @@ export async function verifyProductionSchema020To029(
 
 export async function evaluatePgReadiness(
   queryable: PgQueryable,
-  options?: { scope?: '019' | '029' }
+  options?: { scope?: '019' | '029' | '032' | '033' }
 ): Promise<PgReadinessEvaluation> {
-  const scope = options?.scope ?? '029';
+  const scope = options?.scope ?? '033';
   // Single batched metadata round-trip instead of sequential cold-start queries
   const meta = await queryable.query(
     `SELECT
@@ -2439,7 +2760,9 @@ export async function evaluatePgReadiness(
       };
     }
 
-    const extendedSchemaDiag = await verifyProductionSchema020To029(queryable);
+    const extendedSchemaDiag = await verifyProductionSchema020To029(queryable, {
+      scope: scope === '032' ? '032' : scope === '029' ? '029' : '033',
+    });
     const combinedReasons = [...strictRlsDiag.reasons, ...extendedSchemaDiag.reasons];
     return {
       ready: ready019 && extendedSchemaDiag.valid,
@@ -2742,13 +3065,13 @@ async function ensurePgReady(pool: Pool): Promise<void> {
         const preview = readiness.reasons.slice(0, 6).join(' ');
         const extra = readiness.reasons.length > 6 ? ` (+${readiness.reasons.length - 6} more)` : '';
         throw new Error(
-          `SCHEMA_READINESS_VIOLATION: Database schema readiness check failed (incomplete schema through Migration 032): ${preview}${extra} Apply the reviewed migrations through the separate authorized migration workflow before starting runtime.`
+          `SCHEMA_READINESS_VIOLATION: Database schema readiness check failed (incomplete schema through Migration 033): ${preview}${extra} Apply the reviewed migrations through the separate authorized migration workflow before starting runtime.`
         );
       }
 
       if (readiness.ready019 && readiness.extendedSchemaDiag && !readiness.extendedSchemaDiag.valid) {
         console.warn(
-          `[DB Schema Advisory] Migrations 020-032 incomplete: ${readiness.extendedSchemaDiag.reasons.slice(0, 4).join(' ')}`
+          `[DB Schema Advisory] Migrations 020-033 incomplete: ${readiness.extendedSchemaDiag.reasons.slice(0, 4).join(' ')}`
         );
         return;
       }
@@ -2914,9 +3237,11 @@ export async function withTransaction<T>(fn: (tx: DbClient) => Promise<T>): Prom
  */
 export async function withTenantTransaction<T>(
   businessId: string,
-  fn: (tx: DbClient) => Promise<T>
+  fn: (tx: DbClient) => Promise<T>,
+  options?: { userId?: string }
 ): Promise<T> {
   const cleanBusinessId = String(businessId || '').trim();
+  const cleanUserId = String(options?.userId || '').trim();
   if (!cleanBusinessId) {
     throw new Error('withTenantTransaction requires a non-empty businessId');
   }
@@ -2936,6 +3261,9 @@ export async function withTenantTransaction<T>(
     await client.query("SELECT set_config('app.current_business_id', $1, true)", [
       cleanBusinessId,
     ]);
+    if (cleanUserId) {
+      await client.query("SELECT set_config('app.current_user_id', $1, true)", [cleanUserId]);
+    }
     const result = await fn(txClient);
     await client.query('COMMIT');
     return result;

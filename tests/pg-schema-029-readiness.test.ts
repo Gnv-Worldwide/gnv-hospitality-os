@@ -126,6 +126,10 @@ const ALL_TABLES = [
   'email_webhook_events',
   'subscription_plans',
   'promotional_offers',
+  'damaged_goods_reports',
+  'cron_job_executions',
+  'ceo_birthday_profiles',
+  'ceo_birthday_greetings',
 ];
 
 const FORCE_RLS_TABLES = new Set([
@@ -217,6 +221,10 @@ const FORCE_RLS_TABLES = new Set([
   'email_webhook_events',
   'subscription_plans',
   'promotional_offers',
+  'damaged_goods_reports',
+  'cron_job_executions',
+  'ceo_birthday_profiles',
+  'ceo_birthday_greetings',
 ]);
 
 const ALL_COLUMNS = [
@@ -245,6 +253,66 @@ const ALL_COLUMNS = [
   'subscription_plans.upgrade_policy',
   'licences.revoked_at',
   'platform_subscription_ledger.reconciliation_status',
+  'global_food_catalogue.brand',
+  'global_food_catalogue.barcode',
+  'global_food_catalogue.sku',
+  'global_food_catalogue.size_label',
+  'global_food_catalogue.bottle_volume_ml',
+  'global_food_catalogue.serving_size_ml',
+  'global_food_catalogue.available_sizes_json',
+  'global_food_catalogue.is_fractional',
+  'global_food_catalogue.abv',
+  'room_categories.bed_type',
+  'rooms.room_name',
+  'rooms.bed_type',
+  'rooms.max_occupancy',
+  'rooms.facilities_json',
+  'rooms.primary_image_url',
+  'tables.department_id',
+  'ceo_birthday_profiles.date_of_birth',
+  'ceo_birthday_profiles.birthday_greetings_enabled',
+  'ceo_birthday_greetings.lease_token',
+  'ceo_birthday_greetings.lease_expires_at',
+];
+
+const ALL_INDEXES_033 = [
+  'idx_global_catalogue_dept_cat',
+  'idx_damaged_goods_biz_status',
+  'idx_damaged_goods_biz_branch',
+  'idx_damaged_goods_biz_dept',
+  'idx_damaged_goods_client_tx_unique',
+  'idx_cron_exec_key_started',
+  'idx_cron_exec_status_started',
+  'idx_expenses_biz_branch_date',
+  'idx_expenses_biz_status',
+  'idx_expenses_biz_cashier_session',
+  'idx_payments_biz_status_type_created',
+  'idx_payments_branch_status',
+  'idx_payments_cashier_session',
+  'idx_payments_order_id',
+  'idx_payments_reservation_id',
+  'idx_dept_orders_shift',
+  'idx_dept_orders_escalation',
+  'idx_stock_movements_shift_product',
+  'idx_stock_movements_biz_type_created',
+  'idx_stock_movements_biz_dept_created',
+  'idx_recipes_biz',
+  'idx_recipes_ingredient',
+  'idx_menu_publish_logs_biz_pub',
+  'idx_special_override_items_ov',
+  'idx_po_biz_branch_created',
+  'idx_poi_po_id',
+  'idx_suppliers_biz_name',
+  'idx_products_biz_active_qty',
+  'idx_products_biz_type_active',
+  'idx_notifications_biz_user_cat_created',
+  'idx_sync_receipts_type_status_created',
+  'idx_email_campaigns_created',
+  'idx_reservations_biz_created',
+  'idx_shifts_status_close',
+  'idx_ceo_birthday_profiles_dob_enabled',
+  'idx_ceo_birthday_greetings_year_status',
+  'idx_ceo_birthday_greetings_biz_year',
 ];
 
 const ALL_FUNCTIONS: Array<[string, { isSecDef: boolean; hosAppPoolExec: boolean; rlsRoleExec: boolean }]> = [
@@ -300,6 +368,7 @@ const ALL_FUNCTIONS: Array<[string, { isSecDef: boolean; hosAppPoolExec: boolean
     { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false },
   ],
   ['public_resolve_qr_target(text)', { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false }],
+  ['public_opt_out_ceo_birthday_by_token(text)', { isSecDef: true, hosAppPoolExec: true, rlsRoleExec: false }],
 ];
 
 const ALL_POLICIES = [
@@ -367,10 +436,15 @@ const ALL_POLICIES = [
   'subscription_plans.subscription_plans_platform_admin_write',
   'promotional_offers.promotional_offers_rls_enforced_read',
   'promotional_offers.promotional_offers_platform_admin_write',
+  'damaged_goods_reports.tenant_isolation_damaged_goods_reports',
+  'cron_job_executions.platform_admin_cron_job_executions',
+  'ceo_birthday_profiles.ceo_self_birthday_profiles_isolation',
+  'ceo_birthday_greetings.tenant_isolation_ceo_birthday_greetings',
 ];
 
 interface SimulatedCatalogExtended extends SimulatedCatalog {
   policyExprs?: Map<string, { qual: string; withCheck: string; rolesArr?: string[]; command?: string }>;
+  indexes?: Set<string>;
   resultTypes?: Map<string, string>;
   grants?: Array<{ table_name: string; grantee: string; privilege_type: string }>;
   poolProductsPurchasePriceSelect?: boolean;
@@ -433,6 +507,7 @@ function buildComplete029Catalog(): SimulatedCatalogExtended {
     columns: new Set(ALL_COLUMNS),
     functions,
     policies: new Set(ALL_POLICIES),
+    indexes: new Set(ALL_INDEXES_033),
     roles,
     policyExprs: new Map([
       [
@@ -445,9 +520,62 @@ function buildComplete029Catalog(): SimulatedCatalogExtended {
             "(NULLIF(current_setting('app.current_user_id', true), '') IS NOT NULL AND NULLIF(current_setting('app.current_customer_id', true), '') IS NOT NULL AND recipient_user_id = NULLIF(current_setting('app.current_user_id', true), '') AND recipient_role = 'customer' AND (business_id IS NULL OR EXISTS (SELECT 1 FROM public.orders o WHERE o.customer_id = NULLIF(current_setting('app.current_customer_id', true), '') AND o.business_id = notifications.business_id) OR EXISTS (SELECT 1 FROM public.reservations r WHERE r.customer_id = NULLIF(current_setting('app.current_customer_id', true), '') AND r.business_id = notifications.business_id) OR EXISTS (SELECT 1 FROM public.customer_folios cf WHERE cf.customer_id = NULLIF(current_setting('app.current_customer_id', true), '') AND cf.business_id = notifications.business_id)))",
         },
       ],
+      [
+        'damaged_goods_reports.tenant_isolation_damaged_goods_reports',
+        {
+          command: 'ALL',
+          rolesArr: ['hospitality_rls_enforced'],
+          qual: "(current_setting('app.is_platform_admin', true) = 'true' OR (NULLIF(current_setting('app.current_business_id', true), '') IS NOT NULL AND business_id = current_setting('app.current_business_id', true)))",
+          withCheck: "(current_setting('app.is_platform_admin', true) = 'true' OR (NULLIF(current_setting('app.current_business_id', true), '') IS NOT NULL AND business_id = current_setting('app.current_business_id', true)))",
+        },
+      ],
+      [
+        'cron_job_executions.platform_admin_cron_job_executions',
+        {
+          command: 'ALL',
+          rolesArr: ['hospitality_rls_enforced'],
+          qual: "(current_setting('app.is_platform_admin', true) = 'true')",
+          withCheck: "(current_setting('app.is_platform_admin', true) = 'true')",
+        },
+      ],
+      [
+        'ceo_birthday_greetings.tenant_isolation_ceo_birthday_greetings',
+        {
+          command: 'ALL',
+          rolesArr: ['hospitality_rls_enforced'],
+          qual: "(current_setting('app.is_platform_admin', true) = 'true' OR (NULLIF(current_setting('app.current_business_id', true), '') IS NOT NULL AND business_id = current_setting('app.current_business_id', true)))",
+          withCheck: "(current_setting('app.is_platform_admin', true) = 'true' OR (NULLIF(current_setting('app.current_business_id', true), '') IS NOT NULL AND business_id = current_setting('app.current_business_id', true)))",
+        },
+      ],
+      [
+        'ceo_birthday_profiles.ceo_self_birthday_profiles_isolation',
+        {
+          command: 'ALL',
+          rolesArr: ['hospitality_rls_enforced'],
+          qual: "(current_setting('app.is_platform_admin', true) = 'true' OR (NULLIF(current_setting('app.current_business_id', true), '') IS NOT NULL AND business_id = NULLIF(current_setting('app.current_business_id', true), '') AND NULLIF(current_setting('app.current_user_id', true), '') IS NOT NULL AND user_id = NULLIF(current_setting('app.current_user_id', true), '') AND EXISTS (SELECT 1 FROM public.businesses b JOIN public.users u ON u.id = b.owner_user_id WHERE b.id = ceo_birthday_profiles.business_id AND u.id = ceo_birthday_profiles.user_id AND u.portal_type = 'ceo')))",
+          withCheck: "(current_setting('app.is_platform_admin', true) = 'true' OR (NULLIF(current_setting('app.current_business_id', true), '') IS NOT NULL AND business_id = NULLIF(current_setting('app.current_business_id', true), '') AND NULLIF(current_setting('app.current_user_id', true), '') IS NOT NULL AND user_id = NULLIF(current_setting('app.current_user_id', true), '') AND EXISTS (SELECT 1 FROM public.businesses b JOIN public.users u ON u.id = b.owner_user_id WHERE b.id = ceo_birthday_profiles.business_id AND u.id = ceo_birthday_profiles.user_id AND u.portal_type = 'ceo')))",
+        },
+      ],
     ]),
     resultTypes,
-    grants: [],
+    grants: [
+      { table_name: 'damaged_goods_reports', grantee: 'hospitality_rls_enforced', privilege_type: 'SELECT' },
+      { table_name: 'damaged_goods_reports', grantee: 'hospitality_rls_enforced', privilege_type: 'INSERT' },
+      { table_name: 'damaged_goods_reports', grantee: 'hospitality_rls_enforced', privilege_type: 'UPDATE' },
+      { table_name: 'damaged_goods_reports', grantee: 'hospitality_rls_enforced', privilege_type: 'DELETE' },
+      { table_name: 'cron_job_executions', grantee: 'hospitality_rls_enforced', privilege_type: 'SELECT' },
+      { table_name: 'cron_job_executions', grantee: 'hospitality_rls_enforced', privilege_type: 'INSERT' },
+      { table_name: 'cron_job_executions', grantee: 'hospitality_rls_enforced', privilege_type: 'UPDATE' },
+      { table_name: 'cron_job_executions', grantee: 'hospitality_rls_enforced', privilege_type: 'DELETE' },
+      { table_name: 'ceo_birthday_profiles', grantee: 'hospitality_rls_enforced', privilege_type: 'SELECT' },
+      { table_name: 'ceo_birthday_profiles', grantee: 'hospitality_rls_enforced', privilege_type: 'INSERT' },
+      { table_name: 'ceo_birthday_profiles', grantee: 'hospitality_rls_enforced', privilege_type: 'UPDATE' },
+      { table_name: 'ceo_birthday_profiles', grantee: 'hospitality_rls_enforced', privilege_type: 'DELETE' },
+      { table_name: 'ceo_birthday_greetings', grantee: 'hospitality_rls_enforced', privilege_type: 'SELECT' },
+      { table_name: 'ceo_birthday_greetings', grantee: 'hospitality_rls_enforced', privilege_type: 'INSERT' },
+      { table_name: 'ceo_birthday_greetings', grantee: 'hospitality_rls_enforced', privilege_type: 'UPDATE' },
+      { table_name: 'ceo_birthday_greetings', grantee: 'hospitality_rls_enforced', privilege_type: 'DELETE' },
+    ],
     poolProductsPurchasePriceSelect: false,
     triggers: new Set(['notifications.trg_notifications_recipient_fields_guard']),
     fnConfigOverride: new Map(),
@@ -521,6 +649,11 @@ function makeCatalogRunner(catalog: SimulatedCatalogExtended): PgQueryable {
             const [table_name, trigger_name] = pair.split('.');
             return { table_name, trigger_name };
           }),
+        };
+      }
+      if (sql.includes('FROM pg_catalog.pg_indexes')) {
+        return {
+          rows: Array.from(catalog.indexes ?? []).map((index_name) => ({ index_name })),
         };
       }
       if (sql.includes('c.relforcerowsecurity AS force_rls')) {
@@ -901,6 +1034,43 @@ describe('Schema 020-029 Readiness Verification & Fail-Closed Diagnostics', () =
     expect(unsafeRes.ready).toBe(false);
     expect(unsafeRes.extendedSchemaDiag?.failedChecks).toContain(
       'notification_insert_scope:032:notifications.customer_self_notifications_insert'
+    );
+  });
+
+  it('8. Rejects incomplete Migration 033 objects, missing indexes, weakened RLS/policies, and improper grants', async () => {
+    const missingTblCat = buildComplete029Catalog();
+    missingTblCat.tables.delete('damaged_goods_reports');
+    missingTblCat.columns.delete('rooms.primary_image_url');
+    missingTblCat.indexes?.delete('idx_payments_biz_status_type_created');
+    const missingRes = await evaluatePgReadiness(makeCatalogRunner(missingTblCat));
+    expect(missingRes.ready).toBe(false);
+    expect(missingRes.extendedSchemaDiag?.failedChecks).toContain('table:033:damaged_goods_reports');
+    expect(missingRes.extendedSchemaDiag?.failedChecks).toContain('column:033:rooms.primary_image_url');
+    expect(missingRes.extendedSchemaDiag?.failedChecks).toContain('index:033:idx_payments_biz_status_type_created');
+
+    const weakRlsCat = buildComplete029Catalog();
+    weakRlsCat.tables.set('cron_job_executions', { rlsEnabled: true, forceRls: false });
+    weakRlsCat.policyExprs?.set('cron_job_executions.platform_admin_cron_job_executions', {
+      command: 'ALL',
+      rolesArr: ['hospitality_rls_enforced'],
+      qual: "(current_setting('app.current_business_id', true) = 'biz_1')",
+      withCheck: "(current_setting('app.is_platform_admin', true) = 'true')",
+    });
+    weakRlsCat.grants = [
+      ...(weakRlsCat.grants || []).filter(
+        (g) => !(g.table_name === 'cron_job_executions' && g.privilege_type === 'INSERT')
+      ),
+      { table_name: 'damaged_goods_reports', grantee: 'hos_app_pool', privilege_type: 'SELECT' },
+    ];
+    const weakRes = await evaluatePgReadiness(makeCatalogRunner(weakRlsCat));
+    expect(weakRes.ready).toBe(false);
+    expect(weakRes.extendedSchemaDiag?.failedChecks).toContain('force_rls:033:cron_job_executions');
+    expect(weakRes.extendedSchemaDiag?.failedChecks).toContain(
+      'policy_scope:033:cron_job_executions.platform_admin_cron_job_executions'
+    );
+    expect(weakRes.extendedSchemaDiag?.failedChecks).toContain('grant_rls_role:033:cron_job_executions');
+    expect(weakRes.extendedSchemaDiag?.failedChecks).toContain(
+      'unexpected_pool_grant:031:damaged_goods_reports.SELECT'
     );
   });
 });

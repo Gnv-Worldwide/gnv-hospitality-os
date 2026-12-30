@@ -85,6 +85,7 @@ describe('Phase 6A.2: Payment Integrity, Replay Prevention & Staff Authorization
           ownerEmail: 'ceo@alphameridian.test',
           ownerPhone: '+2348011112201',
           ownerPassword: 'AlphaPassword6A2!',
+          ownerDateOfBirth: '1988-05-14',
           startMode: 'trial',
           requireEmailVerification: false,
         })
@@ -105,6 +106,7 @@ describe('Phase 6A.2: Payment Integrity, Replay Prevention & Staff Authorization
           ownerEmail: 'ceo@betacrest.test',
           ownerPhone: '+2348011112202',
           ownerPassword: 'BetaPassword6A2!',
+          ownerDateOfBirth: '1988-05-14',
           startMode: 'trial',
           requireEmailVerification: false,
         })

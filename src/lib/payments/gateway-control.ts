@@ -88,7 +88,7 @@ async function runGatewayControlReadOrWrite<T>(
   db: DbClient,
   fn: (exec: DbClient) => Promise<T>
 ): Promise<T> {
-  if (db.dialect === 'postgres' && !db.rlsContext) {
+  if (db.dialect === 'postgres' && db.rlsContext !== 'platform') {
     return withPlatformAdminTransaction('gnv_gateway_control', fn);
   }
   return fn(db);

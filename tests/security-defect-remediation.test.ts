@@ -219,6 +219,7 @@ describe('Final Security Defect Remediation (Parts 1–5 & PG17 FORCE RLS)', () 
           ownerName,
           ownerEmail: email,
           ownerPassword: 'CeoSecRem!2026',
+          ownerDateOfBirth: '1988-05-14',
           address: `10 ${name} Road`,
           city: 'Lagos',
           state: 'Lagos',

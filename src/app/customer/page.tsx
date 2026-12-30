@@ -29,6 +29,7 @@ import {
   Wine,
 } from 'lucide-react';
 import { PortalShell, NavItem } from '@/components/ui/PortalShell';
+import { RoomGalleryModal } from '@/components/customer/RoomGalleryModal';
 import { BrandLoadingScreen } from '@/components/ui/BrandLoadingScreen';
 import { PanelSkeleton } from '@/components/ui/PanelSkeleton';
 import { subscribeRealtimeChannels } from '@/lib/events/realtime-client';
@@ -125,9 +126,12 @@ interface MarketplaceRoom {
   city: string;
   state: string;
   roomNumber: string;
+  roomName?: string;
   categoryName: string;
+  bedType?: string;
   maxOccupancy: number;
   amenities: string[];
+  facilities?: string[];
   images: string[];
   pricePerNight: number;
   currency: string;
@@ -330,6 +334,7 @@ function CustomerPortalContent() {
   const [checkIn, setCheckIn] = useState(today);
   const [checkOut, setCheckOut] = useState(tomorrow);
   const [bookingRoom, setBookingRoom] = useState<MarketplaceRoom | null>(null);
+  const [galleryRoom, setGalleryRoom] = useState<MarketplaceRoom | null>(null);
   const [guestForm, setGuestForm] = useState<GuestRegistrationFormValue>(() => createEmptyGuestRegistrationValue());
   const [guestFieldErrors, setGuestFieldErrors] = useState<Record<string, string>>({});
   const [returningGuestBanner, setReturningGuestBanner] = useState<string | null>(null);
@@ -1245,7 +1250,28 @@ function CustomerPortalContent() {
                   className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden flex flex-col justify-between"
                 >
                   <div>
-                    <img src={resolveRoomImage(rm.images, rm.categoryName)} alt={rm.roomNumber} className="w-full h-44 object-cover" />
+                    <div className="relative">
+                      <img
+                        src={resolveRoomImage(rm.images, rm.categoryName)}
+                        alt={rm.roomNumber}
+                        loading="lazy"
+                        decoding="async"
+                        onError={(e) => {
+                          (e.currentTarget as HTMLImageElement).src = '/images/room-suite.svg';
+                        }}
+                        onClick={() => setGalleryRoom(rm)}
+                        className="w-full h-44 object-cover cursor-pointer"
+                      />
+                      {rm.images.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setGalleryRoom(rm)}
+                          className="absolute bottom-2 right-2 px-2.5 py-1 rounded-lg bg-black/70 text-white text-[11px] font-semibold hover:bg-black"
+                        >
+                          Gallery ({rm.images.length})
+                        </button>
+                      )}
+                    </div>
                     <div className="p-5 space-y-2">
                       <div className="flex justify-between text-xs">
                         <Link href={`/b/${rm.businessSlug}`} className="font-semibold text-sky-400 hover:underline">
@@ -1254,11 +1280,14 @@ function CustomerPortalContent() {
                         <span className="uppercase text-[11px] font-semibold text-emerald-400">{rm.categoryName}</span>
                       </div>
                       <h3 className="text-base font-bold">
-                        Room {rm.roomNumber} • {rm.branchName}
+                        Room {rm.roomNumber}{rm.roomName ? ` — ${rm.roomName}` : ''} • {rm.branchName}
                       </h3>
+                      <p className="text-[11px] text-[var(--text-secondary)]">
+                        Max {rm.maxOccupancy} guests{rm.bedType ? ` • ${rm.bedType}` : ''}
+                      </p>
                       <p className="text-xs text-[var(--text-secondary)]">{rm.description}</p>
                       <div className="flex flex-wrap gap-1">
-                        {rm.amenities.map((a) => (
+                        {(rm.facilities || rm.amenities).map((a) => (
                           <span key={a} className="px-2 py-0.5 rounded-md bg-[var(--bg-elevated)] text-[11px] text-[var(--text-secondary)]">
                             {a}
                           </span>
@@ -1720,6 +1749,26 @@ function CustomerPortalContent() {
             </div>
           </form>
         </div>
+      )}
+
+      {galleryRoom && (
+        <RoomGalleryModal
+          room={{
+            roomNumber: galleryRoom.roomNumber,
+            roomName: galleryRoom.roomName,
+            categoryName: galleryRoom.categoryName,
+            bedType: galleryRoom.bedType,
+            maxOccupancy: galleryRoom.maxOccupancy,
+            pricePerNight: galleryRoom.pricePerNight,
+            currency: galleryRoom.currency,
+            description: galleryRoom.description,
+            facilities: galleryRoom.facilities || galleryRoom.amenities,
+            images: galleryRoom.images,
+            available: galleryRoom.status !== 'maintenance',
+            onReserve: () => setBookingRoom(galleryRoom),
+          }}
+          onClose={() => setGalleryRoom(null)}
+        />
       )}
 
       {gatewaySession && (

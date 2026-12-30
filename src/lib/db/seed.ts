@@ -128,6 +128,13 @@ export async function ensureGnvPlatformBaseline(db: DbClient): Promise<void> {
       perms.push('customers.id.manage');
       changed = true;
     }
+    if (
+      (emp.role === 'manager' || emp.role === 'branch_manager' || emp.role === 'supervisor') &&
+      !perms.includes('tables.manage')
+    ) {
+      perms.push('tables.manage');
+      changed = true;
+    }
     if (emp.role === 'ceo') {
       for (const p of ROLE_DEFAULT_PERMISSIONS.ceo) {
         if (!perms.includes(p)) {

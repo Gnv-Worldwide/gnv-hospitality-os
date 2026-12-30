@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withPlatformAdminTransaction, withTenantTransaction } from '@/lib/db/client';
 import { authorizeCronOrSuperAdmin } from '@/lib/auth/cron';
+import { executeMonitoredCronJob } from '@/lib/domain/cron-runner';
 import { purgeExpiredGuestIdDocuments } from '@/lib/domain/guest-registration';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { DomainError, handleApiError, parseBoundedJson } from '@/lib/utils/format';
@@ -13,31 +14,51 @@ async function executeRetentionPurge(req: NextRequest, requestedBusinessId?: str
 
   const db = await getDb();
   const businessScope = requestedBusinessId?.trim() || undefined;
-  const result = await purgeExpiredGuestIdDocuments(db, businessScope);
+  const triggerSource = auth.mode === 'cron_secret' ? 'scheduled' : 'manual';
 
-  const writeRetentionAudit = (exec: typeof db) =>
-    recordAuditLog(exec, {
-      businessId: businessScope || null,
-      actorUserId: null,
-      actorName: `Retention Cron (${auth.mode})`,
-      action: 'guest_id_retention_cron_executed',
-      entityType: 'guest_registration',
-      entityId: businessScope || 'global',
-      newValue: result,
-    });
-  if (businessScope) {
-    await withTenantTransaction(businessScope, writeRetentionAudit);
-  } else if (db.dialect === 'postgres') {
-    await withPlatformAdminTransaction('gnv_cron_retention', writeRetentionAudit);
-  } else {
-    await writeRetentionAudit(db);
+  const execOutcome = await executeMonitoredCronJob(db, {
+    jobKey: 'retention',
+    triggerSource,
+    run: async () => {
+      const result = await purgeExpiredGuestIdDocuments(db, businessScope);
+
+      const writeRetentionAudit = (exec: typeof db) =>
+        recordAuditLog(exec, {
+          businessId: businessScope || null,
+          actorUserId: null,
+          actorName: `Retention Cron (${auth.mode})`,
+          action: 'guest_id_retention_cron_executed',
+          entityType: 'guest_registration',
+          entityId: businessScope || 'global',
+          newValue: result,
+        });
+      if (businessScope) {
+        await withTenantTransaction(businessScope, writeRetentionAudit);
+      } else if (db.dialect === 'postgres') {
+        await withPlatformAdminTransaction('gnv_cron_retention', writeRetentionAudit);
+      } else {
+        await writeRetentionAudit(db);
+      }
+      return {
+        itemsProcessed: result.purgedCount,
+        itemsFailed: result.failedCount,
+        partialFailure: result.failedCount > 0,
+        details: { purgedCount: result.purgedCount, failedCount: result.failedCount },
+      };
+    },
+  });
+
+  if (!execOutcome.ok) {
+    return NextResponse.json({ ok: false, error: execOutcome.error, executionId: execOutcome.executionId }, { status: 500 });
   }
 
   return NextResponse.json({
     ok: true,
+    status: execOutcome.status,
+    executionId: execOutcome.executionId,
+    durationMs: execOutcome.durationMs,
     executedBy: auth.mode,
-    purgedCount: result.purgedCount,
-    failedCount: result.failedCount,
+    ...(execOutcome.data?.details || {}),
   });
 }
 

@@ -55,6 +55,7 @@ describe('Order Acceptance, ETA Workflow, Delivery Pricing, Hybrid Riders & Live
   let bizAKitchenDeptId = '';
   let bizABarDeptId = '';
   let bizACeoCookie = '';
+  let bizAManagerCookie = '';
   let bizAKitchenCookie = '';
   let bizABarCookie = '';
   let jollofId = '';
@@ -62,6 +63,7 @@ describe('Order Acceptance, ETA Workflow, Delivery Pricing, Hybrid Riders & Live
 
   let bizBId = '';
   let bizBCeoCookie = '';
+  let bizBManagerCookie = '';
 
   let custACookie = '';
   let custBCookie = '';
@@ -96,6 +98,7 @@ describe('Order Acceptance, ETA Workflow, Delivery Pricing, Hybrid Riders & Live
         ownerEmail: 'ceo@pannagrill.ng',
         ownerPhone: '+2348010001001',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     expect(regA.status).toBe(201);
@@ -118,6 +121,7 @@ describe('Order Acceptance, ETA Workflow, Delivery Pricing, Hybrid Riders & Live
         ownerEmail: 'ceo@rivallagoon.ng',
         ownerPhone: '+2348010002002',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     expect(regB.status).toBe(201);
@@ -210,6 +214,45 @@ describe('Order Acceptance, ETA Workflow, Delivery Pricing, Hybrid Riders & Live
     );
     bizABarCookie = lBar.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
+    const mgrAId = newId('usr');
+    await db
+      .prepare(
+        `INSERT INTO users (id, portal_type, full_name, email, phone, password_hash, is_active, email_verified)
+         VALUES (?, 'staff', 'General Manager Panna', 'gm@pannagrill.ng', '+2348033003333', ?, 1, 1)`
+      )
+      .run(mgrAId, staffPw);
+    await db
+      .prepare(
+        `INSERT INTO employees (id, business_id, branch_id, department_id, user_id, employee_code, role, permissions_json)
+         VALUES (?, ?, ?, NULL, ?, 'GM01', 'manager', ?)`
+      )
+      .run(newId('emp'), bizAId, bizABranchId, mgrAId, JSON.stringify(ROLE_DEFAULT_PERMISSIONS.manager));
+    const lGm = await loginRoute(
+      reqWithCookie('http://localhost/api/auth/login', 'POST', { email: 'gm@pannagrill.ng', password: 'StaffPass123!' })
+    );
+    bizAManagerCookie = lGm.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+
+    const bizBBranchRow = (await db
+      .prepare(`SELECT id FROM branches WHERE business_id = ? LIMIT 1`)
+      .get(bizBId)) as { id: string };
+    const mgrBId = newId('usr');
+    await db
+      .prepare(
+        `INSERT INTO users (id, portal_type, full_name, email, phone, password_hash, is_active, email_verified)
+         VALUES (?, 'staff', 'General Manager Rival', 'gm@rivallagoon.ng', '+2348033004444', ?, 1, 1)`
+      )
+      .run(mgrBId, staffPw);
+    await db
+      .prepare(
+        `INSERT INTO employees (id, business_id, branch_id, department_id, user_id, employee_code, role, permissions_json)
+         VALUES (?, ?, ?, NULL, ?, 'GM-B1', 'manager', ?)`
+      )
+      .run(newId('emp'), bizBId, bizBBranchRow.id, mgrBId, JSON.stringify(ROLE_DEFAULT_PERMISSIONS.manager));
+    const lGmB = await loginRoute(
+      reqWithCookie('http://localhost/api/auth/login', 'POST', { email: 'gm@rivallagoon.ng', password: 'StaffPass123!' })
+    );
+    bizBManagerCookie = lGmB.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+
     // Create 1 Food item & 1 Drink item
     const prodFood = await managerProductsPost(
       reqWithCookie(
@@ -226,9 +269,10 @@ describe('Order Acceptance, ETA Workflow, Delivery Pricing, Hybrid Riders & Live
           openingQty: 50,
           prepTimeMinutes: 25,
         },
-        bizACeoCookie
+        bizAManagerCookie
       )
     );
+    expect(prodFood.status).toBe(201);
     jollofId = (await prodFood.json()).id;
 
     const prodDrink = await managerProductsPost(
@@ -246,9 +290,10 @@ describe('Order Acceptance, ETA Workflow, Delivery Pricing, Hybrid Riders & Live
           openingQty: 40,
           prepTimeMinutes: 10,
         },
-        bizACeoCookie
+        bizAManagerCookie
       )
     );
+    expect(prodDrink.status).toBe(201);
     cocktailId = (await prodDrink.json()).id;
 
     // Register 2 Customers
@@ -469,7 +514,7 @@ describe('Order Acceptance, ETA Workflow, Delivery Pricing, Hybrid Riders & Live
           busySurcharge: 300,
           estimatedDeliveryMinutes: 45,
         },
-        bizACeoCookie
+        bizAManagerCookie
       )
     );
     expect(zRes.status).toBe(201);
@@ -519,7 +564,7 @@ describe('Order Acceptance, ETA Workflow, Delivery Pricing, Hybrid Riders & Live
           deliveryZoneIds: [zoneAId],
           maxActiveDeliveries: 1,
         },
-        bizACeoCookie
+        bizAManagerCookie
       )
     );
     expect(rOwnRes.status).toBe(201);
@@ -707,7 +752,7 @@ describe('Order Acceptance, ETA Workflow, Delivery Pricing, Hybrid Riders & Live
         `http://localhost/api/manager/delivery/issues/${issueId}`,
         'PATCH',
         { status: 'resolved', resolutionNotes: 'Customer alerted on delay' },
-        bizACeoCookie
+        bizAManagerCookie
       ),
       { params: Promise.resolve({ id: issueId }) }
     );
@@ -753,7 +798,7 @@ describe('Order Acceptance, ETA Workflow, Delivery Pricing, Hybrid Riders & Live
         'http://localhost/api/manager/delivery/reconcile',
         'POST',
         { deliveryId, amountRemitted: delOrdJson.totalAmount, riderPayoutAmount: 1000, notes: 'Handed over to head cashier' },
-        bizACeoCookie
+        bizAManagerCookie
       )
     );
     expect(remRes.status).toBe(200);
@@ -771,7 +816,7 @@ describe('Order Acceptance, ETA Workflow, Delivery Pricing, Hybrid Riders & Live
         'http://localhost/api/manager/delivery/reconcile',
         'POST',
         { deliveryId, amountRemitted: 100 },
-        bizBCeoCookie
+        bizBManagerCookie
       )
     );
     expect(rivalReconcile.status).toBe(404);
@@ -865,7 +910,7 @@ describe('Order Acceptance, ETA Workflow, Delivery Pricing, Hybrid Riders & Live
         'http://localhost/api/manager/delivery/assign',
         'POST',
         { deliveryId: deliv2Id, riderId: ownRiderId, reason: 'Reassigned after pool rider flat tire' },
-        bizACeoCookie
+        bizAManagerCookie
       )
     );
     expect(reassignRes.status).toBe(200);
@@ -886,7 +931,7 @@ describe('Order Acceptance, ETA Workflow, Delivery Pricing, Hybrid Riders & Live
         'http://localhost/api/manager/delivery/reconcile',
         'POST',
         { deliveryId: firstDel!.id, amountRemitted: 500 },
-        bizACeoCookie
+        bizAManagerCookie
       )
     );
     expect(dupRemit.status).toBe(409);

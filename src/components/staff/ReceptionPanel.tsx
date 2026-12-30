@@ -165,24 +165,31 @@ export function ReceptionPanel({
   });
   const [savingGuestModal, setSavingGuestModal] = useState(false);
 
+  const [debouncedCustomerSearch, setDebouncedCustomerSearch] = useState('');
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedCustomerSearch(customerSearch), 300);
+    return () => clearTimeout(timer);
+  }, [customerSearch]);
+
   const loadReception = useCallback(async () => {
     try {
-      const res = await fetch(`/api/staff/reception?customerSearch=${encodeURIComponent(customerSearch)}`);
+      const res = await fetch(`/api/staff/reception?customerSearch=${encodeURIComponent(debouncedCustomerSearch)}`);
       if (res.ok) {
         const json = await res.json();
         setData(json);
         setFoundCustomers(json.customers || []);
         await saveAuthorizedCache(`reception_${branchId}`, json);
-        if (!form.roomId && json.rooms?.length > 0) {
+        if (json.rooms?.length > 0) {
           const firstAvail = json.rooms.find((r: { status: string }) => r.status === 'available') || json.rooms[0];
-          setForm((prev) => ({ ...prev, roomId: firstAvail.id }));
+          setForm((prev) => (prev.roomId ? prev : { ...prev, roomId: firstAvail.id }));
         }
       }
     } catch {
       const cached = await loadAuthorizedCache<ReceptionData>(`reception_${branchId}`);
       if (cached) setData(cached);
     }
-  }, [branchId, customerSearch, form.roomId]);
+  }, [branchId, debouncedCustomerSearch]);
 
   useEffect(() => {
     loadReception();

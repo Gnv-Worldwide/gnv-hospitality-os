@@ -42,6 +42,7 @@ describe('HOSPITALITY OS — PWA, Multi-Device Sessions, Remote Revocation & Off
   let barDeptId = '';
   let ceoCookiePhone1 = '';
   let ceoCookieLaptop2 = '';
+  let mgrCookie = '';
   let waiterPhoneCookie = '';
   let waiterPhoneSessionId = '';
   let barTabletCookie = '';
@@ -78,6 +79,7 @@ describe('HOSPITALITY OS — PWA, Multi-Device Sessions, Remote Revocation & Off
         ownerName: 'Chinedu Atlantic',
         ownerEmail: 'ceo@atlanticmobile.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     const jA = await regA.json();
@@ -212,6 +214,7 @@ describe('HOSPITALITY OS — PWA, Multi-Device Sessions, Remote Revocation & Off
         ownerName: 'Musa Kano',
         ownerEmail: 'ceo@otherkano.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     const jB = await regB.json();
@@ -233,6 +236,35 @@ describe('HOSPITALITY OS — PWA, Multi-Device Sessions, Remote Revocation & Off
     );
     otherBizCeoCookie = oLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
+    const gmCreate = await createEmployeeRoute(
+      makeJsonReq(
+        'http://localhost/api/manager/employees',
+        'POST',
+        {
+          fullName: 'Adaeze GM',
+          email: 'gm@atlanticmobile.test',
+          phone: '+2348081002099',
+          password: 'Password123!',
+          role: 'manager',
+          branchId: branchAId,
+        },
+        ceoCookiePhone1
+      )
+    );
+    expect(gmCreate.status).toBe(201);
+    const gmLogin = await loginRoute(
+      makeJsonReq('http://localhost/api/auth/login', 'POST', { email: 'gm@atlanticmobile.test', password: 'Password123!' })
+    );
+    const gmChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        gmLogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    mgrCookie = gmChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+
     // Create sample meal, drink & room
     const fRes = await managerProductsPost(
       makeJsonReq(
@@ -248,9 +280,10 @@ describe('HOSPITALITY OS — PWA, Multi-Device Sessions, Remote Revocation & Off
           sellingPrice: 7500,
           purchasePrice: 3000,
         },
-        ceoCookiePhone1
+        mgrCookie
       )
     );
+    expect(fRes.status).toBe(201);
     foodProdId = (await fRes.json()).id;
 
     const dRes = await managerProductsPost(
@@ -267,9 +300,10 @@ describe('HOSPITALITY OS — PWA, Multi-Device Sessions, Remote Revocation & Off
           sellingPrice: 1500,
           purchasePrice: 700,
         },
-        ceoCookiePhone1
+        mgrCookie
       )
     );
+    expect(dRes.status).toBe(201);
     drinkProdId = (await dRes.json()).id;
 
     const rCatId = newId('rcat');
@@ -485,11 +519,11 @@ describe('HOSPITALITY OS — PWA, Multi-Device Sessions, Remote Revocation & Off
                 checkOutDate: '2026-12-30',
               },
             },
-          ],
-        },
-        ceoCookiePhone1
-      )
-    );
+            ],
+          },
+          mgrCookie
+        )
+      );
     expect(conflictSync.status).toBe(200);
     expect((await conflictSync.json()).results[0].status).toBe('conflict');
   });

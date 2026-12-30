@@ -290,14 +290,56 @@ export function PlatformAnalyticsAndMonitoringPanel({
 
         <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2">
           <h4 className="font-bold text-sm">Scheduled Jobs &amp; Automation Liveness (7d)</h4>
-          {cronJobs.map((job) => (
-            <div key={String(job.key)} className="flex justify-between rounded-lg bg-[var(--bg-app)] px-3 py-2">
-              <span>{String(job.label)}</span>
-              <span className="text-[11px] text-[var(--text-secondary)]">
-                {Number(job.runs7d || 0)} runs {job.lastRunAt ? `• ${new Date(String(job.lastRunAt)).toLocaleString()}` : ''}
-              </span>
-            </div>
-          ))}
+          {cronJobs.map((job) => {
+            const jobKey = String(job.key);
+            const curStatus = String(job.currentStatus || job.status || 'observed');
+            return (
+              <div key={jobKey} className="rounded-lg bg-[var(--bg-app)] px-3 py-2 space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold">{String(job.label)}</span>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                        curStatus === 'succeeded' || curStatus === 'observed'
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : curStatus === 'failed' || curStatus === 'overdue'
+                          ? 'bg-rose-500/15 text-rose-300'
+                          : 'bg-amber-500/15 text-amber-300'
+                      }`}
+                    >
+                      {curStatus.replace(/_/g, ' ')}
+                    </span>
+                    {canManageMonitoring && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() =>
+                          postMonitoringAction(
+                            { action: 'retry_cron_job', jobKey },
+                            `Executed ${String(job.label)} manually.`
+                          )
+                        }
+                        className="px-2 py-0.5 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-300 text-[10px] font-semibold"
+                      >
+                        Run / Retry
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-[var(--text-secondary)]">
+                  <span>Runs 7d: {Number(job.runs7d || 0)}</span>
+                  <span>Failed 7d: {Number(job.failedExecutions7d || 0)}</span>
+                  <span>Retries 7d: {Number(job.totalRetries7d || 0)}</span>
+                  {job.lastDurationMs != null && <span>Duration: {Number(job.lastDurationMs)}ms</span>}
+                  {Boolean(job.lastRunAt) && <span>Last: {new Date(String(job.lastRunAt)).toLocaleString()}</span>}
+                  {Boolean(job.nextScheduledAt) && <span>Next: {new Date(String(job.nextScheduledAt)).toLocaleString()}</span>}
+                </div>
+                {Boolean(job.lastError) && (
+                  <div className="text-[10px] text-rose-300 truncate">Last error: {String(job.lastError)}</div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </div>
 

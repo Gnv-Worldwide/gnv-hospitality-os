@@ -550,68 +550,80 @@ export async function runMenuPublishingSweep(db: DbClient, referenceDate: Date =
 
   let checked = 0;
   let published = 0;
+  let failed = 0;
 
   for (const row of branches) {
     checked += 1;
-    const tz = row.branch_tz || row.biz_tz || 'Africa/Lagos';
-    const clock = getLocalDateTimeInTimezone(tz, referenceDate);
-    const publishHHmm = row.menu_publish_time || '06:00';
-    if (toMinutes(clock.currentHHmm) < toMinutes(publishHHmm)) {
-      continue;
-    }
+    try {
+      const tz = row.branch_tz || row.biz_tz || 'Africa/Lagos';
+      const clock = getLocalDateTimeInTimezone(tz, referenceDate);
+      const publishHHmm = row.menu_publish_time || '06:00';
+      if (toMinutes(clock.currentHHmm) < toMinutes(publishHHmm)) {
+        continue;
+      }
 
-    const didPublish = await withTenantTransaction(row.business_id, async (tx) => {
-      const existingLog = await tx
-        .prepare(`SELECT id FROM menu_publish_logs WHERE business_id = ? AND branch_id = ? AND local_date = ?`)
-        .get(row.business_id, row.branch_id, clock.localDate);
-      if (existingLog) return false;
+      const didPublish = await withTenantTransaction(row.business_id, async (tx) => {
+        const existingLog = await tx
+          .prepare(`SELECT id FROM menu_publish_logs WHERE business_id = ? AND branch_id = ? AND local_date = ?`)
+          .get(row.business_id, row.branch_id, clock.localDate);
+        if (existingLog) return false;
 
-      const evaluated = await evaluateMenuForBusiness(tx, {
-        businessId: row.business_id,
-        branchId: row.branch_id,
-        referenceDate,
-        includeUnavailable: false,
+        const evaluated = await evaluateMenuForBusiness(tx, {
+          businessId: row.business_id,
+          branchId: row.branch_id,
+          referenceDate,
+          includeUnavailable: false,
+        });
+
+        const insertRes = await tx
+          .prepare(
+            tx.dialect === 'postgres'
+              ? `INSERT INTO menu_publish_logs
+                 (id, business_id, branch_id, local_date, timezone, published_items_count, override_id, status, published_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 'published', ?)
+                 ON CONFLICT (business_id, branch_id, local_date) DO NOTHING`
+              : `INSERT OR IGNORE INTO menu_publish_logs
+                 (id, business_id, branch_id, local_date, timezone, published_items_count, override_id, status, published_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 'published', ?)`
+          )
+          .run(
+            newId('mpl'),
+            row.business_id,
+            row.branch_id,
+            clock.localDate,
+            tz,
+            evaluated.items.length,
+            evaluated.activeOverride ? String(evaluated.activeOverride.id) : null,
+            nowIso()
+          );
+
+        if (insertRes.changes === 0) return false;
+
+        await recordAuditLog(tx, {
+          businessId: row.business_id,
+          branchId: row.branch_id,
+          actorName: 'GNV Menu Scheduler',
+          action: 'daily_menu_auto_published',
+          entityType: 'menu_schedule',
+          entityId: `${row.branch_id}:${clock.localDate}`,
+          newValue: {
+            localDate: clock.localDate,
+            weekday: clock.weekdayName,
+            timezone: tz,
+            availableItemsCount: evaluated.items.length,
+            specialOverride: evaluated.activeOverride ? String(evaluated.activeOverride.title) : null,
+          },
+        });
+        return true;
       });
 
-      await tx
-        .prepare(
-          `INSERT INTO menu_publish_logs
-           (id, business_id, branch_id, local_date, timezone, published_items_count, override_id, status, published_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'published', ?)`
-        )
-        .run(
-          newId('mpl'),
-          row.business_id,
-          row.branch_id,
-          clock.localDate,
-          tz,
-          evaluated.items.length,
-          evaluated.activeOverride ? String(evaluated.activeOverride.id) : null,
-          nowIso()
-        );
-
-      await recordAuditLog(tx, {
-        businessId: row.business_id,
-        branchId: row.branch_id,
-        actorName: 'GNV Menu Scheduler',
-        action: 'daily_menu_auto_published',
-        entityType: 'menu_schedule',
-        entityId: `${row.branch_id}:${clock.localDate}`,
-        newValue: {
-          localDate: clock.localDate,
-          weekday: clock.weekdayName,
-          timezone: tz,
-          availableItemsCount: evaluated.items.length,
-          specialOverride: evaluated.activeOverride ? String(evaluated.activeOverride.title) : null,
-        },
-      });
-      return true;
-    });
-
-    if (didPublish) {
-      published += 1;
+      if (didPublish) {
+        published += 1;
+      }
+    } catch {
+      failed += 1;
     }
   }
 
-  return { checked, published };
+  return { checked, published, failed };
 }

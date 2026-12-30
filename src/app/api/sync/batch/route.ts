@@ -3,6 +3,7 @@ import { getDb, withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
+  assertNotCeoOperationalWrite,
   assertSameBusinessOrAlert,
   hasPermission,
   requirePermission,
@@ -53,6 +54,7 @@ export async function POST(req: NextRequest) {
     await withTenantTransaction(session.businessId, (tx) =>
       assertSubscriptionAccess(tx, session.businessId, { feature: SAAS_FEATURES.OFFLINE_MODE })
     );
+    assertNotCeoOperationalWrite(session, 'execute offline POS or stock sync batches');
     const results: Array<{
       clientTxId: string;
       status: 'committed' | 'deduplicated' | 'conflict' | 'rejected';

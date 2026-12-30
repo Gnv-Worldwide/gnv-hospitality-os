@@ -277,25 +277,36 @@ export async function buildShiftSummary(db: DbClient, shiftId: string): Promise<
     selling_price: number;
   }>;
 
+  const allShiftMovs = (await db
+    .prepare(
+      `SELECT product_id, movement_type, quantity_delta, previous_qty, new_qty
+       FROM stock_movements
+       WHERE shift_id = ?
+       ORDER BY created_at ASC, id ASC`
+    )
+    .all(shiftId)) as Array<{
+    product_id: string;
+    movement_type: string;
+    quantity_delta: number;
+    previous_qty: number;
+    new_qty: number;
+  }>;
+
+  const movsByProduct = new Map<string, typeof allShiftMovs>();
+  for (const m of allShiftMovs) {
+    const pid = String(m.product_id);
+    const list = movsByProduct.get(pid);
+    if (list) list.push(m);
+    else movsByProduct.set(pid, [m]);
+  }
+
   let returnsTotal = 0;
   let damagedTotal = 0;
   let wastageTotal = 0;
   const stockLines: ShiftStockLine[] = [];
 
   for (const p of products) {
-    const movs = (await db
-      .prepare(
-        `SELECT movement_type, quantity_delta, previous_qty, new_qty
-         FROM stock_movements
-         WHERE shift_id = ? AND product_id = ?
-         ORDER BY created_at ASC, id ASC`
-      )
-      .all(shiftId, p.id)) as Array<{
-      movement_type: string;
-      quantity_delta: number;
-      previous_qty: number;
-      new_qty: number;
-    }>;
+    const movs = movsByProduct.get(String(p.id)) || [];
 
     let receivedQty = 0;
     let issuedInQty = 0;

@@ -144,19 +144,19 @@ export function SubscriptionManagementPanel({
         return;
       }
       setData(json);
-      if (!selectedPlanCode && json.subscription?.planCode) {
-        setSelectedPlanCode(json.subscription.planCode);
+      if (json.subscription?.planCode) {
+        setSelectedPlanCode((prev) => prev || json.subscription.planCode);
       }
       const openInv = (json.invoices || []).find(
         (i: Record<string, unknown>) => i.status === 'unpaid' || i.status === 'failed'
       );
-      if (openInv && !activeInvoiceId) {
-        setActiveInvoiceId(String(openInv.id));
+      if (openInv) {
+        setActiveInvoiceId((prev) => prev || String(openInv.id));
       }
     } finally {
       setLoading(false);
     }
-  }, [activeInvoiceId, selectedPlanCode]);
+  }, []);
 
   const handledCallbackRef = useRef<string | null>(null);
 

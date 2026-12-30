@@ -169,6 +169,11 @@ export default function StaffPortalPage() {
 
   // Stock Wastage / Movement state
   const [stockForm, setStockForm] = useState({ productId: '', movementType: 'wastage', quantity: '1', reason: '' });
+  const [damagePhotos, setDamagePhotos] = useState<string[]>([]);
+  const [uploadingDamagePhoto, setUploadingDamagePhoto] = useState(false);
+  const [damageReports, setDamageReports] = useState<Array<Record<string, unknown>>>([]);
+  const [staffTables, setStaffTables] = useState<Array<Record<string, unknown>>>([]);
+  const [tableForm, setTableForm] = useState({ id: '', tableNumber: '', zone: '', seats: '4' });
   const [staffMenu, setStaffMenu] = useState<{
     localClock?: { weekdayName?: string; localDate: string; currentHHmm?: string; timezone: string };
     items: Array<{
@@ -361,6 +366,36 @@ export default function StaffPortalPage() {
     };
   }, [hasWorkspace, loadWorkspace, selectedDeptId]);
 
+  const loadDamageReports = useCallback(async () => {
+    try {
+      const res = await fetch('/api/staff/damaged-goods', { cache: 'no-store' });
+      if (res.ok) {
+        const j = await res.json();
+        setDamageReports(j.reports || []);
+      }
+    } catch {
+      // keep existing state
+    }
+  }, []);
+
+  const loadStaffTables = useCallback(async () => {
+    try {
+      const res = await fetch('/api/staff/tables', { cache: 'no-store' });
+      if (res.ok) {
+        const j = await res.json();
+        setStaffTables(j.tables || []);
+      }
+    } catch {
+      // keep existing state
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!hasWorkspace) return;
+    if (activeTab === 'inventory') loadDamageReports();
+    if (activeTab === 'tables') loadStaffTables();
+  }, [activeTab, hasWorkspace, loadDamageReports, loadStaffTables]);
+
   const handleSignOut = async () => {
     setSigningOut(true);
     try {
@@ -465,6 +500,9 @@ export default function StaffPortalPage() {
         ...(hasPerm('inventory.view')
           ? [{ id: 'inventory', label: 'Inventory & Waste', icon: <Package className="w-4 h-4" /> }]
           : []),
+        ...(hasPerm('tables.manage')
+          ? [{ id: 'tables', label: 'Tables & QR', icon: <ClipboardList className="w-4 h-4" /> }]
+          : []),
         ...(hasPerm('pos.payments.collect') || hasPerm('pos.orders.view')
           ? [{ id: 'transactions', label: 'Transactions', icon: <DollarSign className="w-4 h-4" /> }]
           : []),
@@ -549,16 +587,67 @@ export default function StaffPortalPage() {
     loadWorkspace();
   };
 
+  const handleDamagePhotoUpload = async (file: File) => {
+    if (file.size > 4 * 1024 * 1024) {
+      setFeedback('Damage evidence photo must be 4 MB or smaller.');
+      return;
+    }
+    setUploadingDamagePhoto(true);
+    try {
+      const fd = new FormData();
+      fd.append('purpose', 'damage_evidence');
+      fd.append('file', file);
+      const res = await fetch('/api/upload', { method: 'POST', body: fd });
+      const json = await res.json();
+      if (!res.ok) {
+        setFeedback(json.error || 'Could not upload damage photo.');
+        return;
+      }
+      setDamagePhotos((prev) => [...prev, String(json.url)].slice(0, 5));
+      setFeedback('Damage evidence photo uploaded.');
+    } finally {
+      setUploadingDamagePhoto(false);
+    }
+  };
+
+  const handleSaveStaffTable = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const isEdit = Boolean(tableForm.id);
+    const res = await fetch('/api/staff/tables', {
+      method: isEdit ? 'PATCH' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: tableForm.id || undefined,
+        branchId: branch.id,
+        departmentId: department?.id || undefined,
+        tableNumber: tableForm.tableNumber,
+        zone: tableForm.zone,
+        seats: Number(tableForm.seats || 4),
+      }),
+    });
+    const json = await res.json();
+    if (!res.ok) {
+      setFeedback(json.error || 'Failed to save table');
+      return;
+    }
+    setFeedback(isEdit ? `Table ${tableForm.tableNumber} updated.` : `Table ${tableForm.tableNumber} created.`);
+    setTableForm({ id: '', tableNumber: '', zone: '', seats: '4' });
+    loadStaffTables();
+    loadWorkspace();
+  };
+
   const handleStockMovement = async (e: React.FormEvent) => {
     e.preventDefault();
+    const isDamagedWorkflow = stockForm.movementType === 'damaged' || stockForm.movementType === 'expired';
     const payload = {
       productId: stockForm.productId,
       movementType: stockForm.movementType,
       quantity: Number(stockForm.quantity),
       reason: stockForm.reason,
+      photoUrls: isDamagedWorkflow ? damagePhotos : undefined,
     };
 
-    if (!navigator.onLine && (stockForm.movementType === 'wastage' || stockForm.movementType === 'damaged')) {
+    if (!navigator.onLine && (stockForm.movementType === 'wastage' || isDamagedWorkflow)) {
       const prodName = products.find((p) => p.id === stockForm.productId)?.name || 'Stock Item';
       const clientTxId = `off-stk-${crypto.randomUUID()}`;
       await enqueueOfflineTx({
@@ -573,6 +662,33 @@ export default function StaffPortalPage() {
       window.dispatchEvent(new Event('hos-offline-queue-updated'));
       setFeedback(`Offline mode: stock ${stockForm.movementType} queued locally (${clientTxId}).`);
       setStockForm((p) => ({ ...p, reason: '' }));
+      setDamagePhotos([]);
+      return;
+    }
+
+    if (isDamagedWorkflow) {
+      const res = await fetch('/api/staff/damaged-goods', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          productId: stockForm.productId,
+          quantityDamaged: Number(stockForm.quantity),
+          damageReason: stockForm.movementType,
+          description: stockForm.reason,
+          photoUrls: damagePhotos,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setFeedback(json.error || 'Could not submit damaged/expired goods report');
+        return;
+      }
+      setFeedback(
+        `Submitted report ${json.reportRef || ''} pending CEO approval — stock remains unchanged until approved.`
+      );
+      setStockForm((p) => ({ ...p, reason: '' }));
+      setDamagePhotos([]);
+      loadDamageReports();
       return;
     }
 
@@ -1182,7 +1298,7 @@ export default function StaffPortalPage() {
             </div>
 
             <form onSubmit={handleStockMovement} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 text-xs h-fit">
-              <h3 className="text-sm font-semibold">Record Wastage / Damaged / Returned</h3>
+              <h3 className="text-sm font-semibold">Report Damaged / Expired / Stock Movement</h3>
               <div>
                 <label className="block text-[var(--text-secondary)] mb-1">Product / Ingredient</label>
                 <select
@@ -1205,7 +1321,8 @@ export default function StaffPortalPage() {
                   className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
                 >
                   <option value="wastage">Wastage / Spoilage</option>
-                  <option value="damaged">Damaged / Breakage</option>
+                  <option value="damaged">Damaged / Breakage (Requires CEO Approval)</option>
+                  <option value="expired">Expired Product / Expiry Loss (Requires CEO Approval)</option>
                   <option value="returned">Returned to Stock</option>
                   <option value="consumed">Manual Kitchen/Bar Consumption</option>
                 </select>
@@ -1232,9 +1349,139 @@ export default function StaffPortalPage() {
                   className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
                 />
               </div>
+              {(stockForm.movementType === 'damaged' || stockForm.movementType === 'expired') && (
+                <div className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/5 p-3">
+                  <div className="text-[11px] text-amber-300">
+                    CEO verification required: inventory will only be deducted after CEO approval.
+                  </div>
+                  <label className="block text-[11px] text-[var(--text-secondary)]">
+                    Photo Evidence (optional, max 4 MB)
+                  </label>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    disabled={uploadingDamagePhoto}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) handleDamagePhotoUpload(f);
+                      e.target.value = '';
+                    }}
+                    className="w-full text-[11px]"
+                  />
+                  {damagePhotos.length > 0 && (
+                    <div className="text-[11px] text-emerald-400">
+                      {damagePhotos.length} photo(s) attached
+                    </div>
+                  )}
+                </div>
+              )}
               <button type="submit" className="w-full rounded-xl bg-amber-600 hover:bg-amber-500 text-white py-2 font-semibold">
-                Log Stock Movement
+                {stockForm.movementType === 'damaged' || stockForm.movementType === 'expired'
+                  ? 'Submit for CEO Approval'
+                  : 'Log Stock Movement'}
               </button>
+              {damageReports.length > 0 && (
+                <div className="pt-3 border-t border-[var(--border-subtle)] space-y-1.5">
+                  <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                    Recent Damaged/Expired Reports
+                  </div>
+                  {damageReports.slice(0, 5).map((r) => (
+                    <div key={String(r.id)} className="flex items-center justify-between text-[11px] rounded-lg bg-[var(--bg-app)] px-2.5 py-1.5">
+                      <span className="truncate pr-2">
+                        {String(r.report_ref)}: {String(r.product_name)} ({String(r.quantity_damaged)})
+                      </span>
+                      <span className={`uppercase font-bold text-[10px] ${
+                        r.status === 'approved' ? 'text-emerald-400' : r.status === 'rejected' ? 'text-rose-400' : 'text-amber-300'
+                      }`}>
+                        {String(r.status)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </form>
+          </div>
+        )}
+
+        {/* TABLES & QR MANAGEMENT */}
+        {activeTab === 'tables' && hasPerm('tables.manage') && (
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 text-xs">
+            <div className="lg:col-span-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 overflow-x-auto">
+              <h2 className="text-sm font-semibold">Department Tables &amp; QR Access ({staffTables.length})</h2>
+              <table className="w-full text-left">
+                <thead>
+                  <tr className="border-b border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                    <th className="py-2 pr-3">Table</th>
+                    <th className="py-2 pr-3">Zone</th>
+                    <th className="py-2 pr-3">Seats</th>
+                    <th className="py-2 pr-3">QR Token</th>
+                    <th className="py-2 text-right">Edit</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {staffTables.map((t) => (
+                    <tr key={String(t.id)} className="border-b border-[var(--border-subtle)]/50">
+                      <td className="py-2 pr-3 font-semibold">{String(t.table_number)}</td>
+                      <td className="py-2 pr-3">{String(t.zone || 'Main')}</td>
+                      <td className="py-2 pr-3">{String(t.seats || 4)}</td>
+                      <td className="py-2 pr-3 font-mono text-[11px] text-sky-300">{String(t.qr_token || '')}</td>
+                      <td className="py-2 text-right">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setTableForm({
+                              id: String(t.id),
+                              tableNumber: String(t.table_number || ''),
+                              zone: String(t.zone || ''),
+                              seats: String(t.seats || 4),
+                            })
+                          }
+                          className="px-2.5 py-1 rounded-lg border border-[var(--border-subtle)] hover:border-sky-500"
+                        >
+                          Edit
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <form onSubmit={handleSaveStaffTable} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 h-fit">
+              <h3 className="text-sm font-semibold">{tableForm.id ? 'Edit Table' : 'Add Table & QR Code'}</h3>
+              <input
+                required
+                placeholder="Table Number / Label (e.g. BAR-04)"
+                value={tableForm.tableNumber}
+                onChange={(e) => setTableForm((f) => ({ ...f, tableNumber: e.target.value }))}
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+              />
+              <input
+                placeholder="Zone / Floor Area"
+                value={tableForm.zone}
+                onChange={(e) => setTableForm((f) => ({ ...f, zone: e.target.value }))}
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+              />
+              <input
+                type="number"
+                min="1"
+                value={tableForm.seats}
+                onChange={(e) => setTableForm((f) => ({ ...f, seats: e.target.value }))}
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+              />
+              <div className="flex gap-2">
+                <button type="submit" className="flex-1 rounded-xl bg-sky-600 text-white py-2 font-semibold">
+                  {tableForm.id ? 'Save Table' : 'Create Table'}
+                </button>
+                {tableForm.id && (
+                  <button
+                    type="button"
+                    onClick={() => setTableForm({ id: '', tableNumber: '', zone: '', seats: '4' })}
+                    className="px-3 py-2 rounded-xl border border-[var(--border-subtle)]"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
             </form>
           </div>
         )}

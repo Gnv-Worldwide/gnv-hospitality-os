@@ -94,6 +94,7 @@ describe('Stage 1 Security Remediation: Root Admin, Mandatory TOTP MFA, Hierarch
         ownerName: 'Chidi Meridian',
         ownerEmail: 'ceo@meridian-stage1sec.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'essential',
       })
     );

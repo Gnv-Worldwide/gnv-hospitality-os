@@ -45,6 +45,7 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
   let branchId = '';
   let deptId = '';
   let ceoCookie = '';
+  let managerCookie = '';
   let waiterCookie = '';
   let waiterEmpId = '';
   let hkEmpCookie = '';
@@ -71,6 +72,7 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
         ownerEmail: 'ceo@emeraldsovereign.ng',
         ownerPhone: '+2348011223344',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     expect(reg.status).toBe(201);
@@ -92,6 +94,7 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
         ownerEmail: 'ceo@rivalhorizon.ng',
         ownerPhone: '+2348099887766',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     expect(regRival.status).toBe(201);
@@ -114,8 +117,25 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
     const dept = (await db.prepare(`SELECT id FROM departments WHERE business_id = ? LIMIT 1`).get(bizId)) as { id: string };
     deptId = dept.id;
 
-    // Seed Waiter + Housekeeping Staff + Super Admin
+    // Seed General Manager + Waiter + Housekeeping Staff + Super Admin
     const staffPw = await hashPassword('StaffPass123!');
+    const mgrUsrId = newId('usr');
+    await db
+      .prepare(
+        `INSERT INTO users (id, portal_type, full_name, email, phone, password_hash, is_active, email_verified)
+         VALUES (?, 'staff', 'Kelechi Manager', 'gm@emeraldsovereign.ng', '+2348022220000', ?, 1, 1)`
+      )
+      .run(mgrUsrId, staffPw);
+    await db
+      .prepare(
+        `INSERT INTO employees (id, user_id, business_id, branch_id, department_id, role, employee_code, permissions_json)
+         VALUES (?, ?, ?, ?, NULL, 'manager', 'GM01', ?)`
+      )
+      .run(newId('emp'), mgrUsrId, bizId, branchId, JSON.stringify(ROLE_DEFAULT_PERMISSIONS.manager));
+    managerCookie = (
+      await loginRoute(reqWithCookie('http://localhost/api/auth/login', 'POST', { email: 'gm@emeraldsovereign.ng', password: 'StaffPass123!' }))
+    ).cookies.get(SESSION_COOKIE_NAME)?.value || '';
+
     const waiterUsrId = newId('usr');
     waiterEmpId = newId('emp');
     await db
@@ -177,18 +197,20 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
         'http://localhost/api/manager/products',
         'POST',
         { kind: 'room_category', branchId, name: 'Executive Suite', basePrice: 85000, maxOccupancy: 2 },
-        ceoCookie
+        managerCookie
       )
     );
+    expect(catRes.status).toBe(201);
     const catId = (await catRes.json()).id;
     const rmRes = await managerProductsPost(
       reqWithCookie(
         'http://localhost/api/manager/products',
         'POST',
         { kind: 'room', branchId, categoryId: catId, roomNumber: '305', pricePerNight: 85000 },
-        ceoCookie
+        managerCookie
       )
     );
+    expect(rmRes.status).toBe(201);
     roomId = (await rmRes.json()).id;
   });
 
@@ -213,7 +235,7 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
           isRecurring: true,
           recurrenceInterval: 'monthly',
         },
-        ceoCookie
+        managerCookie
       )
     );
     expect(exp1.status).toBe(201);
@@ -231,7 +253,7 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
         'http://localhost/api/manager/expenses',
         'POST',
         { branchId, category: 'Supplies', description: 'Disputed charge', amount: 90000, requireApproval: true },
-        ceoCookie
+        managerCookie
       )
     );
     const exp2Id = (await exp2.json()).id;
@@ -262,7 +284,7 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
 
   it('2. Procurement: Purchase Request -> Approval -> Supplier Invoice/GRN -> Idempotent Supplier Payment & Balance', async () => {
     const supRes = await managerSuppliersPost(
-      reqWithCookie('http://localhost/api/manager/suppliers', 'POST', { name: 'Lagos Prime Foods Ltd', phone: '+2348091234567' }, ceoCookie)
+      reqWithCookie('http://localhost/api/manager/suppliers', 'POST', { name: 'Lagos Prime Foods Ltd', phone: '+2348091234567' }, managerCookie)
     );
     expect(supRes.status).toBe(201);
     supplierId = (await supRes.json()).id;
@@ -278,7 +300,7 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
           title: 'Dry Store Restock',
           items: [{ name: 'Basmati Rice', quantity: 10, estimatedUnitCost: 25000 }],
         },
-        ceoCookie
+        managerCookie
       )
     );
     expect(preqRes.status).toBe(201);
@@ -299,7 +321,7 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
         'http://localhost/api/manager/procurement',
         'POST',
         { kind: 'supplier_invoice', branchId, supplierId, subtotal: 250000, taxAmount: 0, grnNumber: 'GRN-0091' },
-        ceoCookie
+        managerCookie
       )
     );
     expect(invRes.status).toBe(201);
@@ -310,7 +332,7 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
         'http://localhost/api/manager/procurement',
         'POST',
         { kind: 'supplier_payment', supplierInvoiceId: invId, amount: 150000, idempotencyKey: 'sup-pay-1' },
-        ceoCookie
+        managerCookie
       )
     );
     expect(payRes.status).toBe(201);
@@ -322,7 +344,7 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
         'http://localhost/api/manager/procurement',
         'POST',
         { kind: 'supplier_payment', supplierInvoiceId: invId, amount: 150000, idempotencyKey: 'sup-pay-1' },
-        ceoCookie
+        managerCookie
       )
     );
     expect((await dupPay.json()).deduplicated).toBe(true);
@@ -376,7 +398,7 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
         'http://localhost/api/manager/hr',
         'POST',
         { kind: 'disciplinary', employeeId: waiterEmpId, severity: 'verbal', summary: 'Late shift arrival' },
-        ceoCookie
+        managerCookie
       )
     );
     expect(discRes.status).toBe(201);
@@ -393,7 +415,7 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
           periodEnd: '2026-12-31',
           jurisdictionLabel: 'Nigeria Lagos PAYE',
         },
-        ceoCookie
+        managerCookie
       )
     );
     expect(payrollRes.status).toBe(201);
@@ -448,7 +470,7 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
         'http://localhost/api/staff/housekeeping',
         'PATCH',
         { kind: 'maintenance_request', id: mntId, status: 'resolved', resolutionNotes: 'Replaced thermostat' },
-        ceoCookie
+        managerCookie
       )
     );
     expect(unapprovedResolve.status).toBe(403);
@@ -469,7 +491,7 @@ describe('Enterprise Completion: Finance, Procurement, HR/Payroll, Housekeeping,
         'http://localhost/api/staff/housekeeping',
         'PATCH',
         { kind: 'maintenance_request', id: mntId, status: 'resolved', resolutionNotes: 'Replaced thermostat' },
-        ceoCookie
+        managerCookie
       )
     );
     expect(resolvedOk.status).toBe(200);

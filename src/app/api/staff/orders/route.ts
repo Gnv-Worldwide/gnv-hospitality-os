@@ -3,6 +3,7 @@ import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
+  assertNotCeoOperationalWrite,
   hasPermission,
   requirePermission,
   requireSession,
@@ -27,6 +28,7 @@ export async function POST(req: NextRequest) {
 
     const result = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'create POS sales or sell food and drinks');
       await assertBranchAccessOrAlert(session, branchId, 'create POS order', { tx });
       if (departmentId) {
         await assertDepartmentAccessOrAlert(session, departmentId, 'create POS order');

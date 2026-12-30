@@ -286,6 +286,7 @@ CREATE TABLE IF NOT EXISTS tables (
   id TEXT PRIMARY KEY,
   business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
   branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
+  department_id TEXT REFERENCES departments(id) ON DELETE SET NULL,
   table_number TEXT NOT NULL,
   zone TEXT NOT NULL DEFAULT 'Main Hall',
   capacity INTEGER NOT NULL DEFAULT 4,
@@ -302,6 +303,7 @@ CREATE TABLE IF NOT EXISTS room_categories (
   description TEXT DEFAULT '',
   base_price REAL NOT NULL,
   max_occupancy INTEGER NOT NULL DEFAULT 2,
+  bed_type TEXT DEFAULT '',
   amenities_json TEXT NOT NULL DEFAULT '[]',
   image_url TEXT DEFAULT ''
 );
@@ -312,9 +314,14 @@ CREATE TABLE IF NOT EXISTS rooms (
   branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
   category_id TEXT NOT NULL REFERENCES room_categories(id) ON DELETE RESTRICT,
   room_number TEXT NOT NULL,
+  room_name TEXT NOT NULL DEFAULT '',
   floor TEXT DEFAULT '1',
   price_per_night REAL NOT NULL,
   description TEXT DEFAULT '',
+  bed_type TEXT NOT NULL DEFAULT '',
+  max_occupancy INTEGER NOT NULL DEFAULT 2,
+  facilities_json TEXT NOT NULL DEFAULT '[]',
+  primary_image_url TEXT NOT NULL DEFAULT '',
   images_json TEXT NOT NULL DEFAULT '[]',
   qr_token TEXT,
   status TEXT NOT NULL DEFAULT 'available' CHECK(status IN ('available', 'occupied', 'reserved', 'maintenance')),
@@ -1286,6 +1293,15 @@ CREATE TABLE IF NOT EXISTS global_food_catalogue (
   preparation_options_json TEXT NOT NULL DEFAULT '[]',
   is_alcoholic INTEGER NOT NULL DEFAULT 0,
   suggested_price REAL NOT NULL DEFAULT 0,
+  brand TEXT NOT NULL DEFAULT '',
+  barcode TEXT NOT NULL DEFAULT '',
+  sku TEXT NOT NULL DEFAULT '',
+  size_label TEXT NOT NULL DEFAULT '',
+  bottle_volume_ml REAL NOT NULL DEFAULT 0,
+  serving_size_ml REAL NOT NULL DEFAULT 0,
+  available_sizes_json TEXT NOT NULL DEFAULT '[]',
+  is_fractional INTEGER NOT NULL DEFAULT 0,
+  abv REAL NOT NULL DEFAULT 0,
   is_active INTEGER NOT NULL DEFAULT 1,
   created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -2636,4 +2652,101 @@ CREATE TABLE IF NOT EXISTS platform_alerts (
   resolved_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_platform_alerts_status ON platform_alerts(alert_domain, status, severity, detected_at DESC);
+
+CREATE TABLE IF NOT EXISTS damaged_goods_reports (
+  id TEXT PRIMARY KEY,
+  report_ref TEXT NOT NULL UNIQUE,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL REFERENCES branches(id) ON DELETE RESTRICT,
+  department_id TEXT REFERENCES departments(id) ON DELETE SET NULL,
+  product_id TEXT NOT NULL REFERENCES products(id) ON DELETE RESTRICT,
+  product_name TEXT NOT NULL,
+  product_category TEXT NOT NULL DEFAULT '',
+  unit TEXT NOT NULL DEFAULT 'pcs',
+  quantity_damaged REAL NOT NULL CHECK(quantity_damaged > 0),
+  original_qty REAL NOT NULL DEFAULT 0,
+  adjusted_qty REAL,
+  damage_reason TEXT NOT NULL CHECK(damage_reason IN ('damaged', 'expired', 'broken', 'contaminated', 'spoiled', 'wastage')),
+  description TEXT NOT NULL DEFAULT '',
+  photo_urls_json TEXT NOT NULL DEFAULT '[]',
+  reported_by_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  reported_by_name TEXT NOT NULL,
+  report_date TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'rejected')),
+  reviewed_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+  reviewed_by_name TEXT NOT NULL DEFAULT '',
+  reviewed_at TEXT,
+  approval_comment TEXT NOT NULL DEFAULT '',
+  stock_movement_id TEXT REFERENCES stock_movements(id) ON DELETE SET NULL,
+  client_tx_id TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_damaged_goods_biz_status ON damaged_goods_reports(business_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_damaged_goods_biz_branch ON damaged_goods_reports(business_id, branch_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_damaged_goods_biz_dept ON damaged_goods_reports(business_id, department_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_damaged_goods_client_tx_unique ON damaged_goods_reports(business_id, client_tx_id) WHERE client_tx_id IS NOT NULL AND client_tx_id != '';
+
+CREATE TABLE IF NOT EXISTS cron_job_executions (
+  id TEXT PRIMARY KEY,
+  job_key TEXT NOT NULL,
+  job_label TEXT NOT NULL DEFAULT '',
+  schedule_expr TEXT NOT NULL DEFAULT '',
+  trigger_source TEXT NOT NULL DEFAULT 'scheduled' CHECK(trigger_source IN ('scheduled', 'manual')),
+  status TEXT NOT NULL CHECK(status IN ('running', 'succeeded', 'partial_failure', 'failed', 'skipped_locked')),
+  started_at TEXT NOT NULL DEFAULT (datetime('now')),
+  finished_at TEXT,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  items_processed INTEGER NOT NULL DEFAULT 0,
+  items_failed INTEGER NOT NULL DEFAULT 0,
+  tenants_affected INTEGER NOT NULL DEFAULT 0,
+  error_message TEXT NOT NULL DEFAULT '',
+  details_json TEXT NOT NULL DEFAULT '{}',
+  next_scheduled_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_cron_exec_key_started ON cron_job_executions(job_key, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cron_exec_status_started ON cron_job_executions(status, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS ceo_birthday_profiles (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  date_of_birth TEXT NOT NULL DEFAULT '',
+  birthday_greetings_enabled INTEGER NOT NULL DEFAULT 1 CHECK(birthday_greetings_enabled IN (0, 1)),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(business_id, user_id),
+  UNIQUE(user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ceo_birthday_profiles_dob_enabled
+  ON ceo_birthday_profiles(birthday_greetings_enabled, date_of_birth)
+  WHERE date_of_birth != '' AND birthday_greetings_enabled = 1;
+
+CREATE TABLE IF NOT EXISTS ceo_birthday_greetings (
+  id TEXT PRIMARY KEY,
+  business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  celebration_year INTEGER NOT NULL,
+  celebration_date TEXT NOT NULL,
+  recipient_email TEXT NOT NULL,
+  recipient_name TEXT NOT NULL DEFAULT '',
+  business_name TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'processing' CHECK(status IN ('processing', 'sent', 'retrying', 'failed', 'skipped')),
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  next_retry_at TEXT,
+  lease_token TEXT NOT NULL DEFAULT '',
+  lease_expires_at TEXT,
+  provider TEXT NOT NULL DEFAULT '',
+  provider_message_id TEXT NOT NULL DEFAULT '',
+  last_error TEXT NOT NULL DEFAULT '',
+  scheduled_for_lagos_at TEXT NOT NULL DEFAULT '',
+  sent_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(business_id, user_id, celebration_year)
+);
+CREATE INDEX IF NOT EXISTS idx_ceo_birthday_greetings_year_status ON ceo_birthday_greetings(celebration_year, status, next_retry_at);
+CREATE INDEX IF NOT EXISTS idx_ceo_birthday_greetings_biz_year ON ceo_birthday_greetings(business_id, celebration_year);
 `;

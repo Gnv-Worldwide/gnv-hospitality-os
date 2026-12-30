@@ -17,7 +17,9 @@ process.env.GNV_PAYSTACK_PUBLIC_KEY = 'pk_test_blocker_remediation_pub_key_98765
 process.env.GNV_PAYSTACK_WEBHOOK_SECRET = 'whsec_blocker_rem_webhook_secret_key';
 
 import { closeDbForTest, getDb, newId, nowIso } from '@/lib/db/client';
+import { hashPasswordAsync } from '@/lib/auth/crypto';
 import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
+import { ROLE_DEFAULT_PERMISSIONS } from '@/lib/auth/permissions';
 import { bootstrapRootAdmin } from '@/lib/auth/root-bootstrap';
 import { computeTotpAtStep } from '@/lib/auth/totp';
 import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
@@ -181,6 +183,7 @@ describe('Final Production Blocker Remediation (Parts 1–6)', () => {
           ownerName,
           ownerEmail: email,
           ownerPassword: 'CeoBlockerRem!2026',
+          ownerDateOfBirth: '1988-05-14',
           address: `10 ${name} Road`,
           city: 'Lagos',
           state: 'Lagos',
@@ -306,6 +309,29 @@ describe('Final Production Blocker Remediation (Parts 1–6)', () => {
 
   it('1. Part 1: Legacy operational routes wrap tenant/platform tx and persist cross-tenant security alerts', async () => {
     const db = await getDb();
+    const mgrPw = await hashPasswordAsync('MgrBlocker!2026');
+    const createTenantManager = async (bizId: string, brId: string, email: string) => {
+      const uid = newId('usr');
+      await db
+        .prepare(
+          `INSERT INTO users (id, portal_type, full_name, email, password_hash, is_active, email_verified, must_change_password)
+           VALUES (?, 'staff', 'Tenant Manager', ?, ?, 1, 1, 0)`
+        )
+        .run(uid, email, mgrPw);
+      await db
+        .prepare(
+          `INSERT INTO employees (id, business_id, branch_id, department_id, user_id, employee_code, role, permissions_json)
+           VALUES (?, ?, ?, NULL, ?, ?, 'manager', ?)`
+        )
+        .run(newId('emp'), bizId, brId, uid, `MGR-${Date.now().toString().slice(-4)}`, JSON.stringify(ROLE_DEFAULT_PERMISSIONS.manager));
+      const login = await loginPost(
+        makeJsonReq('http://localhost/api/auth/login', 'POST', { email, password: 'MgrBlocker!2026' })
+      );
+      return extractSessionCookie(login);
+    };
+    const mgrACookie = await createTenantManager(bizAId, branchAId, 'mgr.alpha@blocker.test');
+    const mgrBCookie = await createTenantManager(bizBId, branchBId, 'mgr.beta@blocker.test');
+
     // Legitimate product creation in Tenant A
     const prodRes = await mgrProductsPost(
       makeJsonReq(
@@ -320,7 +346,7 @@ describe('Final Production Blocker Remediation (Parts 1–6)', () => {
           openingQty: 40,
           branchId: branchAId,
         },
-        ceoACookie
+        mgrACookie
       )
     );
     expect([200, 201]).toContain(prodRes.status);
@@ -345,7 +371,7 @@ describe('Final Production Blocker Remediation (Parts 1–6)', () => {
           openingQty: 20,
           branchId: branchBId,
         },
-        ceoBCookie
+        mgrBCookie
       )
     );
     expect([200, 201]).toContain(prodBRes.status);
@@ -362,7 +388,7 @@ describe('Final Production Blocker Remediation (Parts 1–6)', () => {
         'http://localhost/api/manager/menu',
         'POST',
         { action: 'toggle_availability', branchId: branchBId, productId: prodBId, available: false },
-        ceoACookie
+        mgrACookie
       )
     );
     expect([403, 404]).toContain(crossMenu.status);

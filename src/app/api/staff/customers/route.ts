@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { withTenantTransaction } from '@/lib/db/client';
-import { requirePermission, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
+import { assertNotCeoOperationalWrite, requirePermission, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import {
   findExistingCustomerByPhoneForBusiness,
@@ -57,6 +57,7 @@ export async function POST(req: NextRequest) {
     const body = await parseBoundedJson<Record<string, unknown>>(req, 16 * 1024);
     const result = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'register customer');
       return registerPropertyCustomer(tx, {
         businessId: session.businessId,
         branchId: session.branchId,

@@ -68,6 +68,7 @@ describe('Phase 6A Security Remediation: F-01, F-02 & F-07', () => {
         ownerEmail: 'ceo@phase6akitchen.test',
         ownerPhone: '+2348091112200',
         ownerPassword: 'StrongPassword6A!',
+        ownerDateOfBirth: '1988-05-14',
         startMode: 'trial',
         requireEmailVerification: false,
       })

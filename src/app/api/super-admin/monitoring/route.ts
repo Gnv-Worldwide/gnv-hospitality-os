@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withPlatformAdminTransaction } from '@/lib/db/client';
 import { PLATFORM_PERMISSIONS, requirePlatformPermission } from '@/lib/auth/platform-rbac';
 import { requireSession } from '@/lib/auth/session';
+import { executeMonitoredCronJob } from '@/lib/domain/cron-runner';
 import {
   createOrUpdatePlatformIncident,
   getSanitizedPlatformMonitoringOverview,
@@ -80,6 +81,73 @@ export async function POST(req: NextRequest) {
           resolutionNotes: body.resolutionNotes ? String(body.resolutionNotes) : undefined,
           actorUserId: admin.userId,
           actorName: admin.fullName,
+        });
+      }
+
+      if (action === 'retry_cron_job') {
+        const jobKey = String(body.jobKey || '').trim();
+        const allowedKeys = new Set([
+          'subscriptions',
+          'emails',
+          'refund-recovery',
+          'closing',
+          'menus',
+          'orders-escalation',
+          'retention',
+          'birthdays',
+        ]);
+        if (!allowedKeys.has(jobKey)) {
+          return { errorStatus: 400, error: 'Unsupported cron jobKey.' };
+        }
+        return executeMonitoredCronJob(exec, {
+          jobKey,
+          triggerSource: 'manual',
+          run: async () => {
+            if (jobKey === 'subscriptions') {
+              const { runScheduledMaintenance } = await import('@/lib/saas/maintenance');
+              const s = await runScheduledMaintenance(exec);
+              return { itemsProcessed: s.lifecycle?.checked || 0, details: s };
+            }
+            if (jobKey === 'emails') {
+              const { runEmailCentreSweep } = await import('@/lib/email/centre');
+              const s = await runEmailCentreSweep(exec);
+              return { itemsProcessed: s.campaignsTriggered + s.retriedCount, itemsFailed: s.failed, details: s };
+            }
+            if (jobKey === 'menus') {
+              const { runMenuPublishingSweep } = await import('@/lib/menu/scheduler');
+              const s = await runMenuPublishingSweep(exec);
+              return { itemsProcessed: s.published, itemsFailed: s.failed, details: s };
+            }
+            if (jobKey === 'orders-escalation') {
+              const { runDepartmentOrderEscalationSweep } = await import('@/lib/domain/order-workflow');
+              const c = await runDepartmentOrderEscalationSweep(exec);
+              return { itemsProcessed: c, details: { escalatedCount: c } };
+            }
+            if (jobKey === 'refund-recovery') {
+              const { recoverStaleRefundOperations } = await import('@/lib/domain/refund-recovery');
+              const s = await recoverStaleRefundOperations(exec, { includePendingReconciliation: true, limit: 25, maxExecutionMs: 20_000 });
+              return { itemsProcessed: Number(s.recoveredCompleted || 0), itemsFailed: Number(s.markedFailed || 0), details: s };
+            }
+            if (jobKey === 'closing') {
+              const { runAutoShiftClosingSweep } = await import('@/lib/domain/shifts');
+              const c = await runAutoShiftClosingSweep(exec);
+              return { itemsProcessed: c, details: { closedShiftsCount: c } };
+            }
+            if (jobKey === 'birthdays') {
+              const { runCeoBirthdayGreetingSweep } = await import('@/lib/domain/ceo-birthdays');
+              const b = await runCeoBirthdayGreetingSweep(exec, { bypassTimeWindowCheck: true });
+              return {
+                itemsProcessed: b.sentCount,
+                itemsFailed: b.failedCount,
+                tenantsAffected: b.eligibleCount,
+                partialFailure: b.failedCount > 0,
+                details: { birthdaySweep: b },
+              };
+            }
+            const { purgeExpiredGuestIdDocuments } = await import('@/lib/domain/guest-registration');
+            const s = await purgeExpiredGuestIdDocuments(exec);
+            return { itemsProcessed: s.purgedCount, itemsFailed: s.failedCount, details: s };
+          },
         });
       }
 

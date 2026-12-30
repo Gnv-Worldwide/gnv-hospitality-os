@@ -80,6 +80,12 @@ export default function AccountantPortalPage() {
     dateFrom: '',
     dateTo: '',
   });
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedQuery(filters.q), 300);
+    return () => clearTimeout(t);
+  }, [filters.q]);
 
   // Payment Collection Modal State
   const [selectedFolioId, setSelectedFolioId] = useState<string | null>(null);
@@ -131,8 +137,9 @@ export default function AccountantPortalPage() {
       }
 
       const qs = new URLSearchParams();
+      if (debouncedQuery.trim()) qs.set('q', debouncedQuery.trim());
       Object.entries(filters).forEach(([k, v]) => {
-        if (v) qs.set(k, v);
+        if (k !== 'q' && v) qs.set(k, v);
       });
       const res = await fetch(`/api/accountant/dashboard?${qs.toString()}`);
       if (res.status === 401) {
@@ -156,7 +163,18 @@ export default function AccountantPortalPage() {
       const cached = await loadAuthorizedCache<AccountantDashboardData>('accountant_dashboard_latest');
       if (cached) setData(cached);
     }
-  }, [filters, router]);
+  }, [
+    debouncedQuery,
+    filters.branchId,
+    filters.departmentId,
+    filters.employeeUserId,
+    filters.paymentStatus,
+    filters.paymentMethod,
+    filters.gateway,
+    filters.dateFrom,
+    filters.dateTo,
+    router,
+  ]);
 
   const hasDashboardData = Boolean(data);
 

@@ -98,6 +98,7 @@ describe('Comprehensive Paystack Hardening, Webhooks, Checkout, QR & Restaurant-
         ownerEmail: 'ceo@lagosflame.test',
         ownerPhone: '+2348011122233',
         ownerPassword: 'StrongPassword123!',
+        ownerDateOfBirth: '1988-05-14',
         startMode: 'trial',
         requireEmailVerification: false,
       })
@@ -146,6 +147,7 @@ describe('Comprehensive Paystack Hardening, Webhooks, Checkout, QR & Restaurant-
         ownerEmail: 'ceo@abujagrill.test',
         ownerPhone: '+2348022233344',
         ownerPassword: 'StrongPassword123!',
+        ownerDateOfBirth: '1988-05-14',
         startMode: 'trial',
         requireEmailVerification: false,
       })

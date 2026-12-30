@@ -98,6 +98,7 @@ describe('Phase E: Mandatory CEO Maintenance Approval & QR Catalogue Visibility'
           ownerEmail: email,
           ownerPhone: `+23480${Math.floor(10000000 + Math.random() * 89999999)}`,
           ownerPassword: 'Password123!',
+          ownerDateOfBirth: '1988-05-14',
           planCode: 'enterprise',
           startMode: 'pay_now',
         })
@@ -541,13 +542,13 @@ describe('Phase E: Mandatory CEO Maintenance Approval & QR Catalogue Visibility'
   it('Issue 2: Resolves QR tokens cleanly, shows shared-catalogue categories across branches, enforces branch-specific & cross-biz boundaries, and allows QR cart ordering', async () => {
     const db = await getDb();
 
-    // Create Table 001 + Room 101 QRs on Branch 1
+    // Create Table 001 + Room 101 QRs on Branch 1 (by Branch 1 Manager)
     const tblRes = await createProductRoute(
       makeReq(
         'http://localhost/api/manager/products',
         'POST',
         { kind: 'table', branchId: bizABranch1Id, tableNumber: 'T-01', zone: 'Main Hall', capacity: 4 },
-        bizACeoCookie
+        bizABr1ManagerCookie
       )
     );
     expect(tblRes.status).toBe(201);
@@ -559,7 +560,7 @@ describe('Phase E: Mandatory CEO Maintenance Approval & QR Catalogue Visibility'
         'http://localhost/api/manager/products',
         'POST',
         { kind: 'room_category', branchId: bizABranch1Id, name: 'Executive Suite', basePrice: 65000, maxOccupancy: 2 },
-        bizACeoCookie
+        bizABr1ManagerCookie
       )
     );
     const rcatId = String((await rcatRes.json()).id);
@@ -568,7 +569,7 @@ describe('Phase E: Mandatory CEO Maintenance Approval & QR Catalogue Visibility'
         'http://localhost/api/manager/products',
         'POST',
         { kind: 'room', branchId: bizABranch1Id, categoryId: rcatId, roomNumber: '101', floor: '1', pricePerNight: 65000 },
-        bizACeoCookie
+        bizABr1ManagerCookie
       )
     );
     expect(roomRes.status).toBe(201);
@@ -597,12 +598,12 @@ describe('Phase E: Mandatory CEO Maintenance Approval & QR Catalogue Visibility'
     }
 
     const catBreakfastRes = await createProductRoute(
-      makeReq('http://localhost/api/manager/products', 'POST', { kind: 'product_category', departmentId: br2Kitchen.id, name: 'Breakfast Specials' }, bizACeoCookie)
+      makeReq('http://localhost/api/manager/products', 'POST', { kind: 'product_category', departmentId: br2Kitchen.id, name: 'Breakfast Specials' }, bizABr2ManagerCookie)
     );
     const catBreakfastId = String((await catBreakfastRes.json()).id);
 
     const catDrinkRes = await createProductRoute(
-      makeReq('http://localhost/api/manager/products', 'POST', { kind: 'product_category', departmentId: br2Bar.id, name: 'Signature Drinks' }, bizACeoCookie)
+      makeReq('http://localhost/api/manager/products', 'POST', { kind: 'product_category', departmentId: br2Bar.id, name: 'Signature Drinks' }, bizABr2ManagerCookie)
     );
     const catDrinkId = String((await catDrinkRes.json()).id);
 
@@ -619,7 +620,7 @@ describe('Phase E: Mandatory CEO Maintenance Approval & QR Catalogue Visibility'
           openingQty: 20,
           unit: 'plate',
         },
-        bizACeoCookie
+        bizABr2ManagerCookie
       )
     );
     expect(jollofRes.status).toBe(201);
@@ -638,7 +639,7 @@ describe('Phase E: Mandatory CEO Maintenance Approval & QR Catalogue Visibility'
           openingQty: 30,
           unit: 'glass',
         },
-        bizACeoCookie
+        bizABr2ManagerCookie
       )
     );
     expect(cocktailRes.status).toBe(201);
@@ -650,12 +651,37 @@ describe('Phase E: Mandatory CEO Maintenance Approval & QR Catalogue Visibility'
         'http://localhost/api/manager/products',
         'POST',
         { departmentId: br2Kitchen.id, name: 'Disabled Secret Soup', productType: 'prepared_food', sellingPrice: 9000, openingQty: 5 },
-        bizACeoCookie
+        bizABr2ManagerCookie
       )
     ).then(async (r) => {
       const pid = (await r.json()).id;
       await db.prepare(`UPDATE products SET is_active = 0 WHERE id = ?`).run(pid);
     });
+
+    const bizBMgrRes = await createEmployeeRoute(
+      makeReq(
+        'http://localhost/api/manager/employees',
+        'POST',
+        {
+          fullName: 'Palm Ops Manager',
+          email: 'mgr.palm@test.local',
+          password: 'Password123!',
+          role: 'manager',
+          branchId: bizBBranch1Id,
+        },
+        bizBCeoCookie
+      )
+    );
+    expect(bizBMgrRes.status).toBe(201);
+    await db.prepare(`UPDATE users SET must_change_password = 0 WHERE email = 'mgr.palm@test.local'`).run();
+    const bizBMgrLogin = await loginRoute(
+      makeReq('http://localhost/api/auth/login', 'POST', {
+        email: 'mgr.palm@test.local',
+        password: 'Password123!',
+        portalType: 'manager',
+      })
+    );
+    const bizBManagerCookie = extractSessionCookie(bizBMgrLogin);
 
     const bizBKitchen = (await db
       .prepare(`SELECT id FROM departments WHERE business_id = ? AND branch_id = ? AND type = 'kitchen' LIMIT 1`)
@@ -665,7 +691,7 @@ describe('Phase E: Mandatory CEO Maintenance Approval & QR Catalogue Visibility'
         'http://localhost/api/manager/products',
         'POST',
         { departmentId: bizBKitchen.id, name: 'Palm Secret Steak', productType: 'prepared_food', sellingPrice: 15000, openingQty: 10 },
-        bizBCeoCookie
+        bizBManagerCookie
       )
     );
 
@@ -724,7 +750,7 @@ describe('Phase E: Mandatory CEO Maintenance Approval & QR Catalogue Visibility'
         'http://localhost/api/staff/orders',
         'POST',
         { branchId: bizABranch1Id, items: [{ productId: yamId, quantity: 1 }] },
-        bizACeoCookie
+        bizABr1ManagerCookie
       )
     );
     expect(staffCrossRes.status).toBe(403);
@@ -865,7 +891,7 @@ describe('Phase E: Mandatory CEO Maintenance Approval & QR Catalogue Visibility'
         'http://localhost/api/manager/products',
         'POST',
         { departmentId: specialtyDeptId, name: 'Wagyu Teppanyaki', productType: 'prepared_food', sellingPrice: 28000, openingQty: 10 },
-        bizACeoCookie
+        bizABr2ManagerCookie
       )
     );
     expect(teppanProdRes.status).toBe(201);

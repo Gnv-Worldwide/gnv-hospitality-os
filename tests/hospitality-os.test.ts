@@ -86,6 +86,7 @@ describe('HOSPITALITY OS — Full 27-Scenario & Financial/Inventory Test Suite',
         ownerName: 'Chief Ade',
         ownerEmail: 'ceo@emerald.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     expect(res1.status).toBe(201);
@@ -108,6 +109,7 @@ describe('HOSPITALITY OS — Full 27-Scenario & Financial/Inventory Test Suite',
         ownerName: 'Kemi Bello',
         ownerEmail: 'ceo@sapphire.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     expect(res2.status).toBe(201);
@@ -423,18 +425,39 @@ describe('HOSPITALITY OS — Full 27-Scenario & Financial/Inventory Test Suite',
     );
     expect(unauthRes.status).toBe(403);
 
-    // 24. Business 2 CEO tries to access Business 1 product via staff inventory API -> 403 cross-tenant alert
+    // 24. Business 2 operational Manager tries to access Business 1 product via staff inventory API -> 403 cross-tenant alert
+    const db = await getDb();
+    const b2Br = (await db.prepare(`SELECT id FROM branches WHERE business_id = ? LIMIT 1`).get(biz2Id)) as { id: string };
+    const b2MgrUid = newId('usr');
+    await db
+      .prepare(`INSERT INTO users (id, email, password_hash, full_name, portal_type) VALUES (?, 'mgr2@sapphire.test', ?, 'Sapphire Manager', 'staff')`)
+      .run(b2MgrUid, hashPassword('StaffPass123!'));
+    await db
+      .prepare(
+        `INSERT INTO employees (id, user_id, business_id, branch_id, department_id, role, employee_code, permissions_json)
+         VALUES (?, ?, ?, ?, NULL, 'manager', 'SAP-MGR', ?)`
+      )
+      .run(newId('emp'), b2MgrUid, biz2Id, b2Br.id, JSON.stringify(ROLE_DEFAULT_PERMISSIONS.manager));
+    const biz2MgrLogin = await loginRoute(
+      makeJsonRequest('http://localhost/api/auth/login', 'POST', {
+        email: 'mgr2@sapphire.test',
+        password: 'StaffPass123!',
+        portal: 'staff',
+      })
+    );
+    const biz2MgrCookie = biz2MgrLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    void ceo2Cookie;
+
     const crossRes = await staffInventoryRoute(
       makeJsonRequest(
         'http://localhost/api/staff/inventory',
         'POST',
         { productId: ingRiceId, movementType: 'wastage', quantity: 1, reason: 'Cross tenant probe' },
-        ceo2Cookie
+        biz2MgrCookie
       )
     );
     expect(crossRes.status).toBe(403);
 
-    const db = await getDb();
     const crossAlert = await db
       .prepare(`SELECT * FROM loss_prevention_alerts WHERE business_id = ? AND alert_type = 'cross_tenant_attempt'`)
       .get(biz2Id);

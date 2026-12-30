@@ -129,6 +129,7 @@ describe('Phase 4: 7-Day Free Trial Architecture & Subscription Security', () =>
         ownerEmail,
         ownerPhone: '08035551100',
         ownerPassword: 'SecurePassword123',
+        ownerDateOfBirth: '1988-05-14',
         startMode: 'trial',
         requireEmailVerification: true,
       })
@@ -299,6 +300,7 @@ describe('Phase 4: 7-Day Free Trial Architecture & Subscription Security', () =>
         ownerEmail: 'brandnew.disposable@proton.test',
         ownerPhone: '08120009988',
         ownerPassword: 'SecurePassword123',
+        ownerDateOfBirth: '1988-05-14',
         startMode: 'trial',
       })
     );
@@ -320,6 +322,7 @@ describe('Phase 4: 7-Day Free Trial Architecture & Subscription Security', () =>
         ownerEmail: 'founder.alpha+lounge@gmail.com',
         ownerPhone: '+23408035551100',
         ownerPassword: 'SecurePassword123',
+        ownerDateOfBirth: '1988-05-14',
         startMode: 'trial',
       })
     );
@@ -344,6 +347,7 @@ describe('Phase 4: 7-Day Free Trial Architecture & Subscription Security', () =>
         ownerEmail: 'f.o.u.n.d.e.r.alpha@gmail.com',
         ownerPhone: '08035551100',
         ownerPassword: 'SecurePassword123',
+        ownerDateOfBirth: '1988-05-14',
         startMode: 'trial',
       })
     );
@@ -524,12 +528,33 @@ describe('Phase 4: 7-Day Free Trial Architecture & Subscription Security', () =>
       )
       .run(guestRegId, trialBizId, custId);
 
+    const activeMgrUserId = newId('usr');
+    await db
+      .prepare(
+        `INSERT INTO users (id, email, phone, full_name, password_hash, portal_type, email_verified, is_active)
+         VALUES (?, 'ops.mgr@zumacrest.test', '08077779999', 'Ops Manager', ?, 'staff', 1, 1)`
+      )
+      .run(activeMgrUserId, hashPassword('ManagerPass123!'));
+    await db
+      .prepare(
+        `INSERT INTO employees (id, business_id, branch_id, user_id, employee_code, role, permissions_json, status)
+         VALUES (?, ?, ?, ?, 'EMP-MGR99', 'manager', '["delivery.manage","departments.manage"]', 'active')`
+      )
+      .run(newId('emp'), trialBizId, brDept.branch_id, activeMgrUserId);
+    const activeMgrSess = await createUserSession({
+      userId: activeMgrUserId,
+      businessId: trialBizId,
+      branchId: brDept.branch_id,
+      deviceInfo: 'vitest-active-mgr',
+      ipAddress: '127.0.0.1',
+    });
+
     const [activeCashiers, activeStream, activeAccStream, activeZones, activeOwnRdrWs] = await Promise.all([
       managerCashiersGet(makeJsonReq('http://localhost/api/manager/cashiers', 'GET', undefined, trialCeoCookie)),
       staffOrdersStreamGet(makeJsonReq(`http://localhost/api/staff/orders/stream?departmentId=${brDept.dept_id}`, 'GET', undefined, trialCeoCookie)),
       accountantStreamGet(makeJsonReq('http://localhost/api/accountant/stream', 'GET', undefined, trialCeoCookie)),
       managerDeliveryZonesPost(
-        makeJsonReq('http://localhost/api/manager/delivery/zones', 'POST', { branchId: brDept.branch_id, name: 'VI Zone', deliveryFee: 1500 }, trialCeoCookie)
+        makeJsonReq('http://localhost/api/manager/delivery/zones', 'POST', { branchId: brDept.branch_id, name: 'VI Zone', deliveryFee: 1500 }, activeMgrSess.signedCookie)
       ),
       riderWorkspaceGet(makeJsonReq('http://localhost/api/rider/workspace', 'GET', undefined, ownRiderSess.signedCookie)),
     ]);
@@ -825,6 +850,7 @@ describe('Phase 4: 7-Day Free Trial Architecture & Subscription Security', () =>
         ownerName: 'Emeka Direct',
         ownerEmail: 'emeka.direct@bistro.test',
         ownerPassword: 'DirectPassword123',
+        ownerDateOfBirth: '1988-05-14',
         startMode: 'pay_now',
         planCode: 'essential',
       })

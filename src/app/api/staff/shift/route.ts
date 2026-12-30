@@ -3,6 +3,7 @@ import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
+  assertNotCeoOperationalWrite,
   assertSameBusinessOrAlert,
   requirePermission,
   requireSession,
@@ -72,6 +73,7 @@ export async function POST(req: NextRequest) {
     const shiftId = String(body.shiftId || '');
     const result = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'close or reconcile department shifts');
       const shift = (await tx
         .prepare(`SELECT business_id, branch_id, department_id FROM shifts WHERE id = ? AND business_id = ?`)
         .get(shiftId, session.businessId)) as { business_id: string; branch_id: string; department_id: string } | undefined;

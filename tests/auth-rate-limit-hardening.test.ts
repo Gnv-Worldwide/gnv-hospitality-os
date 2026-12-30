@@ -86,6 +86,7 @@ describe('Phase 2 Security Remediation: Authentication, Rate Limiting & Password
         ownerName: 'Ibrahim Musa',
         ownerEmail: 'ceo@zumacrest.test',
         ownerPassword: 'CeoPassword123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     expect(regRes.status).toBe(201);
@@ -617,6 +618,7 @@ describe('Phase 2 Security Remediation: Authentication, Rate Limiting & Password
         ownerName: 'Adaeze Long',
         ownerEmail: 'long-biz@zumacrest.test',
         ownerPassword: tooLongNew,
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     expect(bizReg129.status).toBe(400);
@@ -784,6 +786,7 @@ describe('Phase 2 Security Remediation: Authentication, Rate Limiting & Password
         ownerName: 'Adaeze Unverified',
         ownerEmail: unverifiedEmail,
         ownerPassword: 'FounderPassword123!',
+        ownerDateOfBirth: '1988-05-14',
         requireEmailVerification: true,
       })
     );
@@ -802,6 +805,7 @@ describe('Phase 2 Security Remediation: Authentication, Rate Limiting & Password
             ownerName: 'Adaeze Unverified',
             ownerEmail: unverifiedEmail,
             ownerPassword: `WrongFounder${i}!`,
+            ownerDateOfBirth: '1988-05-14',
             requireEmailVerification: true,
           },
           { headers: { 'x-vercel-forwarded-for': `203.0.114.${i}` } }
@@ -822,6 +826,7 @@ describe('Phase 2 Security Remediation: Authentication, Rate Limiting & Password
           ownerName: 'Adaeze Unverified',
           ownerEmail: unverifiedEmail,
           ownerPassword: 'WrongFounder10!',
+          ownerDateOfBirth: '1988-05-14',
           requireEmailVerification: true,
         },
         { headers: { 'x-vercel-forwarded-for': '203.0.114.10' } }
@@ -842,6 +847,7 @@ describe('Phase 2 Security Remediation: Authentication, Rate Limiting & Password
           ownerName: 'Adaeze Unverified',
           ownerEmail: unverifiedEmail,
           ownerPassword: 'FounderPassword123!',
+          ownerDateOfBirth: '1988-05-14',
           requireEmailVerification: true,
         },
         { headers: { 'x-vercel-forwarded-for': '203.0.114.99' } }

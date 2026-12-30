@@ -150,6 +150,7 @@ describe('Phase C: Enterprise CEO, Manager Authority, Individual Workforce & Sub
         ownerName: 'Chief Folake Adeyemi',
         ownerEmail: 'ceo@auroragrand.test',
         ownerPassword: 'CeoPassword2027!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     expect(regMain.status).toBe(201);
@@ -236,6 +237,7 @@ describe('Phase C: Enterprise CEO, Manager Authority, Individual Workforce & Sub
         ownerName: 'Chief Chinedu Eze',
         ownerEmail: 'ceo@sapphire.test',
         ownerPassword: 'OtherPassword2027!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     expect(regOther.status).toBe(201);
@@ -284,6 +286,7 @@ describe('Phase C: Enterprise CEO, Manager Authority, Individual Workforce & Sub
         ownerName: 'Adaeze Nwosu',
         ownerEmail: 'ceo@olivebistro.test',
         ownerPassword: 'CapCeoPassword2027!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'essential',
       })
     );

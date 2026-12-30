@@ -119,6 +119,7 @@ describe('HOSPITALITY OS — Super Admin Central Email Communication & Subscript
         ownerName: 'Adaeze Savanna',
         ownerEmail: 'ceo@savannaroyal.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     biz1Id = (await r1.json()).business.id;
@@ -163,6 +164,7 @@ describe('HOSPITALITY OS — Super Admin Central Email Communication & Subscript
         ownerName: 'Chidi Lagoon',
         ownerEmail: 'ceo@bistrolagoon.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     biz2Id = (await r2.json()).business.id;
@@ -207,6 +209,7 @@ describe('HOSPITALITY OS — Super Admin Central Email Communication & Subscript
         ownerName: 'Ibrahim Crest',
         ownerEmail: 'ceo@kanocrest.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     biz3Id = (await r3.json()).business.id;

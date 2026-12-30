@@ -1,18 +1,9 @@
 import type { DbClient } from '@/lib/db/client';
 import { newId, nowIso } from '@/lib/db/client';
+import { CRON_JOB_CATALOG, computeNextScheduledAt } from './cron-runner';
 import { evaluateProductionReadiness } from '@/lib/config/production-readiness';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { DomainError, generateRef, safeJsonParse } from '@/lib/utils/format';
-
-const MONITORED_CRON_JOBS = [
-  { key: 'subscriptions', label: 'Subscription Lifecycle & Trial Sweep', auditActions: ['scheduled_maintenance_sweep_executed', 'cron_subscriptions_executed'] },
-  { key: 'emails', label: 'Scheduled Email Campaign Dispatch', auditActions: ['email_scheduler_cron_executed', 'scheduled_email_campaign_sent', 'scheduled_maintenance_sweep_executed'] },
-  { key: 'refund-recovery', label: 'Stale Refund Reconciliation Sweep', auditActions: ['cron_refund_recovery_executed', 'refund_recovery_completed', 'scheduled_maintenance_sweep_executed'] },
-  { key: 'closing', label: 'Daily Branch Closing Automation', auditActions: ['cron_daily_sales_closing_executed', 'cron_closing_executed', 'daily_closing_report_submitted'] },
-  { key: 'menus', label: 'Scheduled Menu Publish Automation', auditActions: ['cron_menu_publish_executed', 'cron_menus_executed', 'menu_schedule_published'] },
-  { key: 'orders-escalation', label: 'Kitchen/Bar Order Delay Escalation', auditActions: ['cron_orders_escalation_executed'] },
-  { key: 'retention', label: 'Guest Data & Compliance Retention Purge', auditActions: ['guest_id_retention_cron_executed', 'guest_id_retention_purged', 'cron_retention_executed', 'guest_id_purged'] },
-] as const;
 
 export async function getSanitizedPlatformMonitoringOverview(db: DbClient) {
   const startedMs = Date.now();
@@ -38,6 +29,7 @@ export async function getSanitizedPlatformMonitoringOverview(db: DbClient) {
     recentAlerts,
     recentSnapshots,
     cronAuditRows,
+    cronExecRows,
   ] = await Promise.all([
     db
       .prepare(
@@ -107,6 +99,17 @@ export async function getSanitizedPlatformMonitoringOverview(db: DbClient) {
          GROUP BY action`
       )
       .all(new Date(Date.now() - 7 * 86_400_000).toISOString()) as Promise<Array<{ action: string; last_run_at: string; runs_7d: number }>>,
+    db
+      .prepare(
+        `SELECT id, job_key, status, started_at, finished_at, duration_ms, retry_count,
+                items_processed, items_failed, tenants_affected, error_message, next_scheduled_at
+         FROM cron_job_executions
+         WHERE started_at >= ?
+         ORDER BY started_at DESC
+         LIMIT 500`
+      )
+      .all(new Date(Date.now() - 7 * 86_400_000).toISOString())
+      .catch(() => []) as Promise<Array<Record<string, unknown>>>,
   ]);
 
   const cronMap = new Map<string, { lastRunAt: string; runs7d: number }>();
@@ -114,22 +117,74 @@ export async function getSanitizedPlatformMonitoringOverview(db: DbClient) {
     cronMap.set(String(r.action), { lastRunAt: String(r.last_run_at), runs7d: Number(r.runs_7d || 0) });
   }
 
-  const cronJobs = MONITORED_CRON_JOBS.map((job) => {
+  const execByJob = new Map<string, Array<Record<string, unknown>>>();
+  for (const ex of cronExecRows) {
+    const k = String(ex.job_key || '');
+    const arr = execByJob.get(k);
+    if (arr) arr.push(ex);
+    else execByJob.set(k, [ex]);
+  }
+
+  const nowMs = Date.now();
+  const cronJobs = CRON_JOB_CATALOG.map((job) => {
     let lastRunAt: string | null = null;
-    let runs7d = 0;
+    let auditRuns7d = 0;
     for (const act of job.auditActions) {
       const m = cronMap.get(act);
       if (m) {
-        runs7d += m.runs7d;
+        auditRuns7d += m.runs7d;
         if (!lastRunAt || m.lastRunAt > lastRunAt) lastRunAt = m.lastRunAt;
       }
     }
+
+    const execs = execByJob.get(job.key) || [];
+    const latestExec = execs[0] || null;
+    const latestSuccess = execs.find((e) => e.status === 'succeeded' || e.status === 'partial_failure') || null;
+    const failedExecutions7d = execs.filter((e) => e.status === 'failed' || e.status === 'partial_failure').length;
+    const totalRetries7d = execs.reduce((acc, e) => acc + Number(e.retry_count || 0), 0);
+
+    const execLastAt = latestExec?.started_at ? String(latestExec.started_at) : null;
+    const effectiveLastRunAt = execLastAt && (!lastRunAt || execLastAt > lastRunAt) ? execLastAt : lastRunAt;
+    const lastSuccessfulAt = latestSuccess?.finished_at
+      ? String(latestSuccess.finished_at)
+      : latestSuccess?.started_at
+      ? String(latestSuccess.started_at)
+      : lastRunAt;
+
+    const nextScheduledAt = latestExec?.next_scheduled_at
+      ? String(latestExec.next_scheduled_at)
+      : effectiveLastRunAt
+      ? computeNextScheduledAt(job.key, new Date(effectiveLastRunAt))
+      : computeNextScheduledAt(job.key, new Date(nowMs));
+
+    const isOverdue = Boolean(
+      effectiveLastRunAt && nowMs > new Date(effectiveLastRunAt).getTime() + job.intervalMs * 2
+    );
+    const currentStatus = latestExec
+      ? isOverdue && latestExec.status !== 'failed'
+        ? 'overdue'
+        : String(latestExec.status)
+      : effectiveLastRunAt
+      ? isOverdue
+        ? 'overdue'
+        : 'observed'
+      : 'no_recent_run_recorded';
+
     return {
       key: job.key,
       label: job.label,
-      lastRunAt,
-      runs7d,
-      status: lastRunAt ? 'observed' : 'no_recent_run_recorded',
+      scheduleExpr: job.scheduleExpr,
+      lastRunAt: effectiveLastRunAt,
+      lastSuccessfulAt,
+      nextScheduledAt,
+      runs7d: Math.max(execs.length, auditRuns7d),
+      failedExecutions7d,
+      totalRetries7d,
+      lastDurationMs: latestExec ? Number(latestExec.duration_ms || 0) : null,
+      lastError: latestExec?.error_message ? String(latestExec.error_message) : '',
+      currentStatus,
+      status: effectiveLastRunAt ? 'observed' : 'no_recent_run_recorded',
+      isOverdue,
     };
   });
 
@@ -225,12 +280,15 @@ export async function recordHealthSnapshotAndEvaluateAlerts(
   const overview = await getSanitizedPlatformMonitoringOverview(db);
   const now = nowIso();
   const snapId = newId('phsn');
+  const cronOverdueCount = overview.subsystems.cronJobs.filter(
+    (c) => c.isOverdue || c.currentStatus === 'failed'
+  ).length;
 
   await db
     .prepare(
       `INSERT INTO platform_health_snapshots
        (id, verdict, db_latency_ms, db_ok, storage_ok, email_queue_failed, webhook_failed_24h, cron_overdue, details_json, recorded_by_user_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       snapId,
@@ -240,7 +298,8 @@ export async function recordHealthSnapshotAndEvaluateAlerts(
       overview.health.storageConfigured ? 1 : 0,
       overview.subsystems.email24h.failed,
       overview.subsystems.webhooks24h.failedOrInvalidSig,
-      JSON.stringify({ cronCount: overview.subsystems.cronJobs.length, dialect: overview.health.dialect }),
+      cronOverdueCount,
+      JSON.stringify({ cronCount: overview.subsystems.cronJobs.length, cronOverdueCount, dialect: overview.health.dialect }),
       actor.userId,
       now
     );
@@ -292,6 +351,16 @@ export async function recordHealthSnapshotAndEvaluateAlerts(
       severity: 'high',
       title: 'Elevated Authentication / Access Denial Rate',
       summary: `${overview.subsystems.security24h.authAndAccessFailures} auth/access failure events logged in last 24h.`,
+    });
+  }
+
+  if (cronOverdueCount > 0) {
+    await maybeEmitAlert({
+      domain: 'operational',
+      type: 'cron_job_failure_or_overdue',
+      severity: 'high',
+      title: 'Scheduled Cron Job Failure or Overdue Execution',
+      summary: `${cronOverdueCount} scheduled cron job(s) reported failure or missed their expected schedule window.`,
     });
   }
 

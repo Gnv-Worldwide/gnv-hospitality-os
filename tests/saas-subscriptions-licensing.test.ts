@@ -146,6 +146,7 @@ describe('GNV Hospitality Management — SaaS Subscription, Licensing, Renewal &
         ownerName: 'Adaeze Alpha',
         ownerEmail: 'ceo@alphapalm.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'essential',
         promoCode: 'GNV10',
       })
@@ -301,6 +302,7 @@ describe('GNV Hospitality Management — SaaS Subscription, Licensing, Renewal &
         ownerName: 'Bola Beta',
         ownerEmail: 'ceo@betabistro.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'professional',
       })
     );
@@ -423,6 +425,7 @@ describe('GNV Hospitality Management — SaaS Subscription, Licensing, Renewal &
         ownerName: 'Chidi Gamma',
         ownerEmail: 'ceo@gammasuites.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'enterprise',
       })
     );

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
+  assertNotCeoOperationalWrite,
   assertSameBusinessOrAlert,
   requirePermission,
   requireSession,
@@ -34,6 +35,7 @@ export async function POST(
 
     const result = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'check guests in/out or modify reservations');
       const res = (await tx.prepare(`SELECT business_id, branch_id FROM reservations WHERE id = ?`).get(id)) as
         | { business_id: string; branch_id: string }
         | undefined;

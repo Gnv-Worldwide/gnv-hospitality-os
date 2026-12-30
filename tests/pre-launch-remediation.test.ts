@@ -162,6 +162,7 @@ describe('Pre-Launch Remediation — Runtime Scoping, Archived Logins, Marketpla
         ownerName: 'Chidi Hotel CEO',
         ownerEmail: hotelCeoEmail,
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'enterprise',
       })
     );
@@ -179,6 +180,7 @@ describe('Pre-Launch Remediation — Runtime Scoping, Archived Logins, Marketpla
         ownerName: 'Amaka Rest CEO',
         ownerEmail: 'ceo.rest.remed@test.com',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'enterprise',
       })
     );
@@ -227,6 +229,7 @@ describe('Pre-Launch Remediation — Runtime Scoping, Archived Logins, Marketpla
           ownerName: 'Test Owner',
           ownerEmail: cfg.email,
           ownerPassword: 'Password123!',
+          ownerDateOfBirth: '1988-05-14',
           planCode: 'enterprise',
         })
       );
@@ -653,6 +656,33 @@ describe('Pre-Launch Remediation — Runtime Scoping, Archived Logins, Marketpla
     );
     expect(empEdit.status).toBe(200);
 
+    // Create operational Branch Manager for maintenance & reception execution (CEO retains executive GET monitoring & approvals)
+    const db = await getDb();
+    const mgrCreate = await employeesPost(
+      makeReq(
+        'http://localhost/api/manager/employees',
+        'POST',
+        {
+          fullName: 'Hotel Ops Manager',
+          email: 'mgr.remed@test.com',
+          password: 'TempPassword123!',
+          role: 'manager',
+          branchId: hotelBranchId,
+        },
+        hotelCeoCookie
+      )
+    );
+    expect(mgrCreate.status).toBe(201);
+    const mgrUid = ((await mgrCreate.json()) as { userId: string }).userId;
+    await db.prepare(`UPDATE users SET must_change_password = 0, email_verified = 1 WHERE id = ?`).run(mgrUid);
+    const mgrLoginRes = await loginRoute(
+      makeReq('http://localhost/api/auth/login', 'POST', {
+        email: 'mgr.remed@test.com',
+        password: 'TempPassword123!',
+      })
+    );
+    const hotelMgrCookie = mgrLoginRes.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+
     // manager/maintenance: POST & GET (equipment asset so hotelRoomId remains available for reception check)
     const mntPost = await maintenancePost(
       makeReq(
@@ -668,7 +698,7 @@ describe('Pre-Launch Remediation — Runtime Scoping, Archived Logins, Marketpla
           urgency: 'high',
           estimatedCost: 25000,
         },
-        hotelCeoCookie
+        hotelMgrCookie
       )
     );
     expect(mntPost.status).toBe(201);
@@ -677,9 +707,8 @@ describe('Pre-Launch Remediation — Runtime Scoping, Archived Logins, Marketpla
     );
     expect(mntGet.status).toBe(200);
 
-    // staff/reception: GET + POST walk-in reservation (hotel workflow)
     const recGet = await staffReceptionGet(
-      makeReq('http://localhost/api/staff/reception', 'GET', undefined, hotelCeoCookie)
+      makeReq('http://localhost/api/staff/reception', 'GET', undefined, hotelMgrCookie)
     );
     expect(recGet.status).toBe(200);
     const recPost = await staffReceptionPost(
@@ -695,7 +724,7 @@ describe('Pre-Launch Remediation — Runtime Scoping, Archived Logins, Marketpla
           paymentMethod: 'cash',
           depositAmount: 60000,
         },
-        hotelCeoCookie
+        hotelMgrCookie
       )
     );
     expect(recPost.status).toBe(201);

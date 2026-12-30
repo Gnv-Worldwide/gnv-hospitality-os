@@ -48,6 +48,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
   let bizAKitchenDept = '';
   let bizABarDept = '';
   let bizACookie = '';
+  let bizAMgrCookie = '';
   let bizAKitchenCookie = '';
   let bizATableQrToken = '';
 
@@ -55,6 +56,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
   let bizBSlug = '';
   let bizBKitchenDept = '';
   let bizBCookie = '';
+  let bizBMgrCookie = '';
   let bizBTableQrToken = '';
 
   let catalogueIds: string[] = [];
@@ -93,6 +95,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
         ownerName: 'Chief Zuma',
         ownerEmail: 'ceo@zumalagoon.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
         branchCount: 2,
       })
     );
@@ -176,6 +179,34 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
     expect(kChg.status).toBe(200);
     bizAKitchenCookie = kChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
+    // Create Business A General Manager for operational menu & product writes
+    const mgrARes = await createEmployeeRoute(
+      makeJsonReq('http://localhost/api/manager/employees', 'POST', {
+        fullName: 'Adaeze GM',
+        email: 'gm@zumalagoon.test',
+        phone: '+2348091112200',
+        password: 'Password123!',
+        role: 'manager',
+        branchId: bizABranch1,
+      }, bizACookie)
+    );
+    expect(mgrARes.status).toBe(201);
+    const mgrALogin = await loginRoute(
+      makeJsonReq('http://localhost/api/auth/login', 'POST', {
+        email: 'gm@zumalagoon.test',
+        password: 'Password123!',
+      })
+    );
+    const mgrAChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        mgrALogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    bizAMgrCookie = mgrAChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+
     // Create a QR Table on Business A
     const tblResA = await managerProductsPost(
       makeJsonReq('http://localhost/api/manager/products', 'POST', {
@@ -184,7 +215,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
         tableNumber: 'VIP-01',
         zone: 'Poolside',
         capacity: 6,
-      }, bizACookie)
+      }, bizAMgrCookie)
     );
     expect(tblResA.status).toBe(201);
     bizATableQrToken = (await tblResA.json()).qrToken;
@@ -205,6 +236,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
         ownerName: 'Ada Velvet',
         ownerEmail: 'ceo@velvetbistro.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     expect(regB.status).toBe(201);
@@ -233,6 +265,33 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
       .all(bizBId)) as Array<{ id: string; type: string }>;
     bizBKitchenDept = deptsB.find((d) => d.type === 'kitchen')!.id;
 
+    const mgrBRes = await createEmployeeRoute(
+      makeJsonReq('http://localhost/api/manager/employees', 'POST', {
+        fullName: 'Ngozi Velvet GM',
+        email: 'gm@velvetbistro.test',
+        phone: '+2348093334400',
+        password: 'Password123!',
+        role: 'manager',
+        branchId: jsonB.business.primaryBranchId,
+      }, bizBCookie)
+    );
+    expect(mgrBRes.status).toBe(201);
+    const mgrBLogin = await loginRoute(
+      makeJsonReq('http://localhost/api/auth/login', 'POST', {
+        email: 'gm@velvetbistro.test',
+        password: 'Password123!',
+      })
+    );
+    const mgrBChg = await changePasswordRoute(
+      makeJsonReq(
+        'http://localhost/api/auth/change-password',
+        'POST',
+        { currentPassword: 'Password123!', newPassword: 'ActivePassword123!', confirmPassword: 'ActivePassword123!' },
+        mgrBLogin.cookies.get(SESSION_COOKIE_NAME)?.value || ''
+      )
+    );
+    bizBMgrCookie = mgrBChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+
     const tblResB = await managerProductsPost(
       makeJsonReq('http://localhost/api/manager/products', 'POST', {
         kind: 'table',
@@ -240,7 +299,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
         tableNumber: 'B-10',
         zone: 'Terrace',
         capacity: 4,
-      }, bizBCookie)
+      }, bizBMgrCookie)
     );
     bizBTableQrToken = (await tblResB.json()).qrToken;
   });
@@ -288,7 +347,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
           isMenuScheduled: true,
           openingQty: 50,
         })),
-      }, bizACookie)
+      }, bizAMgrCookie)
     );
     expect(adoptKitchenRes.status).toBe(201);
     const adoptKJson = await adoptKitchenRes.json();
@@ -312,7 +371,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
           isMenuScheduled: false,
           openingQty: 40,
         })),
-      }, bizACookie)
+      }, bizAMgrCookie)
     );
     expect(adoptBarRes.status).toBe(201);
     drinkProductId = (await adoptBarRes.json()).productIds[0];
@@ -354,7 +413,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
         productId: jollofProductId,
         daysOfWeek: [1, 3, 5],
         mealPeriodKey: 'all_day',
-      }, bizACookie)
+      }, bizAMgrCookie)
     );
     await managerMenuPost(
       makeJsonReq('http://localhost/api/manager/menu', 'POST', {
@@ -363,7 +422,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
         productId: ofadaProductId,
         daysOfWeek: [1],
         mealPeriodKey: 'all_day',
-      }, bizACookie)
+      }, bizAMgrCookie)
     );
     await managerMenuPost(
       makeJsonReq('http://localhost/api/manager/menu', 'POST', {
@@ -372,7 +431,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
         productId: bangaProductId,
         daysOfWeek: [2],
         mealPeriodKey: 'all_day',
-      }, bizACookie)
+      }, bizAMgrCookie)
     );
     await managerMenuPost(
       makeJsonReq('http://localhost/api/manager/menu', 'POST', {
@@ -381,7 +440,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
         productId: breakfastProductId,
         daysOfWeek: [1],
         mealPeriodKey: 'breakfast',
-      }, bizACookie)
+      }, bizAMgrCookie)
     );
 
     const db = await getDb();
@@ -444,7 +503,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
         branchId: bizABranch1,
         sourceDay: 1,
         targetDays: [4],
-      }, bizACookie)
+      }, bizAMgrCookie)
     );
     expect(copyDayRes.status).toBe(200);
     expect((await copyDayRes.json()).copied).toBeGreaterThanOrEqual(2);
@@ -454,7 +513,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
         action: 'copy_week_to_branch',
         sourceBranchId: bizABranch1,
         targetBranchId: bizABranch2,
-      }, bizACookie)
+      }, bizAMgrCookie)
     );
     expect(copyWeekRes.status).toBe(200);
     expect((await copyWeekRes.json()).copied).toBeGreaterThanOrEqual(4);
@@ -472,7 +531,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
         occasionType: 'holiday',
         replaceRegularMenu: true,
         items: [{ productId: bangaProductId, specialPrice: 9900, mealPeriodKey: 'all_day' }],
-      }, bizACookie)
+      }, bizAMgrCookie)
     );
     expect(ovRes.status).toBe(201);
 
@@ -515,7 +574,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
         productId: jollofProductId,
         daysOfWeek: [todayDay],
         mealPeriodKey: 'all_day',
-      }, bizACookie)
+      }, bizAMgrCookie)
     );
 
     // Ensure bangaProductId is NOT scheduled for today (unless today === 2, in which case use ofada on non-Mon)
@@ -597,7 +656,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
         openingQty: 20,
         purchasePrice: 2000,
         sellingPrice: 0,
-      }, bizACookie)
+      }, bizAMgrCookie)
     );
     expect(ingRes.status).toBe(201);
     riceIngredientId = (await ingRes.json()).id;
@@ -616,7 +675,7 @@ describe('HOSPITALITY OS — Smart Menu, Global Catalogue, 7-Day Scheduler, QR D
         meatFishType: 'Beef',
         preparationMethod: 'Wood-Fired',
         isMenuScheduled: false,
-      }, bizACookie)
+      }, bizAMgrCookie)
     );
     expect(customRes.status).toBe(201);
     customProductId = (await customRes.json()).id;

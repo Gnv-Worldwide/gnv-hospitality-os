@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { newId, nowIso, withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
+  assertNotCeoOperationalWrite,
   AuthError,
   getAuthorizedBranchIds,
   getTrustedEmployeeAuthority,
@@ -52,6 +53,10 @@ export async function POST(req: NextRequest) {
 
     const outcome = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(
+        session,
+        'create HR payroll runs, shift schedules, or disciplinary records (use Approval Centre to review leave or payroll)'
+      );
 
       if (kind === 'payroll_run') {
         requirePermission(session, PERMISSIONS.PAYROLL_MANAGE);

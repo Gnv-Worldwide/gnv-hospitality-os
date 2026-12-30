@@ -130,9 +130,12 @@ export function CustomerCheckoutPanel({
             setSelectedZoneId(dqJson.zones[0].id);
           }
         }
-        if (bizJson.tables?.length > 0 && !selectedTableId) {
-          setSelectedTableId(bizJson.tables[0].id);
-          setTableOrRoomLabel(`Table ${bizJson.tables[0].table_number}`);
+        if (bizJson.tables?.length > 0) {
+          setSelectedTableId((prev) => {
+            if (prev) return prev;
+            setTableOrRoomLabel(`Table ${bizJson.tables[0].table_number}`);
+            return bizJson.tables[0].id;
+          });
         }
         if (payCfg?.methods) {
           setCheckoutConfig(payCfg);
@@ -145,7 +148,7 @@ export function CustomerCheckoutPanel({
         }
       })
       .catch(() => undefined);
-  }, [business, selectedTableId]);
+  }, [business?.businessId, business?.businessSlug, business?.branchId]);
 
   const matchingActiveBookings = activeBookings.filter(
     (b) => business && b.business_id === business.businessId && ['confirmed', 'checked_in'].includes(b.status)
@@ -156,6 +159,33 @@ export function CustomerCheckoutPanel({
       setSelectedRoomId(matchingActiveBookings[0].room_id);
     }
   }, [matchingActiveBookings, selectedRoomId]);
+
+  useEffect(() => {
+    if (!business || orderType !== 'delivery') {
+      setDeliveryQuote(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    fetch('/api/customer/delivery-quote', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: ctrl.signal,
+      body: JSON.stringify({
+        businessId: business.businessId,
+        branchId: business.branchId,
+        zoneId: selectedZoneId || null,
+        orderSubtotal: subtotal,
+        customerLat: customerCoords?.lat ?? null,
+        customerLng: customerCoords?.lng ?? null,
+      }),
+    })
+      .then((r) => r.json())
+      .then((j) => {
+        if (j?.quote) setDeliveryQuote(j.quote);
+      })
+      .catch(() => undefined);
+    return () => ctrl.abort();
+  }, [business, orderType, selectedZoneId, subtotal, customerCoords]);
 
   if (!business || items.length === 0) {
     return (
@@ -223,30 +253,6 @@ export function CustomerCheckoutPanel({
       </div>
     );
   }
-
-  useEffect(() => {
-    if (!business || orderType !== 'delivery') {
-      setDeliveryQuote(null);
-      return;
-    }
-    fetch('/api/customer/delivery-quote', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        businessId: business.businessId,
-        branchId: business.branchId,
-        zoneId: selectedZoneId || null,
-        orderSubtotal: subtotal,
-        customerLat: customerCoords?.lat ?? null,
-        customerLng: customerCoords?.lng ?? null,
-      }),
-    })
-      .then((r) => r.json())
-      .then((j) => {
-        if (j?.quote) setDeliveryQuote(j.quote);
-      })
-      .catch(() => undefined);
-  }, [business, orderType, selectedZoneId, subtotal, customerCoords]);
 
   const deliveryFee =
     orderType === 'delivery' && business.supportsDelivery

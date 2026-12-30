@@ -333,7 +333,7 @@ interface StoredPlatformGatewayEntry {
 type StoredPlatformGatewaysMap = Partial<Record<GatewayProviderId, StoredPlatformGatewayEntry>>;
 
 async function getStoredPlatformGatewaysMap(db: DbClient): Promise<StoredPlatformGatewaysMap> {
-  if (db.dialect === 'postgres' && !db.rlsContext) {
+  if (db.dialect === 'postgres' && db.rlsContext !== 'platform') {
     const { withPlatformAdminTransaction } = await import('@/lib/db/client');
     return withPlatformAdminTransaction('gnv_platform_config', (tx) => getStoredPlatformGatewaysMap(tx));
   }

@@ -710,6 +710,7 @@ describe('HOSPITALITY OS — Final Hardening Verification Suite', () => {
           ownerName: 'Ada Rollback',
           ownerEmail: rollbackEmail,
           ownerPassword: 'Password123!',
+          ownerDateOfBirth: '1988-05-14',
           planCode: 'nonexistent_plan_rollback',
           requireEmailVerification: true,
         }),
@@ -731,6 +732,7 @@ describe('HOSPITALITY OS — Final Hardening Verification Suite', () => {
       ownerName: 'Chidi Atomic',
       ownerEmail: okEmail,
       ownerPassword: 'Password123!',
+      ownerDateOfBirth: '1988-05-14',
       planCode: 'essential',
       requireEmailVerification: true,
     };
@@ -804,6 +806,7 @@ describe('HOSPITALITY OS — Final Hardening Verification Suite', () => {
         ownerName: 'Ngozi Resume',
         ownerEmail: email,
         ownerPassword: 'ResumePass123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'essential',
         requireEmailVerification: true,
       };

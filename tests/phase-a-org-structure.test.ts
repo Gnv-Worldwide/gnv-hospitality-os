@@ -45,6 +45,7 @@ describe('Phase A: Single-Owner Governance, Canonical Seats, Lifecycle Triggers,
   let ownerUserId = '';
   let ownerEmployeeId = '';
   let ceoCookie = '';
+  let managerCookie = '';
   let superAdminCookie = '';
 
   let riderId = '';
@@ -72,6 +73,7 @@ describe('Phase A: Single-Owner Governance, Canonical Seats, Lifecycle Triggers,
         ownerName: 'Chinedu Okafor',
         ownerEmail: 'owner@savannabistro.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'essential',
         startMode: 'pay_now',
       })
@@ -130,6 +132,7 @@ describe('Phase A: Single-Owner Governance, Canonical Seats, Lifecycle Triggers,
         ownerName: 'Adaeze Obi',
         ownerEmail: 'adaeze@toomany.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'essential',
         startMode: 'pay_now',
       })
@@ -160,16 +163,16 @@ describe('Phase A: Single-Owner Governance, Canonical Seats, Lifecycle Triggers,
     expect(createSecondCeo.status).toBe(403);
     expect((await createSecondCeo.json()).code).toBe('FORBIDDEN_ROLE_ESCALATION');
 
-    // Add 1 regular staff member -> takes 1 of 3 paid seats
+    // Add 1 operational Branch Manager -> takes 1 of 3 paid seats (and can execute delivery rider operations)
     const addWaiter = await createEmployeeRoute(
       makeJsonReq(
         'http://localhost/api/manager/employees',
         'POST',
         {
-          fullName: 'Seyi Waiter',
+          fullName: 'Seyi Branch Manager',
           email: 'seyi@savannabistro.test',
           password: 'Password123!',
-          role: 'waiter',
+          role: 'branch_manager',
           branchId,
         },
         ceoCookie
@@ -178,6 +181,19 @@ describe('Phase A: Single-Owner Governance, Canonical Seats, Lifecycle Triggers,
     expect(addWaiter.status).toBe(201);
     const waiterEmpId = (await addWaiter.json()).id as string;
     expect(await countBillableActiveStaff(db, bizId)).toBe(1);
+
+    await db
+      .prepare(`UPDATE users SET must_change_password = 0, email_verified = 1 WHERE email = 'seyi@savannabistro.test'`)
+      .run();
+    const mgrLogin = await loginRoute(
+      makeJsonReq('http://localhost/api/auth/login', 'POST', {
+        email: 'seyi@savannabistro.test',
+        password: 'Password123!',
+      })
+    );
+    expect(mgrLogin.status).toBe(200);
+    managerCookie = mgrLogin.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    expect(managerCookie).toBeTruthy();
 
     // Promoting an existing staff member to CEO must fail
     const promoteToCeo = await patchEmployeeRoute(
@@ -236,7 +252,7 @@ describe('Phase A: Single-Owner Governance, Canonical Seats, Lifecycle Triggers,
   it('counts business_owned riders without double counting, enforces quota across employees/riders, and frees archived seats', async () => {
     const db = await getDb();
 
-    // Seat 2: create an in-house delivery rider
+    // Seat 2: create an in-house delivery rider (operational Branch Manager)
     const r1Res = await createRiderRoute(
       makeJsonReq(
         'http://localhost/api/manager/delivery/riders',
@@ -248,7 +264,7 @@ describe('Phase A: Single-Owner Governance, Canonical Seats, Lifecycle Triggers,
           password: 'Password123!',
           vehicleType: 'motorcycle',
         },
-        ceoCookie
+        managerCookie
       )
     );
     expect(r1Res.status).toBe(201);
@@ -324,7 +340,7 @@ describe('Phase A: Single-Owner Governance, Canonical Seats, Lifecycle Triggers,
           email: 'extra.rider@savannabistro.test',
           password: 'Password123!',
         },
-        ceoCookie
+        managerCookie
       )
     );
     expect(extraRider.status).toBe(403);
@@ -398,7 +414,7 @@ describe('Phase A: Single-Owner Governance, Canonical Seats, Lifecycle Triggers,
         'http://localhost/api/manager/delivery/riders',
         'PATCH',
         { riderId, accountStatus: 'active' },
-        ceoCookie
+        managerCookie
       )
     );
     expect(reactivateRiderBlocked.status).toBe(403);
@@ -413,7 +429,7 @@ describe('Phase A: Single-Owner Governance, Canonical Seats, Lifecycle Triggers,
         'http://localhost/api/manager/delivery/riders',
         'PATCH',
         { riderId, accountStatus: 'active' },
-        ceoCookie
+        managerCookie
       )
     );
     expect(reactivateRiderOk.status).toBe(200);
@@ -456,7 +472,7 @@ describe('Phase A: Single-Owner Governance, Canonical Seats, Lifecycle Triggers,
         'http://localhost/api/manager/delivery/riders',
         'PATCH',
         { riderId, accountStatus: 'suspended' },
-        ceoCookie
+        managerCookie
       )
     );
     expect(suspendRes.status).toBe(200);

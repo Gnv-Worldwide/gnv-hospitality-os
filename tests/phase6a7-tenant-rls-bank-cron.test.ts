@@ -83,6 +83,7 @@ describe('Phase 6A.7: Tenant RLS Transactions, Bank Branch Validation & Cron Ref
           ownerEmail: 'ceo@heritagelagos.test',
           ownerPhone: '+2348061117701',
           ownerPassword: 'HeritagePassword6A7!',
+          ownerDateOfBirth: '1988-05-14',
           startMode: 'trial',
           requireEmailVerification: false,
         })
@@ -103,6 +104,7 @@ describe('Phase 6A.7: Tenant RLS Transactions, Bank Branch Validation & Cron Ref
           ownerEmail: 'ceo@pinnaclesteak.test',
           ownerPhone: '+2348061117702',
           ownerPassword: 'PinnaclePassword6A7!',
+          ownerDateOfBirth: '1988-05-14',
           startMode: 'trial',
           requireEmailVerification: false,
         })

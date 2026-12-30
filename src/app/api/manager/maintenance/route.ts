@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
+  assertNotCeoOperationalWrite,
   buildSqlBranchFilter,
   hasPermission,
   requireManagementSession,
@@ -120,7 +121,13 @@ export async function POST(req: NextRequest) {
     const session = requireManagementSession(rawSession);
     assertManagerMaintenanceAccess(session);
 
-    await withTenantTransaction(session.businessId, (tx) => assertSubscriptionAccess(tx, session.businessId));
+    await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(
+        session,
+        'create maintenance requests or upload maintenance attachments (use CEO Maintenance Governance to review requests)'
+      );
+    });
 
     const contentType = (req.headers.get('content-type') || '').toLowerCase();
     let payload: Record<string, unknown> = {};
@@ -332,7 +339,13 @@ export async function PATCH(req: NextRequest) {
     const session = requireManagementSession(rawSession);
     assertManagerMaintenanceAccess(session);
 
-    await withTenantTransaction(session.businessId, (tx) => assertSubscriptionAccess(tx, session.businessId));
+    await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(
+        session,
+        'execute maintenance work or submit operational updates (use CEO Maintenance Governance to approve/reject requests)'
+      );
+    });
 
     const contentType = (req.headers.get('content-type') || '').toLowerCase();
     let payload: Record<string, unknown> = {};

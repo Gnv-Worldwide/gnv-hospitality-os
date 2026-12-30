@@ -132,8 +132,13 @@ export async function GET(req: NextRequest) {
       const aggFilter = buildSqlBusinessScopeFilter('business_id', allowedBusinessIds);
       const aggWhere = aggFilter.clause ? `WHERE ${aggFilter.clause.replace(/^\s*AND\s+/, '')}` : '';
       const aggRows = (await exec
-        .prepare(`SELECT status, category FROM email_delivery_logs ${aggWhere}`)
-        .all(...aggFilter.args)) as Array<{ status: string; category: string }>;
+        .prepare(
+          `SELECT status, category, COUNT(*) AS cnt
+           FROM email_delivery_logs
+           ${aggWhere}
+           GROUP BY status, category`
+        )
+        .all(...aggFilter.args)) as Array<{ status: string; category: string; cnt: number }>;
 
       const bizScopeFilter = buildSqlBusinessScopeFilter('id', allowedBusinessIds);
       const bizWhere = bizScopeFilter.clause ? `WHERE ${bizScopeFilter.clause.replace(/^\s*AND\s+/, '')}` : '';
@@ -142,18 +147,21 @@ export async function GET(req: NextRequest) {
         .get(...bizScopeFilter.args)) as { cnt: number };
       const primaryContacts = directory.filter((d) => d.isPrimary);
 
+      const sumBy = (pred: (r: { status: string; category: string; cnt: number }) => boolean) =>
+        aggRows.reduce((acc, r) => (pred(r) ? acc + Number(r.cnt || 0) : acc), 0);
+
       const stats = {
         totalBusinesses: Number(bizCountRow?.cnt ?? 0),
         totalBusinessEmails: directory.length,
         verifiedEmailsCount: primaryContacts.filter((d) => d.emailVerified).length,
-        deliveredCount: aggRows.filter((r) => r.status === 'delivered').length,
-        acceptedCount: aggRows.filter((r) => r.status === 'accepted').length,
-        pendingCount: aggRows.filter((r) => r.status === 'queued').length,
-        failedCount: aggRows.filter((r) => r.status === 'failed').length,
-        bouncedCount: aggRows.filter((r) => r.status === 'bounced' || r.status === 'suppressed').length,
-        subscriptionRemindersSent: aggRows.filter(
+        deliveredCount: sumBy((r) => r.status === 'delivered'),
+        acceptedCount: sumBy((r) => r.status === 'accepted'),
+        pendingCount: sumBy((r) => r.status === 'queued'),
+        failedCount: sumBy((r) => r.status === 'failed'),
+        bouncedCount: sumBy((r) => r.status === 'bounced' || r.status === 'suppressed'),
+        subscriptionRemindersSent: sumBy(
           (r) => r.category === 'subscription' && ['accepted', 'delivered'].includes(r.status)
-        ).length,
+        ),
       };
 
       const [settings, providerStatus] = await Promise.all([

@@ -98,6 +98,7 @@ describe('HOSPITALITY OS — Production Blocker Resolution (Uploads, Real Paymen
         ownerName: 'Tunde Bello',
         ownerEmail: 'ceo@victorialagoon.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     const jA = await rA.json();
@@ -187,6 +188,7 @@ describe('HOSPITALITY OS — Production Blocker Resolution (Uploads, Real Paymen
         ownerName: 'Adaeze Nwosu',
         ownerEmail: 'ceo@ekocrest.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     const jB = await rB.json();

@@ -17,7 +17,8 @@ import {
   FileText,
   KeyRound,
   Layers,
-  Package,
+  PackageX,
+  RefreshCw,
   Settings,
   ShieldAlert,
   ShieldCheck,
@@ -25,8 +26,6 @@ import {
   Sparkles,
   Truck,
   Users,
-  UtensilsCrossed,
-  Wrench,
 } from 'lucide-react';
 import { PortalShell, NavItem } from '@/components/ui/PortalShell';
 import { BrandLoadingScreen } from '@/components/ui/BrandLoadingScreen';
@@ -47,21 +46,20 @@ const WorkforceManagementPanel = dynamic(() => import('@/components/workforce/Wo
 const OwnershipTransferPanel = dynamic(() => import('@/components/ceo/OwnershipTransferPanel').then((m) => m.OwnershipTransferPanel), { loading: () => <PanelSkeleton /> });
 const AuditLogsPanel = dynamic(() => import('@/components/ceo/AuditLogsPanel').then((m) => m.AuditLogsPanel), { loading: () => <PanelSkeleton /> });
 const BranchManagementPanel = dynamic(() => import('@/components/manager/BranchManagementPanel').then((m) => m.BranchManagementPanel), { loading: () => <PanelSkeleton /> });
-const InventoryManagerPanel = dynamic(() => import('@/components/manager/InventoryManagerPanel').then((m) => m.InventoryManagerPanel), { loading: () => <PanelSkeleton /> });
-const SmartMenuManagerPanel = dynamic(() => import('@/components/manager/SmartMenuManagerPanel').then((m) => m.SmartMenuManagerPanel), { loading: () => <PanelSkeleton /> });
 const LossPreventionPanel = dynamic(() => import('@/components/manager/LossPreventionPanel').then((m) => m.LossPreventionPanel), { loading: () => <PanelSkeleton /> });
 const ReportsPanel = dynamic(() => import('@/components/manager/ReportsAndSettingsPanel').then((m) => m.ReportsPanel), { loading: () => <PanelSkeleton /> });
 const SettingsPanel = dynamic(() => import('@/components/manager/ReportsAndSettingsPanel').then((m) => m.SettingsPanel), { loading: () => <PanelSkeleton /> });
 const PaymentSettingsPanel = dynamic(() => import('@/components/manager/PaymentSettingsPanel').then((m) => m.PaymentSettingsPanel), { loading: () => <PanelSkeleton /> });
-const ApprovalsManagerPanel = dynamic(() => import('@/components/manager/ApprovalsAndCashiersPanel').then((m) => m.ApprovalsManagerPanel), { loading: () => <PanelSkeleton /> });
 const CashiersAndStockAuditsPanel = dynamic(() => import('@/components/manager/ApprovalsAndCashiersPanel').then((m) => m.CashiersAndStockAuditsPanel), { loading: () => <PanelSkeleton /> });
 const SubscriptionManagementPanel = dynamic(() => import('@/components/manager/SubscriptionManagementPanel').then((m) => m.SubscriptionManagementPanel), { loading: () => <PanelSkeleton /> });
 const EnterpriseVerificationPanel = dynamic(() => import('@/components/platform/EnterpriseVerificationPanel').then((m) => m.EnterpriseVerificationPanel), { loading: () => <PanelSkeleton /> });
 const BusinessEmailPreferencesPanel = dynamic(() => import('@/components/manager/BusinessEmailPreferencesPanel').then((m) => m.BusinessEmailPreferencesPanel), { loading: () => <PanelSkeleton /> });
 const DeviceSessionsPanel = dynamic(() => import('@/components/ui/DeviceSessionsPanel').then((m) => m.DeviceSessionsPanel), { loading: () => <PanelSkeleton /> });
 const DeliveryControlCentrePanel = dynamic(() => import('@/components/manager/DeliveryControlCentrePanel').then((m) => m.DeliveryControlCentrePanel), { loading: () => <PanelSkeleton /> });
-const EnterpriseOperationsPanel = dynamic(() => import('@/components/manager/EnterpriseOperationsPanel').then((m) => m.EnterpriseOperationsPanel), { loading: () => <PanelSkeleton /> });
-const CeoMaintenancePanel = dynamic(() => import('@/components/maintenance/CeoMaintenancePanel').then((m) => m.CeoMaintenancePanel), { loading: () => <PanelSkeleton /> });
+const CeoApprovalCentrePanel = dynamic(() => import('@/components/ceo/CeoApprovalCentrePanel').then((m) => m.CeoApprovalCentrePanel), { loading: () => <PanelSkeleton /> });
+const DamagedGoodsApprovalPanel = dynamic(() => import('@/components/ceo/DamagedGoodsApprovalPanel').then((m) => m.DamagedGoodsApprovalPanel), { loading: () => <PanelSkeleton /> });
+const CeoProfileCard = dynamic(() => import('@/components/ceo/CeoProfileCard').then((m) => m.CeoProfileCard), { loading: () => <PanelSkeleton /> });
+import type { DamagedGoodsReportRow, DamagedGoodsSummary } from '@/components/ceo/DamagedGoodsApprovalPanel';
 
 function CeoPortalContent() {
   const router = useRouter();
@@ -70,19 +68,19 @@ function CeoPortalContent() {
   const [activeTab, setActiveTab] = useState(initialTab);
   const [branchFilter, setBranchFilter] = useState('');
   const [ceoData, setCeoData] = useState<Record<string, unknown> | null>(null);
-  const [overviewData, setOverviewData] = useState<Record<string, unknown> | null>(null);
-  const [employees, setEmployees] = useState<WorkforceEmployeeRow[]>([]);
-  const [expenses, setExpenses] = useState<Array<Record<string, unknown>>>([]);
   const [sessionUserId, setSessionUserId] = useState<string | null>(null);
   const [sessionUserName, setSessionUserName] = useState('Business Owner / CEO');
   const [sessionPermissions, setSessionPermissions] = useState<string[]>([]);
   const [sessionPolicy, setSessionPolicy] = useState<ClientSessionPolicy | null>(null);
   const [msg, setMsg] = useState('');
   const [msgTone, setMsgTone] = useState<'ok' | 'err'>('ok');
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [accessError, setAccessError] = useState('');
   const [deptForm, setDeptForm] = useState({ branchId: '', name: '', type: 'custom', description: '' });
-  const [expForm, setExpForm] = useState({ branchId: '', category: 'Utilities', description: '', amount: '', paymentMethod: 'cash' });
   const seededRef = useRef(false);
+  const inFlightRef = useRef(false);
+  const retryCountRef = useRef(0);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const showMsg = (text: string, isErr = false) => {
     setMsg(text);
@@ -95,6 +93,10 @@ function CeoPortalContent() {
   }, [searchParams]);
 
   const loadAll = useCallback(async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
     try {
       const authCheck = await checkClientAuthMe();
       if (authCheck.status === 'unauthenticated') {
@@ -102,7 +104,9 @@ function CeoPortalContent() {
         router.push('/login?next=/ceo');
         return;
       }
-      if (authCheck.status === 'transient_error') return;
+      if (authCheck.status === 'transient_error') {
+        throw new Error('Temporary session validation issue');
+      }
 
       if (authCheck.user.mustChangePassword) {
         router.replace('/change-password');
@@ -121,14 +125,12 @@ function CeoPortalContent() {
       if (authCheck.sessionPolicy) setSessionPolicy(authCheck.sessionPolicy);
 
       const qs = branchFilter ? `?branchId=${encodeURIComponent(branchFilter)}` : '';
-      const [ceoRes, ovRes, empRes, expRes] = await Promise.all([
-        fetch('/api/ceo/overview'),
-        fetch(`/api/manager/overview${qs}`),
-        fetch('/api/manager/employees'),
-        fetch(`/api/manager/expenses${qs}`),
-      ]);
+      const ceoRes = await fetch(`/api/ceo/overview${qs}`, {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
 
-      if (ceoRes.status === 401 || ovRes.status === 401) {
+      if (ceoRes.status === 401) {
         const verified = await confirmSessionStillAuthenticated();
         if (verified === 'invalid') {
           await clearSensitiveOfflineCache();
@@ -140,37 +142,62 @@ function CeoPortalContent() {
         setAccessError('CEO Portal access is strictly restricted to the verified Business Owner account.');
         return;
       }
+      if (!ceoRes.ok) {
+        throw new Error(`Overview HTTP ${ceoRes.status}`);
+      }
 
-      if (ceoRes.ok) setCeoData(await ceoRes.json());
-      if (ovRes.ok) setOverviewData(await ovRes.json());
-      if (empRes.ok) {
-        const ej = await empRes.json();
-        setEmployees((ej.employees || []) as WorkforceEmployeeRow[]);
-      }
-      if (expRes.ok) {
-        const ex = await expRes.json();
-        setExpenses(ex.expenses || []);
-      }
+      const payload = await ceoRes.json();
+      setCeoData(payload);
+      setRefreshError(null);
+      retryCountRef.current = 0;
     } catch {
-      showMsg('Could not refresh CEO dashboard. Retrying...', true);
+      retryCountRef.current += 1;
+      if (retryCountRef.current <= 3) {
+        const delayMs = 2000 * 2 ** (retryCountRef.current - 1);
+        setRefreshError(`Dashboard sync delayed — retrying in ${Math.round(delayMs / 1000)}s (last data preserved).`);
+        if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = setTimeout(() => {
+          loadAll();
+        }, delayMs);
+      } else {
+        setRefreshError('Live refresh paused after 3 transient attempts. Click Retry Now to refresh.');
+      }
+    } finally {
+      clearTimeout(timeoutId);
+      inFlightRef.current = false;
     }
   }, [branchFilter, router]);
 
   useEffect(() => {
     loadAll();
-    const t = setInterval(loadAll, 20000);
-    return () => clearInterval(t);
+    const intervalId = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        loadAll();
+      }
+    }, 60_000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        loadAll();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+    };
   }, [loadAll]);
 
+  const ceoBusinessId = String((ceoData?.business as { id?: string } | undefined)?.id || '');
+
   useEffect(() => {
-    const biz = ceoData?.business as { id?: string } | undefined;
-    if (!biz?.id) return;
+    if (!ceoBusinessId) return;
     return subscribeRealtimeChannels({
       onEvent: () => {
         loadAll();
       },
     });
-  }, [ceoData, loadAll]);
+  }, [ceoBusinessId, loadAll]);
 
   useEffect(() => {
     if (!ceoData || seededRef.current) return;
@@ -179,7 +206,6 @@ function CeoPortalContent() {
     if (first) {
       seededRef.current = true;
       setDeptForm((d) => ({ ...d, branchId: first }));
-      setExpForm((ex) => ({ ...ex, branchId: first }));
     }
   }, [ceoData]);
 
@@ -195,7 +221,7 @@ function CeoPortalContent() {
     );
   }
 
-  if (!ceoData || !overviewData) {
+  if (!ceoData) {
     return <BrandLoadingScreen label="Loading CEO Owner Command Portal..." sublabel="Verified Business Ownership" />;
   }
 
@@ -206,6 +232,15 @@ function CeoPortalContent() {
     usage?: Record<string, unknown>;
     licence?: Record<string, unknown>;
   };
+  const employees = (ceoData.employees || []) as WorkforceEmployeeRow[];
+  const expenses = (ceoData.expenses || []) as Array<Record<string, unknown>>;
+  const damagedGoods = ceoData.damagedGoods as
+    | { reports: DamagedGoodsReportRow[]; summary: DamagedGoodsSummary }
+    | undefined;
+  const pendingLeaveRequests = (ceoData.pendingLeaveRequests || []) as Array<Record<string, unknown>>;
+  const pendingPurchaseRequests = (ceoData.pendingPurchaseRequests || []) as Array<Record<string, unknown>>;
+  const draftPayrollRuns = (ceoData.draftPayrollRuns || []) as Array<Record<string, unknown>>;
+  const pendingExpenses = expenses.filter((e) => String(e.status || '') === 'pending_approval');
   const branches = (ceoData.branches || []) as Array<{
     id: string;
     name: string;
@@ -225,7 +260,7 @@ function CeoPortalContent() {
     branch_name: string;
     is_active: number;
   }>;
-  const metrics = (overviewData.metrics || ceoData.metrics) as {
+  const metrics = ceoData.metrics as {
     totalRevenue: number;
     dailySales: number;
     weeklySales: number;
@@ -266,13 +301,23 @@ function CeoPortalContent() {
     paymentReconciliation: Array<{ method: string; total: number }>;
   };
 
-  const openAlerts = (overviewData.openAlerts || []) as Array<Record<string, unknown>>;
-  const lowStock = (overviewData.lowStockProducts || []) as Array<Record<string, unknown>>;
-  const recentOrders = (overviewData.recentOrders || []) as Array<Record<string, unknown>>;
-  const recentBookings = (overviewData.recentBookings || []) as Array<Record<string, unknown>>;
+  const openAlerts = (ceoData.openAlerts || ceoData.alerts || []) as Array<Record<string, unknown>>;
+  const recentOrders = (ceoData.recentOrders || []) as Array<Record<string, unknown>>;
+  const recentBookings = (ceoData.recentBookings || []) as Array<Record<string, unknown>>;
   const pendingApprovalsCount = Number(ceoData.pendingApprovalsCount || 0);
   const pendingMaintenanceCount = Number(ceoData.pendingMaintenanceCount || 0);
   const criticalMaintenanceCount = Number(ceoData.criticalMaintenanceCount || 0);
+  const pendingDamagedGoodsCount = Number(
+    ceoData.pendingDamagedGoodsCount ?? damagedGoods?.summary?.totalPending ?? 0
+  );
+  const totalApprovalCenterBadge =
+    pendingApprovalsCount +
+    pendingMaintenanceCount +
+    pendingDamagedGoodsCount +
+    pendingExpenses.length +
+    pendingPurchaseRequests.length +
+    pendingLeaveRequests.length +
+    draftPayrollRuns.length;
   const currency = String(business?.currency || 'NGN');
 
   const kitchenSales = metrics.salesByDepartment.filter((d) => d.departmentType === 'kitchen').reduce((a, b) => a + b.total, 0);
@@ -282,22 +327,19 @@ function CeoPortalContent() {
 
   const navItems: NavItem[] = [
     { id: 'overview', label: 'CEO Overview', icon: <BarChart3 className="w-4 h-4" /> },
+    { id: 'approvals', label: 'Approval Centre', icon: <ShieldCheck className="w-4 h-4" />, badge: totalApprovalCenterBadge },
+    { id: 'damaged-goods', label: 'Damaged & Expired', icon: <PackageX className="w-4 h-4" />, badge: pendingDamagedGoodsCount },
     { id: 'workforce', label: 'Workforce & Seats', icon: <Users className="w-4 h-4" /> },
     { id: 'branches', label: 'Branches', icon: <Building2 className="w-4 h-4" /> },
-    { id: 'departments', label: 'Departments', icon: <Layers className="w-4 h-4" /> },
+    { id: 'departments', label: 'Dept Monitoring', icon: <Layers className="w-4 h-4" /> },
     { id: 'audit-logs', label: 'Audit History', icon: <FileText className="w-4 h-4" /> },
     { id: 'ownership', label: 'Ownership Transfer', icon: <KeyRound className="w-4 h-4" /> },
-    { id: 'approvals', label: 'CEO Approvals', icon: <ShieldCheck className="w-4 h-4" />, badge: pendingApprovalsCount },
-    { id: 'maintenance', label: 'Maintenance Approval', icon: <Wrench className="w-4 h-4" />, badge: pendingMaintenanceCount },
-    { id: 'enterprise-ops', label: 'HR, Procurement & Hotel', icon: <Briefcase className="w-4 h-4" /> },
-    { id: 'smart-menu', label: 'Smart Menu & Planner', icon: <UtensilsCrossed className="w-4 h-4" /> },
-    { id: 'inventory', label: 'Inventory & QR', icon: <Package className="w-4 h-4" />, badge: lowStock.length },
-    { id: 'sales', label: 'Sales & Orders', icon: <ShoppingBag className="w-4 h-4" /> },
-    { id: 'deliveries', label: 'Deliveries & Riders', icon: <Truck className="w-4 h-4" /> },
-    { id: 'bookings', label: 'Bookings', icon: <BedDouble className="w-4 h-4" /> },
+    { id: 'sales', label: 'Sales Monitor', icon: <ShoppingBag className="w-4 h-4" /> },
+    { id: 'deliveries', label: 'Deliveries Monitor', icon: <Truck className="w-4 h-4" /> },
+    { id: 'bookings', label: 'Bookings Monitor', icon: <BedDouble className="w-4 h-4" /> },
     { id: 'cashiers', label: 'Cashiers & Audits', icon: <ClipboardCheck className="w-4 h-4" /> },
     { id: 'accounting', label: 'Expenses & P&L', icon: <Calculator className="w-4 h-4" /> },
-    { id: 'reports', label: 'Reports', icon: <FileBarChart className="w-4 h-4" /> },
+    { id: 'reports', label: 'Executive Reports', icon: <FileBarChart className="w-4 h-4" /> },
     { id: 'loss-prevention', label: 'Loss Prevention', icon: <ShieldAlert className="w-4 h-4" />, badge: openAlerts.length },
     { id: 'payment-settings', label: 'Payment Ownership', icon: <CreditCard className="w-4 h-4" /> },
     { id: 'subscription', label: 'Subscription & Seats', icon: <Award className="w-4 h-4" /> },
@@ -344,6 +386,21 @@ function CeoPortalContent() {
             </div>
           )}
 
+        {Boolean(ceoData.ownerProfileNeedsDob) && (
+          <div className="rounded-2xl border border-sky-500/40 bg-sky-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-sky-200">
+            <div>
+              <strong>Complete Your CEO Profile:</strong> Add your Date of Birth in Business Settings so GNV Worldwide &amp; Hospitality OS can send your annual birthday wishes at 7:00 AM Africa/Lagos.
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('settings')}
+              className="px-3 py-1.5 rounded-lg bg-sky-500 text-slate-950 font-semibold"
+            >
+              Complete CEO Profile
+            </button>
+          </div>
+        )}
+
         {criticalMaintenanceCount > 0 && (
           <div className="rounded-2xl border border-rose-500/50 bg-rose-500/15 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-200">
             <div>
@@ -381,16 +438,29 @@ function CeoPortalContent() {
           </div>
           <div className="flex flex-wrap gap-2 text-xs">
             <a href="/accountant" className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-              Accountant Portal →
-            </a>
-            <a href="/staff" className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-              Staff Operations →
+              Accountant Monitor →
             </a>
             <a href="/support" className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
               Support Desk →
             </a>
           </div>
         </div>
+
+        {refreshError && (
+          <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+            <span>{refreshError}</span>
+            <button
+              type="button"
+              onClick={() => {
+                retryCountRef.current = 0;
+                loadAll();
+              }}
+              className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-amber-500 text-slate-950 font-semibold"
+            >
+              <RefreshCw className="w-3.5 h-3.5" /> Retry Now
+            </button>
+          </div>
+        )}
 
         {activeTab === 'overview' && (
           <div className="space-y-6">
@@ -507,6 +577,34 @@ function CeoPortalContent() {
                 accentClass="bg-sky-500"
               />
             </div>
+
+            <div className="rounded-2xl border border-amber-500/30 bg-[var(--bg-surface)] p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold flex items-center gap-2">
+                    <PackageX className="w-4 h-4 text-amber-400" />
+                    DAMAGED &amp; EXPIRED GOODS REPORTS ({pendingDamagedGoodsCount} Pending Review)
+                  </h3>
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    Stock deductions stay paused until verified and approved in the CEO Approval Centre.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('damaged-goods')}
+                  className="px-3 py-1.5 rounded-xl bg-amber-500 text-slate-950 text-xs font-semibold"
+                >
+                  Open Damage Reports
+                </button>
+              </div>
+              <DamagedGoodsApprovalPanel
+                reports={(damagedGoods?.reports || []).slice(0, 8)}
+                summary={damagedGoods?.summary}
+                currency={currency}
+                onChanged={loadAll}
+                onNotify={showMsg}
+              />
+            </div>
           </div>
         )}
 
@@ -610,70 +708,27 @@ function CeoPortalContent() {
         )}
 
         {activeTab === 'departments' && (
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 text-xs">
-            <div className="lg:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-4">
-              {departments.map((d) => (
-                <div key={d.id} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex items-start justify-between">
-                  <div>
-                    <div className="font-bold text-sm">{d.name}</div>
-                    <div className="text-[var(--text-secondary)] capitalize mt-0.5">{d.type} • {d.branch_name}</div>
+          <div className="space-y-6 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              {departments.map((d) => {
+                const rev = metrics.salesByDepartment.find((s) => s.departmentId === d.id)?.total || 0;
+                const staffCount = Number((d as { staff_count?: number }).staff_count || 0);
+                return (
+                  <div key={d.id} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex items-start justify-between gap-2">
+                    <div>
+                      <div className="font-bold text-sm">{d.name}</div>
+                      <div className="text-[var(--text-secondary)] capitalize mt-0.5">{d.type} • {d.branch_name}</div>
+                      <div className="text-[11px] text-sky-300 mt-2">
+                        Staff: <strong>{staffCount}</strong> • Revenue: <strong>{formatMoney(rev, currency)}</strong>
+                      </div>
+                    </div>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${d.is_active ? 'bg-emerald-500/15 text-emerald-400' : 'bg-rose-500/15 text-rose-400'}`}>
+                      {d.is_active ? 'Active' : 'Disabled'}
+                    </span>
                   </div>
-                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${d.is_active ? 'bg-emerald-500/15 text-emerald-400' : 'bg-rose-500/15 text-rose-400'}`}>
-                    {d.is_active ? 'Active' : 'Disabled'}
-                  </span>
-                </div>
-              ))}
+                );
+              })}
             </div>
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                const res = await fetch('/api/manager/departments', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify(deptForm),
-                });
-                const j = await res.json();
-                showMsg(res.ok ? `Department ${deptForm.name} created.` : j.error || 'Failed to create department.', !res.ok);
-                if (res.ok) {
-                  setDeptForm((f) => ({ ...f, name: '', description: '' }));
-                  loadAll();
-                }
-              }}
-              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 h-fit"
-            >
-              <h3 className="text-sm font-semibold">Create Department</h3>
-              <select
-                value={deptForm.branchId}
-                onChange={(e) => setDeptForm((f) => ({ ...f, branchId: e.target.value }))}
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-              >
-                {nonArchivedBranches.map((b) => (
-                  <option key={b.id} value={b.id}>{b.name}</option>
-                ))}
-              </select>
-              <input
-                required
-                placeholder="Department Name"
-                value={deptForm.name}
-                onChange={(e) => setDeptForm((f) => ({ ...f, name: e.target.value }))}
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-              />
-              <select
-                value={deptForm.type}
-                onChange={(e) => setDeptForm((f) => ({ ...f, type: e.target.value }))}
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-              >
-                <option value="kitchen">Kitchen</option>
-                <option value="bar">Bar</option>
-                <option value="reception">Hotel Reception</option>
-                <option value="laundry">Laundry</option>
-                <option value="security">Security</option>
-                <option value="custom">Custom</option>
-              </select>
-              <button type="submit" className="w-full rounded-xl bg-sky-600 text-white py-2 font-semibold">
-                Save Department
-              </button>
-            </form>
           </div>
         )}
 
@@ -693,24 +748,26 @@ function CeoPortalContent() {
             onCompleted={loadAll}
           />
         )}
-        {activeTab === 'approvals' && <ApprovalsManagerPanel currency={currency} branchId={branchFilter} onChanged={loadAll} />}
-        {activeTab === 'maintenance' && <CeoMaintenancePanel currency={currency} branchId={branchFilter} onChanged={loadAll} />}
-        {activeTab === 'enterprise-ops' && <EnterpriseOperationsPanel currency={currency} branches={branches} />}
-        {activeTab === 'smart-menu' && (
-          <SmartMenuManagerPanel currency={currency} branchId={branchFilter} branches={branches} departments={departments} onChanged={loadAll} />
-        )}
-        {activeTab === 'inventory' && (
-          <InventoryManagerPanel
+        {(activeTab === 'approvals' || activeTab === 'maintenance') && (
+          <CeoApprovalCentrePanel
             currency={currency}
             branchId={branchFilter}
-            branches={branches}
-            departments={departments}
-            employees={employees.map((e) => ({
-              user_id: String(e.user_id),
-              full_name: String(e.full_name),
-              role: String(e.role),
-            }))}
+            pendingExpenses={pendingExpenses}
+            pendingPurchaseRequests={pendingPurchaseRequests}
+            pendingLeaveRequests={pendingLeaveRequests}
+            draftPayrollRuns={draftPayrollRuns}
+            damagedGoods={damagedGoods}
             onChanged={loadAll}
+            onNotify={showMsg}
+          />
+        )}
+        {activeTab === 'damaged-goods' && (
+          <DamagedGoodsApprovalPanel
+            reports={damagedGoods?.reports || []}
+            summary={damagedGoods?.summary}
+            currency={currency}
+            onChanged={loadAll}
+            onNotify={showMsg}
           />
         )}
         {activeTab === 'sales' && (
@@ -774,56 +831,37 @@ function CeoPortalContent() {
         )}
         {activeTab === 'cashiers' && <CashiersAndStockAuditsPanel currency={currency} branchId={branchFilter} />}
         {activeTab === 'accounting' && (
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 text-xs">
-            <div className="lg:col-span-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
-              <h3 className="text-sm font-semibold mb-3">Operating Expenses ({expenses.length})</h3>
-              <div className="space-y-2 max-h-72 overflow-y-auto">
-                {expenses.map((ex) => (
-                  <div key={String(ex.id)} className="flex items-center justify-between border border-[var(--border-subtle)] rounded-xl px-3 py-2">
-                    <span>{String(ex.category)}: {String(ex.description)}</span>
-                    <span className="font-bold text-amber-300">{formatMoney(Number(ex.amount || 0), currency)}</span>
-                  </div>
-                ))}
+          <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 text-xs space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold">Operating Expenses Ledger ({expenses.length})</h3>
+                <p className="text-[11px] text-[var(--text-secondary)]">
+                  Expenses are submitted by authorized managers/accountants. Pending approvals are reviewed in CEO Approval Centre.
+                </p>
               </div>
+              {pendingExpenses.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('approvals')}
+                  className="px-3 py-1.5 rounded-xl bg-amber-500 text-slate-950 font-semibold"
+                >
+                  Review {pendingExpenses.length} Pending Approval(s)
+                </button>
+              )}
             </div>
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                const res = await fetch('/api/manager/expenses', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ ...expForm, amount: Number(expForm.amount || 0) }),
-                });
-                const j = await res.json();
-                showMsg(res.ok ? 'Expense recorded.' : j.error || 'Failed to record expense.', !res.ok);
-                if (res.ok) {
-                  setExpForm((f) => ({ ...f, description: '', amount: '' }));
-                  loadAll();
-                }
-              }}
-              className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 h-fit"
-            >
-              <h3 className="text-sm font-semibold">Record Operating Expense</h3>
-              <input
-                required
-                placeholder="Description"
-                value={expForm.description}
-                onChange={(e) => setExpForm((f) => ({ ...f, description: e.target.value }))}
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-              />
-              <input
-                required
-                type="number"
-                min="1"
-                placeholder="Amount"
-                value={expForm.amount}
-                onChange={(e) => setExpForm((f) => ({ ...f, amount: e.target.value }))}
-                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-              />
-              <button type="submit" className="w-full rounded-xl bg-amber-600 text-white py-2 font-semibold">
-                Record Expense
-              </button>
-            </form>
+            <div className="space-y-2 max-h-96 overflow-y-auto">
+              {expenses.map((ex) => (
+                <div key={String(ex.id)} className="flex flex-wrap items-center justify-between gap-2 border border-[var(--border-subtle)] rounded-xl px-3 py-2">
+                  <div>
+                    <div className="font-semibold">{String(ex.category)}: {String(ex.description)}</div>
+                    <div className="text-[11px] text-[var(--text-secondary)]">
+                      {String(ex.branch_name || '')} • {String(ex.expense_date || '')} • Status: {String(ex.status || 'approved')}
+                    </div>
+                  </div>
+                  <span className="font-bold text-amber-300">{formatMoney(Number(ex.amount || 0), currency)}</span>
+                </div>
+              ))}
+            </div>
           </div>
         )}
         {activeTab === 'reports' && <ReportsPanel currency={currency} branches={branches} departments={departments} />}
@@ -840,6 +878,7 @@ function CeoPortalContent() {
         )}
         {activeTab === 'settings' && (
           <div className="space-y-6">
+            <CeoProfileCard onSaved={loadAll} />
             <SettingsPanel onSaved={loadAll} />
             <BusinessEmailPreferencesPanel />
             <div className="max-w-3xl">

@@ -96,6 +96,160 @@ function buildBranchClause(
   };
 }
 
+async function fetchBranchBreakdown(
+  db: DbClient,
+  businessId: string,
+  plainFilter: { clause: string; args: unknown[] },
+  bFilter: { clause: string; args: unknown[] }
+) {
+  const baseArgs = [businessId, ...plainFilter.args];
+  const [branchRows, revRows, expRows, invRows, roomRows, alertRows] = await Promise.all([
+    db
+      .prepare(
+        `SELECT b.id AS "branchId", b.name AS "branchName", b.city AS city
+         FROM branches b
+         WHERE b.business_id = ? AND COALESCE(b.status, 'active') != 'archived' ${bFilter.clause}
+         ORDER BY b.is_primary DESC, b.name ASC`
+      )
+      .all(businessId, ...bFilter.args) as Promise<Array<{ branchId: string; branchName: string; city: string }>>,
+    db
+      .prepare(
+        `SELECT branch_id, COALESCE(SUM(CASE WHEN payment_type IN ('payment', 'deposit') THEN amount ELSE -ABS(amount) END), 0) AS val
+         FROM payments WHERE business_id = ? AND status = 'completed' ${plainFilter.clause} GROUP BY branch_id`
+      )
+      .all(...baseArgs) as Promise<Array<{ branch_id: string; val: number }>>,
+    db
+      .prepare(
+        `SELECT branch_id, COALESCE(SUM(amount), 0) AS val
+         FROM expenses WHERE business_id = ? ${plainFilter.clause} GROUP BY branch_id`
+      )
+      .all(...baseArgs) as Promise<Array<{ branch_id: string; val: number }>>,
+    db
+      .prepare(
+        `SELECT branch_id, COALESCE(SUM(current_qty * purchase_price), 0) AS val
+         FROM products WHERE business_id = ? AND is_active = 1 ${plainFilter.clause} GROUP BY branch_id`
+      )
+      .all(...baseArgs) as Promise<Array<{ branch_id: string; val: number }>>,
+    db
+      .prepare(
+        `SELECT branch_id, COUNT(*) AS val
+         FROM rooms WHERE business_id = ? AND is_active = 1 ${plainFilter.clause} GROUP BY branch_id`
+      )
+      .all(...baseArgs) as Promise<Array<{ branch_id: string; val: number }>>,
+    db
+      .prepare(
+        `SELECT branch_id, COUNT(*) AS val
+         FROM loss_prevention_alerts WHERE business_id = ? AND investigation_status IN ('open', 'investigating') ${plainFilter.clause} GROUP BY branch_id`
+      )
+      .all(...baseArgs) as Promise<Array<{ branch_id: string; val: number }>>,
+  ]);
+
+  const toMap = (rows: Array<{ branch_id: string; val: number }>) =>
+    new Map(rows.map((r) => [String(r.branch_id), Number(r.val || 0)]));
+  const revMap = toMap(revRows);
+  const expMap = toMap(expRows);
+  const invMap = toMap(invRows);
+  const roomMap = toMap(roomRows);
+  const alertMap = toMap(alertRows);
+
+  return branchRows.map((b) => ({
+    branchId: b.branchId,
+    branchName: b.branchName,
+    city: b.city,
+    revenue: revMap.get(b.branchId) || 0,
+    expenses: expMap.get(b.branchId) || 0,
+    inventoryValue: invMap.get(b.branchId) || 0,
+    roomsCount: roomMap.get(b.branchId) || 0,
+    openAlertsCount: alertMap.get(b.branchId) || 0,
+  }));
+}
+
+async function fetchEmployeeSalesBreakdown(
+  db: DbClient,
+  businessId: string,
+  plainFilter: { clause: string; args: unknown[] },
+  eFilter: { clause: string; args: unknown[] }
+) {
+  const baseArgs = [businessId, ...plainFilter.args];
+  const [empRows, payRows, orderRows, deptOrderRows, lpaRows] = await Promise.all([
+    db
+      .prepare(
+        `SELECT u.id AS "userId", u.full_name AS "fullName", e.role AS role,
+                COALESCE(d.name, 'Management') AS "departmentName",
+                br.name AS "branchName"
+         FROM employees e
+         JOIN users u ON u.id = e.user_id
+         JOIN branches br ON br.id = e.branch_id
+         LEFT JOIN departments d ON d.id = e.department_id
+         WHERE e.business_id = ? ${eFilter.clause}`
+      )
+      .all(businessId, ...eFilter.args) as Promise<
+      Array<{ userId: string; fullName: string; role: string; departmentName: string; branchName: string }>
+    >,
+    db
+      .prepare(
+        `SELECT recorded_by_user_id AS uid,
+                COALESCE(SUM(CASE WHEN payment_type IN ('payment', 'deposit') AND status = 'completed' THEN amount ELSE 0 END), 0) AS total,
+                SUM(CASE WHEN payment_type IN ('payment', 'deposit') AND status = 'completed' THEN 1 ELSE 0 END) AS tx_count,
+                SUM(CASE WHEN payment_type IN ('refund', 'reversal') THEN 1 ELSE 0 END) AS refunds_count,
+                COALESCE(SUM(CASE WHEN payment_type IN ('refund', 'reversal') THEN ABS(amount) ELSE 0 END), 0) AS refunds_total
+         FROM payments
+         WHERE business_id = ? AND recorded_by_user_id IS NOT NULL ${plainFilter.clause}
+         GROUP BY recorded_by_user_id`
+      )
+      .all(...baseArgs) as Promise<
+      Array<{ uid: string; total: number; tx_count: number; refunds_count: number; refunds_total: number }>
+    >,
+    db
+      .prepare(
+        `SELECT created_by_user_id AS uid, COUNT(*) AS cnt
+         FROM orders WHERE business_id = ? AND created_by_user_id IS NOT NULL ${plainFilter.clause}
+         GROUP BY created_by_user_id`
+      )
+      .all(...baseArgs) as Promise<Array<{ uid: string; cnt: number }>>,
+    db
+      .prepare(
+        `SELECT handled_by_user_id AS uid, COUNT(*) AS cnt
+         FROM department_orders WHERE business_id = ? AND handled_by_user_id IS NOT NULL ${plainFilter.clause}
+         GROUP BY handled_by_user_id`
+      )
+      .all(...baseArgs) as Promise<Array<{ uid: string; cnt: number }>>,
+    db
+      .prepare(
+        `SELECT employee_user_id AS uid, COUNT(*) AS cnt, COALESCE(SUM(ABS(difference)), 0) AS val
+         FROM loss_prevention_alerts WHERE business_id = ? AND employee_user_id IS NOT NULL ${plainFilter.clause}
+         GROUP BY employee_user_id`
+      )
+      .all(...baseArgs) as Promise<Array<{ uid: string; cnt: number; val: number }>>,
+  ]);
+
+  const payMap = new Map(payRows.map((r) => [String(r.uid), r]));
+  const ordMap = new Map(orderRows.map((r) => [String(r.uid), Number(r.cnt || 0)]));
+  const dqMap = new Map(deptOrderRows.map((r) => [String(r.uid), Number(r.cnt || 0)]));
+  const lpaMap = new Map(lpaRows.map((r) => [String(r.uid), r]));
+
+  return empRows
+    .map((emp) => {
+      const p = payMap.get(emp.userId);
+      const l = lpaMap.get(emp.userId);
+      return {
+        userId: emp.userId,
+        fullName: emp.fullName,
+        role: emp.role,
+        departmentName: emp.departmentName,
+        branchName: emp.branchName,
+        total: Number(p?.total || 0),
+        txCount: Number(p?.tx_count || 0),
+        ordersProcessed: (ordMap.get(emp.userId) || 0) + (dqMap.get(emp.userId) || 0),
+        refundsCount: Number(p?.refunds_count || 0),
+        refundsTotal: Number(p?.refunds_total || 0),
+        discrepanciesCount: Number(l?.cnt || 0),
+        discrepanciesValue: Number(l?.val || 0),
+      };
+    })
+    .sort((a, b) => b.total - a.total || b.ordersProcessed - a.ordersProcessed);
+}
+
 export async function computeExecutiveMetrics(
   db: DbClient,
   businessId: string,
@@ -105,14 +259,16 @@ export async function computeExecutiveMetrics(
   const oFilter = buildBranchClause('o.branch_id', branchScope);
   const dFilter = buildBranchClause('d.branch_id', branchScope);
   const bFilter = buildBranchClause('b.id', branchScope);
-  const pFilter = buildBranchClause('p.branch_id', branchScope);
-  const dqFilter = buildBranchClause('dq.branch_id', branchScope);
-  const lpaFilter = buildBranchClause('lpa.branch_id', branchScope);
   const eFilter = buildBranchClause('e.branch_id', branchScope);
   const baseArgs = [businessId, ...plainFilter.args];
   const now = new Date();
   const quarterMonth = Math.floor(now.getUTCMonth() / 3) * 3;
   const quarterStartIso = new Date(Date.UTC(now.getUTCFullYear(), quarterMonth, 1)).toISOString();
+  const todayStartIso = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
+  const weekStartIso = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const monthStartIso = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+  const prevMonthStartIso = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1)).toISOString();
+  const yearStartIso = new Date(Date.UTC(now.getUTCFullYear(), 0, 1)).toISOString();
 
   // Run all independent executive aggregations concurrently across the connection pool
   const [
@@ -142,17 +298,25 @@ export async function computeExecutiveMetrics(
            COALESCE(SUM(CASE WHEN payment_type IN ('payment', 'deposit') AND payment_method = 'pos_card' THEN amount ELSE 0 END), 0) AS card_sales,
            COALESCE(SUM(CASE WHEN payment_type IN ('payment', 'deposit') AND payment_method IN ('bank_transfer', 'virtual_account') THEN amount ELSE 0 END), 0) AS transfer_sales,
            COALESCE(SUM(CASE WHEN payment_type IN ('payment', 'deposit') AND payment_method IN ('paystack', 'online') THEN amount ELSE 0 END), 0) AS online_sales,
-           COALESCE(SUM(CASE WHEN date(created_at) = date('now') THEN (CASE WHEN payment_type IN ('payment', 'deposit') THEN amount ELSE -ABS(amount) END) ELSE 0 END), 0) AS daily_rev,
-           COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-7 days') THEN (CASE WHEN payment_type IN ('payment', 'deposit') THEN amount ELSE -ABS(amount) END) ELSE 0 END), 0) AS weekly_rev,
-           COALESCE(SUM(CASE WHEN strftime('%Y-%m', created_at) = strftime('%Y-%m', 'now') THEN (CASE WHEN payment_type IN ('payment', 'deposit') THEN amount ELSE -ABS(amount) END) ELSE 0 END), 0) AS monthly_rev,
-           COALESCE(SUM(CASE WHEN strftime('%Y-%m', created_at) = strftime('%Y-%m', 'now', '-1 month') THEN (CASE WHEN payment_type IN ('payment', 'deposit') THEN amount ELSE -ABS(amount) END) ELSE 0 END), 0) AS prev_month_rev,
-           COALESCE(SUM(CASE WHEN strftime('%Y', created_at) = strftime('%Y', 'now') THEN (CASE WHEN payment_type IN ('payment', 'deposit') THEN amount ELSE -ABS(amount) END) ELSE 0 END), 0) AS annual_rev,
-           COALESCE(SUM(CASE WHEN reservation_id IS NOT NULL AND payment_type IN ('payment', 'deposit') THEN amount ELSE 0 END), 0) AS accom_rev,
-           COALESCE(SUM(CASE WHEN order_id IS NOT NULL AND payment_type IN ('payment', 'deposit') THEN amount ELSE 0 END), 0) AS order_rev
-         FROM payments
-         WHERE business_id = ? AND status = 'completed' ${plainFilter.clause}`
+            COALESCE(SUM(CASE WHEN created_at >= ? THEN (CASE WHEN payment_type IN ('payment', 'deposit') THEN amount ELSE -ABS(amount) END) ELSE 0 END), 0) AS daily_rev,
+            COALESCE(SUM(CASE WHEN created_at >= ? THEN (CASE WHEN payment_type IN ('payment', 'deposit') THEN amount ELSE -ABS(amount) END) ELSE 0 END), 0) AS weekly_rev,
+            COALESCE(SUM(CASE WHEN created_at >= ? THEN (CASE WHEN payment_type IN ('payment', 'deposit') THEN amount ELSE -ABS(amount) END) ELSE 0 END), 0) AS monthly_rev,
+            COALESCE(SUM(CASE WHEN created_at >= ? AND created_at < ? THEN (CASE WHEN payment_type IN ('payment', 'deposit') THEN amount ELSE -ABS(amount) END) ELSE 0 END), 0) AS prev_month_rev,
+            COALESCE(SUM(CASE WHEN created_at >= ? THEN (CASE WHEN payment_type IN ('payment', 'deposit') THEN amount ELSE -ABS(amount) END) ELSE 0 END), 0) AS annual_rev,
+            COALESCE(SUM(CASE WHEN reservation_id IS NOT NULL AND payment_type IN ('payment', 'deposit') THEN amount ELSE 0 END), 0) AS accom_rev,
+            COALESCE(SUM(CASE WHEN order_id IS NOT NULL AND payment_type IN ('payment', 'deposit') THEN amount ELSE 0 END), 0) AS order_rev
+          FROM payments
+          WHERE business_id = ? AND status = 'completed' ${plainFilter.clause}`
       )
-      .get(...baseArgs) as Promise<Record<string, number>>,
+      .get(
+        todayStartIso,
+        weekStartIso,
+        monthStartIso,
+        prevMonthStartIso,
+        monthStartIso,
+        yearStartIso,
+        ...baseArgs
+      ) as Promise<Record<string, number>>,
     db
       .prepare(
         `SELECT COALESCE(SUM(CASE WHEN payment_type IN ('payment', 'deposit') THEN amount ELSE -ABS(amount) END), 0) AS quarter_rev
@@ -247,84 +411,8 @@ export async function computeExecutiveMetrics(
          ORDER BY total DESC`
       )
       .all(businessId, ...bFilter.args) as Promise<Array<{ branchId: string; branchName: string; total: number }>>,
-    db
-      .prepare(
-        `SELECT b.id AS "branchId", b.name AS "branchName", b.city AS city,
-                (SELECT COALESCE(SUM(CASE WHEN p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE -ABS(p.amount) END), 0)
-                 FROM payments p WHERE p.branch_id = b.id AND p.status = 'completed') AS revenue,
-                (SELECT COALESCE(SUM(ex.amount), 0) FROM expenses ex WHERE ex.branch_id = b.id) AS expenses,
-                (SELECT COALESCE(SUM(pr.current_qty * pr.purchase_price), 0) FROM products pr WHERE pr.branch_id = b.id AND pr.is_active = 1) AS "inventoryValue",
-                (SELECT COUNT(*) FROM rooms rm WHERE rm.branch_id = b.id AND rm.is_active = 1) AS "roomsCount",
-                (SELECT COUNT(*) FROM loss_prevention_alerts lpa WHERE lpa.branch_id = b.id AND lpa.investigation_status IN ('open', 'investigating')) AS "openAlertsCount"
-         FROM branches b
-         WHERE b.business_id = ? AND COALESCE(b.status, 'active') != 'archived' ${bFilter.clause}
-         ORDER BY b.is_primary DESC, b.name ASC`
-      )
-      .all(businessId, ...bFilter.args) as Promise<
-      Array<{
-        branchId: string;
-        branchName: string;
-        city: string;
-        revenue: number;
-        expenses: number;
-        inventoryValue: number;
-        roomsCount: number;
-        openAlertsCount: number;
-      }>
-    >,
-    db
-      .prepare(
-        `SELECT u.id AS "userId", u.full_name AS "fullName", e.role AS role,
-                COALESCE(d.name, 'Management') AS "departmentName",
-                br.name AS "branchName",
-                (SELECT COALESCE(SUM(CASE WHEN p.payment_type IN ('payment', 'deposit') THEN p.amount ELSE 0 END), 0)
-                 FROM payments p WHERE p.recorded_by_user_id = u.id AND p.business_id = e.business_id AND p.status = 'completed' ${pFilter.clause}) AS total,
-                (SELECT COUNT(*)
-                 FROM payments p WHERE p.recorded_by_user_id = u.id AND p.business_id = e.business_id AND p.status = 'completed' ${pFilter.clause}) AS "txCount",
-                ((SELECT COUNT(*) FROM orders o WHERE o.created_by_user_id = u.id AND o.business_id = e.business_id ${oFilter.clause}) +
-                 (SELECT COUNT(*) FROM department_orders dq WHERE dq.handled_by_user_id = u.id AND dq.business_id = e.business_id ${dqFilter.clause})) AS "ordersProcessed",
-                (SELECT COUNT(*)
-                 FROM payments p WHERE p.recorded_by_user_id = u.id AND p.business_id = e.business_id AND p.payment_type IN ('refund', 'reversal') ${pFilter.clause}) AS "refundsCount",
-                (SELECT COALESCE(SUM(ABS(p.amount)), 0)
-                 FROM payments p WHERE p.recorded_by_user_id = u.id AND p.business_id = e.business_id AND p.payment_type IN ('refund', 'reversal') ${pFilter.clause}) AS "refundsTotal",
-                (SELECT COUNT(*)
-                 FROM loss_prevention_alerts lpa WHERE lpa.employee_user_id = u.id AND lpa.business_id = e.business_id ${lpaFilter.clause}) AS "discrepanciesCount",
-                (SELECT COALESCE(SUM(ABS(lpa.difference)), 0)
-                 FROM loss_prevention_alerts lpa WHERE lpa.employee_user_id = u.id AND lpa.business_id = e.business_id ${lpaFilter.clause}) AS "discrepanciesValue"
-         FROM employees e
-         JOIN users u ON u.id = e.user_id
-         JOIN branches br ON br.id = e.branch_id
-         LEFT JOIN departments d ON d.id = e.department_id
-         WHERE e.business_id = ? ${eFilter.clause}
-         ORDER BY total DESC, "ordersProcessed" DESC`
-      )
-      .all(
-        ...pFilter.args,
-        ...pFilter.args,
-        ...oFilter.args,
-        ...dqFilter.args,
-        ...pFilter.args,
-        ...pFilter.args,
-        ...lpaFilter.args,
-        ...lpaFilter.args,
-        businessId,
-        ...eFilter.args
-      ) as Promise<
-      Array<{
-        userId: string;
-        fullName: string;
-        role: string;
-        departmentName: string;
-        branchName: string;
-        total: number;
-        txCount: number;
-        ordersProcessed: number;
-        refundsCount: number;
-        refundsTotal: number;
-        discrepanciesCount: number;
-        discrepanciesValue: number;
-      }>
-    >,
+    fetchBranchBreakdown(db, businessId, plainFilter, bFilter),
+    fetchEmployeeSalesBreakdown(db, businessId, plainFilter, eFilter),
     db
       .prepare(
         `SELECT payment_method AS method,

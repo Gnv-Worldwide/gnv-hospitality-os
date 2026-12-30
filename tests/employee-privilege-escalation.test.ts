@@ -87,6 +87,7 @@ describe('C-1 Security Remediation: Employee Management Privilege Escalation', (
         ownerName: 'Chief Emeka Okafor',
         ownerEmail: 'ceo@emeraldcrest.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     expect(regA.status).toBe(201);
@@ -255,6 +256,7 @@ describe('C-1 Security Remediation: Employee Management Privilege Escalation', (
         ownerName: 'Tunde Bello',
         ownerEmail: 'ceo@atlantis.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     expect(regB.status).toBe(201);

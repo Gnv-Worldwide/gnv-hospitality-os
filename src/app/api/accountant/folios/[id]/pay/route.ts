@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
+  assertNotCeoOperationalWrite,
   assertSameBusinessOrAlert,
   hasPermission,
   requireAccountantSession,
@@ -28,6 +29,7 @@ export async function POST(
 
     const outcome = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'collect folio payment');
 
       const folio = (await tx
         .prepare(`SELECT id, business_id, branch_id FROM customer_folios WHERE id = ?`)

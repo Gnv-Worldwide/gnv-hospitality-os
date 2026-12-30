@@ -100,6 +100,7 @@ describe('HOSPITALITY OS — Direct Business Settlement & GNV Subscription Separ
         ownerName: 'Ibrahim Musa',
         ownerEmail: 'ceo@zariaroyal.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     const jH = await rH.json();
@@ -194,6 +195,7 @@ describe('HOSPITALITY OS — Direct Business Settlement & GNV Subscription Separ
         ownerName: 'Yinka Ade',
         ownerEmail: 'ceo@mamacass.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     const jR = await rR.json();

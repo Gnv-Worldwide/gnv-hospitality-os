@@ -77,6 +77,7 @@ describe('Multi-Tenant Payment Gateway & Individual Bank Account Configuration (
           ownerName: 'CEO Hotel A',
           ownerEmail: 'ceo@hotela.test',
           ownerPassword: 'Password123!',
+          ownerDateOfBirth: '1988-05-14',
         })
       )
     ).json();
@@ -89,6 +90,19 @@ describe('Multi-Tenant Payment Gateway & Individual Bank Account Configuration (
     const deptsA = (await db.prepare(`SELECT id, type FROM departments WHERE business_id = ?`).all(hotelAId)) as Array<{ id: string; type: string }>;
     const kitAId = deptsA.find((d) => d.type === 'kitchen')!.id;
 
+    const mgrA = newId('usr');
+    await db.prepare(`INSERT INTO users (id, email, password_hash, full_name, portal_type) VALUES (?, 'mgr@hotela.test', ?, 'Hotel A Manager', 'staff')`).run(mgrA, pwHash);
+    await db.prepare(`INSERT INTO employees (id, user_id, business_id, branch_id, department_id, role, employee_code, permissions_json) VALUES (?, ?, ?, ?, NULL, 'manager', 'HA-MGR', ?)`).run(
+      newId('emp'),
+      mgrA,
+      hotelAId,
+      hotelABranchId,
+      JSON.stringify(ROLE_DEFAULT_PERMISSIONS.manager)
+    );
+    const hotelAManagerCookie = (
+      await loginRoute(reqWithCookie('http://localhost/api/auth/login', 'POST', { email: 'mgr@hotela.test', password: 'StaffPass123!' }))
+    ).cookies.get(SESSION_COOKIE_NAME)!.value;
+
     hotelAMealId = (
       await (
         await managerProductsPost(
@@ -96,7 +110,7 @@ describe('Multi-Tenant Payment Gateway & Individual Bank Account Configuration (
             'http://localhost/api/manager/products',
             'POST',
             { kind: 'product', departmentId: kitAId, name: 'Hotel A Breakfast', productType: 'prepared_food', unit: 'plate', purchasePrice: 2000, sellingPrice: 10000, openingQty: 100 },
-            hotelACeoCookie
+            hotelAManagerCookie
           )
         )
       ).json()
@@ -142,6 +156,7 @@ describe('Multi-Tenant Payment Gateway & Individual Bank Account Configuration (
           ownerName: 'CEO Rest B',
           ownerEmail: 'ceo@restb.test',
           ownerPassword: 'Password123!',
+          ownerDateOfBirth: '1988-05-14',
         })
       )
     ).json();
@@ -153,6 +168,19 @@ describe('Multi-Tenant Payment Gateway & Individual Bank Account Configuration (
 
     const deptsB = (await db.prepare(`SELECT id, type FROM departments WHERE business_id = ?`).all(restBId)) as Array<{ id: string; type: string }>;
     const kitBId = deptsB.find((d) => d.type === 'kitchen')!.id;
+    const mgrB = newId('usr');
+    await db.prepare(`INSERT INTO users (id, email, password_hash, full_name, portal_type) VALUES (?, 'mgr@restb.test', ?, 'Rest B Manager', 'staff')`).run(mgrB, pwHash);
+    await db.prepare(`INSERT INTO employees (id, user_id, business_id, branch_id, department_id, role, employee_code, permissions_json) VALUES (?, ?, ?, ?, NULL, 'manager', 'RB-MGR', ?)`).run(
+      newId('emp'),
+      mgrB,
+      restBId,
+      restBBranchId,
+      JSON.stringify(ROLE_DEFAULT_PERMISSIONS.manager)
+    );
+    const restBManagerCookie = (
+      await loginRoute(reqWithCookie('http://localhost/api/auth/login', 'POST', { email: 'mgr@restb.test', password: 'StaffPass123!' }))
+    ).cookies.get(SESSION_COOKIE_NAME)!.value;
+
     restBMealId = (
       await (
         await managerProductsPost(
@@ -160,7 +188,7 @@ describe('Multi-Tenant Payment Gateway & Individual Bank Account Configuration (
             'http://localhost/api/manager/products',
             'POST',
             { kind: 'product', departmentId: kitBId, name: 'Rest B Grill', productType: 'prepared_food', unit: 'plate', purchasePrice: 1500, sellingPrice: 8000, openingQty: 100 },
-            restBCeoCookie
+            restBManagerCookie
           )
         )
       ).json()
@@ -191,6 +219,7 @@ describe('Multi-Tenant Payment Gateway & Individual Bank Account Configuration (
           ownerName: 'CEO Club C',
           ownerEmail: 'ceo@clubc.test',
           ownerPassword: 'Password123!',
+          ownerDateOfBirth: '1988-05-14',
         })
       )
     ).json();

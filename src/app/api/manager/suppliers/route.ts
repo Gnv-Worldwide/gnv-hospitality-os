@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { newId, withTenantTransaction } from '@/lib/db/client';
-import { requireManagementSession, requirePermission, requireSession } from '@/lib/auth/session';
+import {
+  assertNotCeoOperationalWrite,
+  requireManagementSession,
+  requirePermission,
+  requireSession,
+} from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
@@ -35,6 +40,7 @@ export async function POST(req: NextRequest) {
 
     const id = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'create supplier records');
       const nextId = newId('sup');
       await tx
         .prepare(

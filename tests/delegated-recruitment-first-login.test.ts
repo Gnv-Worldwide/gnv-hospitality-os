@@ -119,6 +119,7 @@ describe('Delegated Workforce Recruitment & Mandatory First-Login Password Activ
         ownerEmail: 'ceo@regentpalace.test',
         ownerPhone: '+2348091112233',
         ownerPassword: 'CeoPassword123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'enterprise',
         requireEmailVerification: false,
       })
@@ -192,6 +193,7 @@ describe('Delegated Workforce Recruitment & Mandatory First-Login Password Activ
         ownerEmail: 'ceo@rivallagoon.test',
         ownerPhone: '+2348094445566',
         ownerPassword: 'RivalPassword123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'essential',
         requireEmailVerification: false,
       })
@@ -699,7 +701,7 @@ describe('Delegated Workforce Recruitment & Mandatory First-Login Password Activ
       expect(gmAttempt.status, `General Manager creating ${forbiddenMgrRole} must be rejected`).toBe(403);
     }
 
-    // Business-owned rider created via /api/manager/delivery/riders also requires first-login password change
+    // Operational General Manager creates a business-owned rider via /api/manager/delivery/riders; requires first-login password change
     const riderCreateRes = await managerRidersPostRoute(
       makeJsonReq(
         'http://localhost/api/manager/delivery/riders',
@@ -712,7 +714,7 @@ describe('Delegated Workforce Recruitment & Mandatory First-Login Password Activ
           branchId: branchAId,
           vehicleType: 'motorcycle',
         },
-        ceoCookie
+        gmActiveCookie
       )
     );
     expect(riderCreateRes.status).toBe(201);

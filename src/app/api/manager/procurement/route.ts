@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
+  assertNotCeoOperationalWrite,
   requireManagementSession,
   requirePermission,
   requireSession,
@@ -45,6 +46,7 @@ export async function POST(req: NextRequest) {
 
     const outcome = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'submit purchase requests or supplier invoices (use Approval Centre to review requests)');
 
       const kind = String(body.kind || '');
       if (kind === 'purchase_request') {

@@ -8,6 +8,8 @@ const TEST_DB_PATH = path.join(os.tmpdir(), `gnv-phase-b-${Date.now()}.db`);
 process.env.HOSPITALITY_DB_PATH = TEST_DB_PATH;
 
 import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
+import { hashPassword } from '@/lib/auth/crypto';
+import { ROLE_DEFAULT_PERMISSIONS } from '@/lib/auth/permissions';
 import { loginPlatformAdminWithMfaInTest } from './helpers/platform-mfa';
 import { closeDbForTest, getDb, newId } from '@/lib/db/client';
 import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
@@ -79,6 +81,7 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
         ownerName: 'Adaeze Nwosu',
         ownerEmail: 'adaeze@royalpalm.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'enterprise',
         startMode: 'pay_now',
       })
@@ -116,6 +119,7 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
         ownerName: 'Kemi Balogun',
         ownerEmail: 'kemi@oceanicsuites.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'essential',
         startMode: 'pay_now',
       })
@@ -319,6 +323,24 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
       .prepare(`INSERT INTO departments (id, business_id, branch_id, name, type) VALUES (?, ?, ?, 'Ikoyi Kitchen', 'kitchen')`)
       .run(deptId, bizId, ikoyiId);
 
+    // Ensure a General Manager exists for operational setup writes (CEO is monitoring-only)
+    const existingGm = (await db
+      .prepare(`SELECT id FROM users WHERE email = 'gm.ops@royalpalm.test' LIMIT 1`)
+      .get()) as { id: string } | undefined;
+    if (!existingGm) {
+      const gmUid = newId('usr');
+      await db
+        .prepare(`INSERT INTO users (id, portal_type, full_name, email, password_hash, is_active, email_verified) VALUES (?, 'staff', 'Royal Palm GM', 'gm.ops@royalpalm.test', ?, 1, 1)`)
+        .run(gmUid, hashPassword('StaffPass123!'));
+      await db
+        .prepare(`INSERT INTO employees (id, business_id, branch_id, department_id, user_id, employee_code, role, permissions_json) VALUES (?, ?, ?, NULL, ?, 'RP-GM', 'manager', ?)`)
+        .run(newId('emp'), bizId, ikoyiId, gmUid, JSON.stringify(ROLE_DEFAULT_PERMISSIONS.manager));
+    }
+    const gmLoginRes = await loginRoute(
+      makeJsonReq('http://localhost/api/auth/login', 'POST', { email: 'gm.ops@royalpalm.test', password: 'StaffPass123!' })
+    );
+    const gmOpsCookie = gmLoginRes.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+
     const prodRes = await createProductRoute(
       makeJsonReq(
         'http://localhost/api/manager/products',
@@ -330,7 +352,7 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
           openingQty: 20,
           productType: 'prepared_food',
         },
-        ceoCookie
+        gmOpsCookie
       )
     );
     expect(prodRes.status).toBe(201);
@@ -369,7 +391,7 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
           paymentMethod: 'cash',
           privacyConsent: true,
         },
-        ceoCookie
+        gmOpsCookie
       )
     );
     expect(bookRes.status).toBe(201);
@@ -405,7 +427,7 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
         'http://localhost/api/staff/orders',
         'POST',
         { branchId: ikoyiId, departmentId: deptId, items: [{ productId: prodId, quantity: 1 }] },
-        ceoCookie
+        gmOpsCookie
       )
     );
     expect(blockedOrder.status).toBe(403);
@@ -428,7 +450,7 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
           checkOutDate: checkOut,
           privacyConsent: true,
         },
-        ceoCookie
+        gmOpsCookie
       )
     );
     expect(blockedBooking.status).toBe(403);
@@ -436,7 +458,7 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
 
     // 3) New shift open -> blocked (403)
     const blockedShift = await staffShiftRoute(
-      makeJsonReq(`http://localhost/api/staff/shift?departmentId=${deptId}`, 'GET', undefined, ceoCookie)
+      makeJsonReq(`http://localhost/api/staff/shift?departmentId=${deptId}`, 'GET', undefined, gmOpsCookie)
     );
     expect(blockedShift.status).toBe(403);
     expect((await blockedShift.json()).code).toBe('BRANCH_TEMPORARILY_CLOSED');
@@ -447,7 +469,7 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
         'http://localhost/api/staff/cashier',
         'POST',
         { departmentId: deptId, openingCash: 10000 },
-        ceoCookie
+        gmOpsCookie
       )
     );
     expect(blockedCashier.status).toBe(403);
@@ -487,7 +509,7 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
         `http://localhost/api/staff/reception/reservations/${reservationId}/action`,
         'POST',
         { action: 'check_out' },
-        ceoCookie
+        gmOpsCookie
       ),
       { params: Promise.resolve({ id: reservationId }) }
     );
@@ -495,7 +517,7 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
     expect((await checkoutRes.json()).status).toBe('checked_out');
 
     const cashierHistory = await staffCashierGetRoute(
-      makeJsonReq(`http://localhost/api/staff/cashier?departmentId=${deptId}`, 'GET', undefined, ceoCookie)
+      makeJsonReq(`http://localhost/api/staff/cashier?departmentId=${deptId}`, 'GET', undefined, gmOpsCookie)
     );
     expect(cashierHistory.status).toBe(200);
 
@@ -676,13 +698,18 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
     expect(ikoyiBranch && burstBranch && archivedBranch).toBeTruthy();
 
     // Create product in Ikoyi to verify cross-branch product isolation in orders
+    const gmLoginCross = await loginRoute(
+      makeJsonReq('http://localhost/api/auth/login', 'POST', { email: 'gm.ops@royalpalm.test', password: 'StaffPass123!' })
+    );
+    const gmOpsCookie = gmLoginCross.cookies.get(SESSION_COOKIE_NAME)?.value || '';
+
     const ikoyiDept = (await db.prepare(`SELECT id FROM departments WHERE branch_id = ? LIMIT 1`).get(ikoyiBranch.id)) as { id: string };
     const ikoyiProdRes = await createProductRoute(
       makeJsonReq(
         'http://localhost/api/manager/products',
         'POST',
         { departmentId: ikoyiDept.id, name: 'Ikoyi Cocktail', sellingPrice: 5000, openingQty: 15, productType: 'beverage' },
-        ceoCookie
+        gmOpsCookie
       )
     );
     const ikoyiProdId = (await ikoyiProdRes.json()).id as string;
@@ -693,7 +720,7 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
         'http://localhost/api/staff/orders',
         'POST',
         { branchId: primaryBranchId, items: [{ productId: ikoyiProdId, quantity: 1 }] },
-        ceoCookie
+        gmOpsCookie
       )
     );
     expect(crossBranchProductOrder.status).toBe(403);
@@ -899,7 +926,7 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
           riderType: 'in_house',
           vehicleType: 'motorcycle',
         },
-        ceoCookie
+        bmCookie2
       )
     );
     expect(riderCreateRes.status).toBe(201);
@@ -910,7 +937,7 @@ describe('Phase B: Complete Branch Management System, Quotas, Lifecycle & Isolat
         'http://localhost/api/manager/delivery/riders',
         'PATCH',
         { riderId, branchId: ikoyiBranch.id },
-        ceoCookie
+        bmCookie2
       )
     );
     expect(riderTransferRes.status).toBe(200);

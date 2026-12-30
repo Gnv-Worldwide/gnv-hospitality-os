@@ -88,6 +88,7 @@ describe('Business Archival — Super Admin Filtering, Financial Preservation & 
         ownerName: 'Ada Active',
         ownerEmail: 'owner.active@test.com',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'professional',
       })
     );
@@ -106,6 +107,7 @@ describe('Business Archival — Super Admin Filtering, Financial Preservation & 
         ownerName: 'Tunde Test',
         ownerEmail: 'owner.archived@test.com',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'professional',
       })
     );

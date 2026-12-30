@@ -3,6 +3,7 @@ import { withTenantTransaction } from '@/lib/db/client';
 import {
   AuthError,
   assertBranchAccessOrAlert,
+  assertNotCeoOperationalWrite,
   assertSameBusinessOrAlert,
   buildSqlBranchFilter,
   requirePermission,
@@ -50,7 +51,9 @@ export async function GET(req: NextRequest) {
 
       const roomsRaw = (await tx
         .prepare(
-          `SELECT r.*, rc.name AS category_name, rc.max_occupancy, rc.amenities_json
+          `SELECT r.*, rc.name AS category_name, rc.max_occupancy AS category_max_occupancy,
+                  rc.bed_type AS category_bed_type, rc.amenities_json AS category_amenities_json,
+                  rc.image_url AS category_image_url
            FROM rooms r
            JOIN room_categories rc ON rc.id = r.category_id
            WHERE r.business_id = ? ${fRoom.clause} AND r.is_active = 1
@@ -58,12 +61,23 @@ export async function GET(req: NextRequest) {
         )
         .all(session.businessId, ...fRoom.args)) as Array<Record<string, unknown>>;
 
-      const mappedRooms = roomsRaw.map((rm) => ({
-        ...rm,
-        status: String(rm.status || ''),
-        amenities: safeJsonParse<string[]>(rm.amenities_json, []),
-        images: safeJsonParse<string[]>(rm.images_json, []),
-      }));
+      const mappedRooms = roomsRaw.map((rm) => {
+        const imgs = safeJsonParse<string[]>(rm.images_json, []);
+        const fallbackImg = String(rm.primary_image_url || rm.category_image_url || '').trim();
+        const orderedImages = imgs.length > 0 ? imgs : fallbackImg ? [fallbackImg] : [];
+        const facs = safeJsonParse<string[]>(rm.facilities_json, []);
+        const catFacs = safeJsonParse<string[]>(rm.category_amenities_json, []);
+        return {
+          ...rm,
+          status: String(rm.status || ''),
+          amenities: facs.length ? facs : catFacs,
+          facilities: facs.length ? facs : catFacs,
+          max_occupancy: Number(rm.max_occupancy || rm.category_max_occupancy || 2),
+          bed_type: String(rm.bed_type || rm.category_bed_type || ''),
+          primaryImageUrl: String(rm.primary_image_url || orderedImages[0] || ''),
+          images: orderedImages,
+        };
+      });
 
       const rawReservations = (await tx
         .prepare(
@@ -180,6 +194,7 @@ export async function POST(req: NextRequest) {
     const immediateCheckIn = Boolean(body.immediateCheckIn);
     const { regConfig, room } = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'create front-desk walk-in reservations');
       const foundRoom = (await tx.prepare(`SELECT business_id, branch_id FROM rooms WHERE id = ?`).get(String(body.roomId || ''))) as
         | { business_id: string; branch_id: string }
         | undefined;

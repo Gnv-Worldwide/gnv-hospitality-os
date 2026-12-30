@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
+  assertNotCeoOperationalWrite,
   getAuthorizedBranchIds,
   requirePermission,
   requireSession,
@@ -62,6 +63,7 @@ export async function POST(req: NextRequest) {
 
     const rider = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'register delivery riders');
       await assertBranchAccessOrAlert(session, targetBranchId, 'register business rider', { tx });
       await assertBranchOperational(tx, session.businessId, targetBranchId, 'rider registration', {
         allowTemporarilyClosed: true,
@@ -108,6 +110,7 @@ export async function PATCH(req: NextRequest) {
 
     const outcome = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'modify delivery rider assignments or status');
       const currentRider = (await tx
         .prepare(`SELECT id, branch_id FROM riders WHERE id = ? AND business_id = ?`)
         .get(String(body.riderId), session.businessId)) as { id: string; branch_id: string | null } | undefined;

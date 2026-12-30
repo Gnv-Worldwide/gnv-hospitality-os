@@ -3,6 +3,7 @@ import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
+  assertNotCeoOperationalWrite,
   assertSameBusinessOrAlert,
   requirePermission,
   requireSession,
@@ -68,6 +69,7 @@ export async function POST(req: NextRequest) {
 
     const outcome = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'submit physical stock counts');
       const product = (await tx
         .prepare(`SELECT id, business_id, branch_id, department_id FROM products WHERE id = ?`)
         .get(productId)) as { id: string; business_id: string; branch_id: string; department_id: string } | undefined;

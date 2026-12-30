@@ -72,6 +72,7 @@ describe('Enterprise Controls: Cashier, Stock Custodian, Approvals, Performance,
         ownerName: 'Chukwuemeka CEO',
         ownerEmail: 'ceo@savanna.test',
         ownerPassword: 'CeoPassword123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     const data = await res.json();

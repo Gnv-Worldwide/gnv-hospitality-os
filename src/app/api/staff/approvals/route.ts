@@ -3,6 +3,7 @@ import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
+  assertNotCeoOperationalWrite,
   requireSession,
   requireTenantStaffSession,
 } from '@/lib/auth/session';
@@ -47,6 +48,7 @@ export async function POST(req: NextRequest) {
 
     const res = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'submit staff approval requests (use Approval Centre to review requests)');
       const deptRow = departmentId
         ? ((await tx
             .prepare(`SELECT id, branch_id FROM departments WHERE id = ? AND business_id = ? LIMIT 1`)

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, nowIso, withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
+  assertNotCeoOperationalWrite,
   buildSqlBranchFilter,
   getAuthorizedBranchIds,
   requireManagementSession,
@@ -12,7 +13,13 @@ import {
 import { isCompanyWideManagementRole, PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { assertBranchOperational } from '@/lib/domain/branches';
-import { adoptCatalogueItemsForBusiness, searchGlobalCatalogue, SUPER_CATEGORY_LABELS } from '@/lib/menu/catalogue';
+import { removeArchiveOrReassignProduct } from '@/lib/domain/product-management';
+import {
+  adoptCatalogueItemsForBusiness,
+  BEVERAGE_SUPER_CATEGORIES,
+  searchGlobalCatalogue,
+  SUPER_CATEGORY_LABELS,
+} from '@/lib/menu/catalogue';
 import {
   DAY_NAMES,
   ensureDefaultMealPeriods,
@@ -33,18 +40,32 @@ export async function GET(req: NextRequest) {
 
     if (mode === 'catalogue') {
       const db = await getDb();
+      const deptType = searchParams.get('departmentType');
+      const prodType = searchParams.get('productType');
+      const alcParam = searchParams.get('isAlcoholic');
       const items = await searchGlobalCatalogue(db, {
         q: searchParams.get('q') || undefined,
         superCategory: searchParams.get('superCategory') || undefined,
         subCategory: searchParams.get('subCategory') || undefined,
+        departmentType: deptType === 'kitchen' || deptType === 'bar' ? deptType : undefined,
+        productType:
+          prodType === 'prepared_food' || prodType === 'beverage' || prodType === 'ingredient'
+            ? prodType
+            : undefined,
+        brand: searchParams.get('brand') || undefined,
+        barcode: searchParams.get('barcode') || undefined,
+        isAlcoholic: alcParam === 'true' ? true : alcParam === 'false' ? false : undefined,
         country: searchParams.get('country') || undefined,
         ingredient: searchParams.get('ingredient') || undefined,
         meatFish: searchParams.get('meatFish') || undefined,
         preparation: searchParams.get('preparation') || undefined,
+        limit: searchParams.get('limit') ? Number(searchParams.get('limit')) : undefined,
+        offset: searchParams.get('offset') ? Number(searchParams.get('offset')) : undefined,
       });
       return NextResponse.json({
         catalogue: items,
         superCategories: SUPER_CATEGORY_LABELS,
+        beverageCategories: BEVERAGE_SUPER_CATEGORIES,
       });
     }
 
@@ -93,19 +114,30 @@ export async function GET(req: NextRequest) {
           ...(branchId ? [branchId] : !scope.allBranches ? fOvd.args : [])
         )) as Array<Record<string, unknown>>;
 
-      const specialOverrides = await Promise.all(
-        specialOverridesRaw.map(async (ov) => {
-          const ovItems = await tx
-            .prepare(
-              `SELECT smi.*, p.name AS product_name, p.selling_price AS regular_price
-               FROM special_menu_override_items smi
-               JOIN products p ON p.id = smi.product_id
-               WHERE smi.override_id = ?`
-            )
-            .all(String(ov.id));
-          return { ...ov, items: ovItems } as Record<string, unknown>;
-        })
-      );
+      // Batched query eliminates N+1 lookups across special_menu_override_items
+      const ovIds = specialOverridesRaw.map((ov) => String(ov.id));
+      const itemsByOverride = new Map<string, Array<Record<string, unknown>>>();
+      if (ovIds.length > 0) {
+        const placeholders = ovIds.map(() => '?').join(',');
+        const allOvItems = (await tx
+          .prepare(
+            `SELECT smi.*, p.name AS product_name, p.selling_price AS regular_price
+             FROM special_menu_override_items smi
+             JOIN products p ON p.id = smi.product_id
+             WHERE smi.business_id = ? AND smi.override_id IN (${placeholders})`
+          )
+          .all(session.businessId, ...ovIds)) as Array<Record<string, unknown>>;
+        for (const item of allOvItems) {
+          const oid = String(item.override_id);
+          const list = itemsByOverride.get(oid) || [];
+          list.push(item);
+          itemsByOverride.set(oid, list);
+        }
+      }
+      const specialOverrides = specialOverridesRaw.map((ov) => ({
+        ...ov,
+        items: itemsByOverride.get(String(ov.id)) || [],
+      })) as Array<Record<string, unknown>>;
 
       const fO = buildSqlBranchFilter('o.branch_id', scope);
       const mealPerformance = (await tx
@@ -184,6 +216,37 @@ export async function POST(req: NextRequest) {
 
     const outcome = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'create, adopt, schedule, or remove department menu items');
+
+      if (action === 'remove_from_department' || action === 'archive_item' || action === 'restore_item' || action === 'delete_item' || action === 'reassign_department') {
+        requirePermission(session, PERMISSIONS.PRODUCTS_CREATE);
+        const productId = String(body.productId || '').trim();
+        const prodRow = (await tx
+          .prepare(`SELECT id, branch_id FROM products WHERE id = ? AND business_id = ? LIMIT 1`)
+          .get(productId, session.businessId)) as { id: string; branch_id: string } | undefined;
+        if (!prodRow) {
+          return { status: 404 as const, body: { error: 'Menu or inventory item not found for this business.' } };
+        }
+        await assertBranchAccessOrAlert(session, prodRow.branch_id, 'manage department menu item', { tx });
+        const modeMap: Record<string, 'remove_from_department' | 'archive' | 'restore' | 'delete' | 'reassign_department'> = {
+          remove_from_department: 'remove_from_department',
+          archive_item: 'archive',
+          restore_item: 'restore',
+          delete_item: 'delete',
+          reassign_department: 'reassign_department',
+        };
+        const res = await removeArchiveOrReassignProduct(tx, {
+          businessId: session.businessId,
+          productId,
+          mode: modeMap[action] || 'remove_from_department',
+          targetDepartmentId: body.targetDepartmentId ? String(body.targetDepartmentId) : null,
+          targetCategoryId: body.targetCategoryId ? String(body.targetCategoryId) : null,
+          reason: body.reason ? String(body.reason) : undefined,
+          actorUserId: session.userId,
+          actorName: session.fullName,
+        });
+        return { status: 200 as const, body: res };
+      }
 
       if (action === 'adopt_catalogue') {
         requirePermission(session, PERMISSIONS.PRODUCTS_CREATE);
@@ -209,6 +272,8 @@ export async function POST(req: NextRequest) {
           businessId: session.businessId,
           branchId: dept.branch_id,
           departmentId: dept.id,
+          allowDepartmentMismatch: Boolean(body.allowDepartmentMismatch),
+          actorUserId: session.userId,
           selections: Array.isArray(body.selections) ? body.selections : [],
         });
         await recordAuditLog(tx, {
@@ -581,6 +646,52 @@ export async function POST(req: NextRequest) {
     });
 
     return NextResponse.json(outcome.body, { status: outcome.status });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}
+
+export async function DELETE(req: NextRequest) {
+  try {
+    const rawSession = await requireSession(req);
+    const session = requireManagementSession(rawSession);
+    const { searchParams } = new URL(req.url);
+    const productId = String(searchParams.get('productId') || searchParams.get('id') || '').trim();
+    const mode = String(searchParams.get('mode') || 'remove_from_department') as
+      | 'remove_from_department'
+      | 'archive'
+      | 'delete';
+    const reason = String(searchParams.get('reason') || '').trim();
+
+    if (!productId) {
+      return NextResponse.json({ error: 'productId is required' }, { status: 400 });
+    }
+
+    const result = await withTenantTransaction(session.businessId, async (tx) => {
+      await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'remove or archive menu items');
+      requirePermission(session, PERMISSIONS.PRODUCTS_CREATE);
+
+      const prodRow = (await tx
+        .prepare(`SELECT id, branch_id FROM products WHERE id = ? AND business_id = ? LIMIT 1`)
+        .get(productId, session.businessId)) as { id: string; branch_id: string } | undefined;
+      if (!prodRow) {
+        return { status: 404 as const, body: { error: 'Menu item not found for this business.' } };
+      }
+      await assertBranchAccessOrAlert(session, prodRow.branch_id, 'remove menu item', { tx });
+
+      const outcome = await removeArchiveOrReassignProduct(tx, {
+        businessId: session.businessId,
+        productId,
+        mode: mode === 'delete' || mode === 'archive' ? mode : 'remove_from_department',
+        reason,
+        actorUserId: session.userId,
+        actorName: session.fullName,
+      });
+      return { status: 200 as const, body: outcome };
+    });
+
+    return NextResponse.json(result.body, { status: result.status });
   } catch (err) {
     return handleApiError(err);
   }

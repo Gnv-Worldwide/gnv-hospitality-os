@@ -31,6 +31,8 @@ export interface LifecycleSweepResult {
   trialReminders3d: number;
   trialReminders1d: number;
   trialExpired: number;
+  failedTenants: number;
+  errors: string[];
 }
 
 function getTimezoneCalendarDaysLeft(expiryIso: string, timezone: string, referenceDate: Date): number {
@@ -82,12 +84,15 @@ export async function runSubscriptionLifecycleSweep(
     trialReminders3d: 0,
     trialReminders1d: 0,
     trialExpired: 0,
+    failedTenants: 0,
+    errors: [],
   };
 
   const nowMs = referenceDate.getTime();
   const nowStr = referenceDate.toISOString();
 
   for (const sub of rows) {
+    try {
     const subId = String(sub.id);
     const businessId = String(sub.business_id);
     const bizName = String(sub.business_name);
@@ -497,6 +502,10 @@ export async function runSubscriptionLifecycleSweep(
         else if (matchedInterval >= 1) result.reminders1d += 1;
         else result.reminders0d += 1;
       }
+    }
+    } catch (err) {
+      result.failedTenants += 1;
+      result.errors.push(`${String(sub.business_id || 'unknown')}: ${(err as Error)?.message || 'failed'}`);
     }
   }
 

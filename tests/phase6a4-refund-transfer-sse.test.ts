@@ -98,6 +98,7 @@ describe('Phase 6A.4: Refund Idempotency, Bank Transfer Hardening & Multi-Instan
           ownerEmail: 'ceo@oasisgrand.test',
           ownerPhone: '+2348031114401',
           ownerPassword: 'OasisPassword6A4!',
+          ownerDateOfBirth: '1988-05-14',
           startMode: 'trial',
           requireEmailVerification: false,
         })
@@ -118,6 +119,7 @@ describe('Phase 6A.4: Refund Idempotency, Bank Transfer Hardening & Multi-Instan
           ownerEmail: 'ceo@savannaflame.test',
           ownerPhone: '+2348031114402',
           ownerPassword: 'SavannaPassword6A4!',
+          ownerDateOfBirth: '1988-05-14',
           startMode: 'trial',
           requireEmailVerification: false,
         })

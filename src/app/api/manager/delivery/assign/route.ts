@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
+  assertNotCeoOperationalWrite,
   requirePermission,
   requireSession,
   requireTenantStaffSession,
@@ -24,6 +25,7 @@ export async function POST(req: NextRequest) {
 
     const result = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'assign riders to deliveries');
       const deliv = (await tx
         .prepare(`SELECT id, branch_id FROM deliveries WHERE id = ? AND business_id = ?`)
         .get(String(body.deliveryId), session.businessId)) as { id: string; branch_id: string } | undefined;

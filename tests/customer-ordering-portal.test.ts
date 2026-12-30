@@ -90,6 +90,7 @@ describe('Customer Portal Online Ordering, Cart, Checkout & Booking (19 Scenario
         ownerName: 'Chef Kemi',
         ownerEmail: 'ceo@emerald.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     expect(restRes.status).toBe(201);
@@ -112,13 +113,27 @@ describe('Customer Portal Online Ordering, Cart, Checkout & Booking (19 Scenario
     restKitchenDeptId = depts.find((d) => d.type === 'kitchen')!.id;
     restBarDeptId = depts.find((d) => d.type === 'bar')!.id;
 
+    const pwMgr = hashPassword('ManagerPass123!');
+    const mgrUid = newId('usr');
+    await db
+      .prepare(`INSERT INTO users (id, email, phone, password_hash, full_name, portal_type) VALUES (?, 'gm@emerald.test', '+2348020000001', ?, 'General Manager', 'staff')`)
+      .run(mgrUid, pwMgr);
+    await db
+      .prepare(
+        `INSERT INTO employees (id, user_id, business_id, branch_id, department_id, role, employee_code, permissions_json) VALUES (?, ?, ?, ?, NULL, 'manager', 'STF-GM1', ?)`
+      )
+      .run(newId('emp'), mgrUid, restaurantId, restaurantBranchId, JSON.stringify(ROLE_DEFAULT_PERMISSIONS.manager));
+    const restManagerCookie = (
+      await loginRoute(reqWithCookie('http://localhost/api/auth/login', 'POST', { email: 'gm@emerald.test', password: 'ManagerPass123!' }))
+    ).cookies.get(SESSION_COOKIE_NAME)!.value;
+
     // Create Table T1 via Manager Products API
     const tblRes = await managerProductsPost(
       reqWithCookie(
         'http://localhost/api/manager/products',
         'POST',
         { kind: 'table', branchId: restaurantBranchId, tableNumber: 'T1', zone: 'Main Dining', capacity: 4 },
-        restCeoCookie
+        restManagerCookie
       )
     );
     expect(tblRes.status).toBe(201);
@@ -130,7 +145,7 @@ describe('Customer Portal Online Ordering, Cart, Checkout & Booking (19 Scenario
         'http://localhost/api/manager/products',
         'POST',
         { kind: 'product_category', departmentId: restKitchenDeptId, name: 'Rice dishes' },
-        restCeoCookie
+        restManagerCookie
       )
     );
     expect(cat1Res.status).toBe(201);
@@ -141,7 +156,7 @@ describe('Customer Portal Online Ordering, Cart, Checkout & Booking (19 Scenario
         'http://localhost/api/manager/products',
         'POST',
         { kind: 'product_category', departmentId: restBarDeptId, name: 'Soft drinks' },
-        restCeoCookie
+        restManagerCookie
       )
     );
     expect(cat2Res.status).toBe(201);
@@ -165,7 +180,7 @@ describe('Customer Portal Online Ordering, Cart, Checkout & Booking (19 Scenario
               openingQty: 20,
               isAvailable: false,
             },
-            restCeoCookie
+            restManagerCookie
           )
         )
       ).json()
@@ -193,7 +208,7 @@ describe('Customer Portal Online Ordering, Cart, Checkout & Booking (19 Scenario
               specialOfferLabel: 'House Favorite',
               isAvailable: true,
             },
-            restCeoCookie
+            restManagerCookie
           )
         )
       ).json()
@@ -208,7 +223,7 @@ describe('Customer Portal Online Ordering, Cart, Checkout & Booking (19 Scenario
           productId: jollofMealId,
           ingredients: [{ ingredientProductId: riceStockId, quantityRequired: 500, unit: 'g' }],
         },
-        restCeoCookie
+        restManagerCookie
       )
     );
 
@@ -233,7 +248,7 @@ describe('Customer Portal Online Ordering, Cart, Checkout & Booking (19 Scenario
               isPopular: true,
               isAvailable: true,
             },
-            restCeoCookie
+            restManagerCookie
           )
         )
       ).json()
@@ -287,6 +302,7 @@ describe('Customer Portal Online Ordering, Cart, Checkout & Booking (19 Scenario
         ownerName: 'Hotel Owner',
         ownerEmail: 'ceo@royalhorizon.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     const hotelJson = await hotelRes.json();

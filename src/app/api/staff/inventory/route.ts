@@ -3,6 +3,7 @@ import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
+  assertNotCeoOperationalWrite,
   assertSameBusinessOrAlert,
   hasPermission,
   requirePermission,
@@ -11,6 +12,7 @@ import {
 } from '@/lib/auth/session';
 import { PERMISSIONS } from '@/lib/auth/permissions';
 import { assertBranchOperational } from '@/lib/domain/branches';
+import { submitDamagedGoodsReport, type DamageReason } from '@/lib/domain/damaged-goods';
 import { MovementType, recordStockMovement } from '@/lib/domain/inventory';
 import { createLossPreventionAlert } from '@/lib/domain/loss-prevention';
 import { getOrCreateOpenShift } from '@/lib/domain/shifts';
@@ -72,6 +74,7 @@ export async function POST(req: NextRequest) {
 
     const outcome = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'adjust stock or submit inventory movements');
       const product = (await tx
         .prepare(`SELECT id, business_id, branch_id, department_id, name FROM products WHERE id = ?`)
         .get(String(body.productId || ''))) as
@@ -132,6 +135,28 @@ export async function POST(req: NextRequest) {
         }
       } else {
         requirePermission(session, PERMISSIONS.INVENTORY_WASTAGE);
+      }
+
+      // Ordinary staff reporting damaged or expired stock creates a pending report for CEO approval
+      // without immediately deducting inventory unless explicitly approved by management policy.
+      if (
+        (movementType === 'damaged' || movementType === 'expired') &&
+        !(hasPermission(session, PERMISSIONS.INVENTORY_APPROVE) && body.immediateApprove === true)
+      ) {
+        const pendingReport = await submitDamagedGoodsReport(tx, {
+          businessId: session.businessId,
+          branchId: product.branch_id,
+          departmentId: product.department_id,
+          productId: product.id,
+          quantityDamaged: rawQty,
+          damageReason: movementType as DamageReason,
+          description: String(body.description || body.reason || `${movementType} reported by ${session.fullName}`),
+          photoUrls: Array.isArray(body.photoUrls) ? body.photoUrls : [],
+          reportedByUserId: session.userId,
+          reportedByName: session.fullName,
+          clientTxId: body.clientTxId ? String(body.clientTxId) : null,
+        });
+        return { status: 201 as const, body: { ...pendingReport, pendingApproval: true } };
       }
 
       const isPositive =

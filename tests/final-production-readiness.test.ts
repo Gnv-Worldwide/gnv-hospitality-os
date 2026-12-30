@@ -83,6 +83,7 @@ describe('HOSPITALITY OS — Final Security Hardening & Production Readiness', (
         ownerName: 'Uche Nnamdi',
         ownerEmail: 'ceo@transcorpsec.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     const jA = await rA.json();
@@ -238,6 +239,7 @@ describe('HOSPITALITY OS — Final Security Hardening & Production Readiness', (
         ownerName: 'Kunle Rival',
         ownerEmail: 'ceo@rivalcrest.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     const jB = await rB.json();

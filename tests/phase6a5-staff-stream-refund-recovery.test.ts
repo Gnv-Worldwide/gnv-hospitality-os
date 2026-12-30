@@ -96,6 +96,7 @@ describe('Phase 6A.5: Staff Stream Authorization, Stale Refund Lock Recovery & R
           ownerEmail: 'ceo@sapphirepalms.test',
           ownerPhone: '+2348041115501',
           ownerPassword: 'SapphirePassword6A5!',
+          ownerDateOfBirth: '1988-05-14',
           startMode: 'trial',
           requireEmailVerification: false,
         })
@@ -116,6 +117,7 @@ describe('Phase 6A.5: Staff Stream Authorization, Stale Refund Lock Recovery & R
           ownerEmail: 'ceo@kanoheritage.test',
           ownerPhone: '+2348041115502',
           ownerPassword: 'KanoPassword6A5!',
+          ownerDateOfBirth: '1988-05-14',
           startMode: 'trial',
           requireEmailVerification: false,
         })

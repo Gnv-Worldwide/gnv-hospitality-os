@@ -97,6 +97,7 @@ describe('HOSPITALITY OS — Hotel Booking Customer Information & Guest Registra
         ownerName: 'Chinedu Zuma',
         ownerEmail: 'ceo@zumaheritage.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     const jA = await rA.json();
@@ -221,6 +222,7 @@ describe('HOSPITALITY OS — Hotel Booking Customer Information & Guest Registra
         ownerName: 'Seyi Eko',
         ownerEmail: 'ceo@ekopearl.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     const jB = await rB.json();
@@ -259,6 +261,7 @@ describe('HOSPITALITY OS — Hotel Booking Customer Information & Guest Registra
         ownerName: 'Bola Buka',
         ownerEmail: 'ceo@bukaexpress.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     const jRest = await rRest.json();

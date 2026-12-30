@@ -8,6 +8,7 @@ import { BrandLogo } from '@/components/ui/BrandLogo';
 import { AuthCopyrightFooter } from '@/components/ui/AuthCopyrightFooter';
 import { PasswordInput } from '@/components/ui/PasswordInput';
 import { OFFICIAL_HOSPITALITY_CONTACT } from '@/lib/config/brand-contact';
+import { BIRTHDAY_MONTH_OPTIONS, validateCeoDateOfBirth } from '@/lib/domain/ceo-birthday-validation';
 import { formatMoney } from '@/lib/utils/format';
 
 const BUSINESS_CATEGORIES = [
@@ -46,6 +47,9 @@ export default function RegisterBusinessPage() {
     ownerName: '',
     ownerEmail: '',
     ownerPhone: '',
+    ownerDobDay: '',
+    ownerDobMonth: '',
+    ownerDobYear: '',
     ownerPassword: '',
     startMode: 'trial' as 'trial' | 'pay_now',
     planCode: 'essential',
@@ -103,6 +107,15 @@ export default function RegisterBusinessPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    const assembledDob =
+      form.ownerDobYear && form.ownerDobMonth && form.ownerDobDay
+        ? `${form.ownerDobYear}-${form.ownerDobMonth}-${form.ownerDobDay}`
+        : '';
+    const dobCheck = validateCeoDateOfBirth(assembledDob);
+    if (!dobCheck.valid) {
+      setError(dobCheck.error);
+      return;
+    }
     setLoading(true);
     try {
       const res = await fetch('/api/businesses/register', {
@@ -113,6 +126,7 @@ export default function RegisterBusinessPage() {
         },
         body: JSON.stringify({
           ...form,
+          ownerDateOfBirth: dobCheck.normalizedDate,
           planCode: form.startMode === 'pay_now' ? form.planCode : '',
           activateTrial: form.startMode === 'trial',
           idempotencyKey,
@@ -344,6 +358,64 @@ export default function RegisterBusinessPage() {
                   onChange={setField('ownerPassword')}
                   className="!py-2"
                 />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">
+                  CEO Date of Birth (Day / Month / Year) *
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  <select
+                    required
+                    aria-label="CEO Birth Day"
+                    value={form.ownerDobDay}
+                    onChange={setField('ownerDobDay')}
+                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                  >
+                    <option value="">Day</option>
+                    {Array.from({ length: 31 }, (_, i) => {
+                      const d = String(i + 1).padStart(2, '0');
+                      return (
+                        <option key={d} value={d}>
+                          {i + 1}
+                        </option>
+                      );
+                    })}
+                  </select>
+                  <select
+                    required
+                    aria-label="CEO Birth Month"
+                    value={form.ownerDobMonth}
+                    onChange={setField('ownerDobMonth')}
+                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                  >
+                    <option value="">Month</option>
+                    {BIRTHDAY_MONTH_OPTIONS.map((m) => (
+                      <option key={m.value} value={m.value}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    required
+                    aria-label="CEO Birth Year"
+                    value={form.ownerDobYear}
+                    onChange={setField('ownerDobYear')}
+                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+                  >
+                    <option value="">Year</option>
+                    {Array.from({ length: new Date().getFullYear() - 1900 }, (_, i) => {
+                      const y = String(new Date().getFullYear() - i);
+                      return (
+                        <option key={y} value={y}>
+                          {y}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+                <p className="text-[11px] text-[var(--text-secondary)] mt-1">
+                  Stored privately for CEO profile verification and automated annual GNV Worldwide / Hospitality OS birthday greetings at 7:00 AM Africa/Lagos.
+                </p>
               </div>
             </div>
           </div>

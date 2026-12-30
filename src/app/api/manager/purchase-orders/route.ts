@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { newId, nowIso, withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
+  assertNotCeoOperationalWrite,
   buildSqlBranchFilter,
   requireManagementSession,
   requirePermission,
@@ -39,19 +40,30 @@ export async function GET(req: NextRequest) {
         )
         .all(session.businessId, ...fPo.args)) as Array<Record<string, unknown>>;
 
-      return Promise.all(
-        purchaseOrders.map(async (po) => {
-          const items = await tx
-            .prepare(
-              `SELECT poi.*, p.name AS product_name, p.unit
-               FROM purchase_order_items poi
-               JOIN products p ON p.id = poi.product_id
-               WHERE poi.purchase_order_id = ?`
-            )
-            .all(String(po.id));
-          return { ...po, items };
-        })
-      );
+      // Batched lookup eliminates N+1 queries across purchase_order_items
+      const poIds = purchaseOrders.map((po) => String(po.id));
+      const itemsByPo = new Map<string, Array<Record<string, unknown>>>();
+      if (poIds.length > 0) {
+        const placeholders = poIds.map(() => '?').join(',');
+        const allItems = (await tx
+          .prepare(
+            `SELECT poi.*, p.name AS product_name, p.unit
+             FROM purchase_order_items poi
+             JOIN products p ON p.id = poi.product_id
+             WHERE poi.purchase_order_id IN (${placeholders})`
+          )
+          .all(...poIds)) as Array<Record<string, unknown>>;
+        for (const it of allItems) {
+          const idKey = String(it.purchase_order_id);
+          const list = itemsByPo.get(idKey) || [];
+          list.push(it);
+          itemsByPo.set(idKey, list);
+        }
+      }
+      return purchaseOrders.map((po) => ({
+        ...po,
+        items: itemsByPo.get(String(po.id)) || [],
+      }));
     });
 
     return NextResponse.json({ purchaseOrders: enriched });
@@ -70,6 +82,7 @@ export async function POST(req: NextRequest) {
 
     const outcome = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'create or receive purchase orders');
 
       if (body.action === 'receive' && body.purchaseOrderId) {
         const poId = String(body.purchaseOrderId);

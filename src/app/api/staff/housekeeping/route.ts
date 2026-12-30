@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { newId, nowIso, withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
+  assertNotCeoOperationalWrite,
   AuthError,
   getAuthorizedBranchIds,
   hasPermission,
@@ -69,6 +70,7 @@ export async function POST(req: NextRequest) {
 
     const result = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'create housekeeping tasks or seasonal operational entries');
 
       if (kind === 'housekeeping_task') {
         const roomId = String(body.roomId || '');
@@ -193,6 +195,7 @@ export async function PATCH(req: NextRequest) {
 
     const result = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'update housekeeping tasks or maintenance execution');
 
       if (kind === 'housekeeping_task') {
         const task = (await tx

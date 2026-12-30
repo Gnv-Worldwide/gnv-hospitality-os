@@ -21,6 +21,7 @@ import { deliverDeferredSubscriptionNotice, type DeferredSubscriptionNotice } fr
 import { setupSubscriptionOnBusinessRegistration } from '@/lib/saas/subscriptions';
 import { ensureDefaultSubscriptionPlans } from '@/lib/saas/plans';
 import { syncBusinessEmailDirectory } from '@/lib/email/centre';
+import { validateCeoDateOfBirth } from '@/lib/domain/ceo-birthdays';
 import { isPlaceholderPublicSignupEmail } from '@/lib/auth/identity-validation';
 import {
   checkRequestRateLimit,
@@ -68,6 +69,17 @@ export async function POST(req: NextRequest) {
     const ownerEmail = String(body.ownerEmail || '').trim().toLowerCase();
     const ownerPhone = String(body.ownerPhone || phone).trim();
     const ownerPassword = typeof body.ownerPassword === 'string' ? body.ownerPassword : '';
+    const dobCheck = validateCeoDateOfBirth(body.ownerDateOfBirth);
+    if (!dobCheck.valid) {
+      return NextResponse.json(
+        {
+          error: dobCheck.error,
+          code: 'INVALID_CEO_DATE_OF_BIRTH',
+        },
+        { status: 400 }
+      );
+    }
+    const ownerDateOfBirth = dobCheck.normalizedDate;
     const planCode = body.planCode ? String(body.planCode).trim() : '';
     const promoCode = body.promoCode ? String(body.promoCode).trim() : '';
     const rawStartMode = typeof body.startMode === 'string' ? body.startMode.trim() : '';
@@ -329,6 +341,17 @@ export async function POST(req: NextRequest) {
             }
 
             await syncBusinessEmailDirectory(tx, existingEmp.biz_id);
+            const profileNow = nowIso();
+            await tx
+              .prepare(
+                `INSERT INTO ceo_birthday_profiles (id, business_id, user_id, date_of_birth, birthday_greetings_enabled, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, 1, ?, ?)
+                 ON CONFLICT (user_id) DO UPDATE SET
+                   business_id = excluded.business_id,
+                   date_of_birth = COALESCE(NULLIF(ceo_birthday_profiles.date_of_birth, ''), excluded.date_of_birth),
+                   updated_at = excluded.updated_at`
+              )
+              .run(newId('cbp'), existingEmp.biz_id, existingUser.id, ownerDateOfBirth, profileNow, profileNow);
             await tx
               .prepare(
                 `UPDATE businesses
@@ -481,6 +504,14 @@ export async function POST(req: NextRequest) {
           enforceEmailOtp ? 0 : 1,
           enforceEmailOtp ? null : nowIso()
         );
+
+      const profileNow = nowIso();
+      await tx
+        .prepare(
+          `INSERT INTO ceo_birthday_profiles (id, business_id, user_id, date_of_birth, birthday_greetings_enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 1, ?, ?)`
+        )
+        .run(newId('cbp'), businessId, ownerUserId, ownerDateOfBirth, profileNow, profileNow);
 
       await tx
         .prepare(`UPDATE businesses SET owner_user_id = ?, updated_at = ? WHERE id = ?`)

@@ -113,6 +113,7 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         ownerName: 'Chidi Okafor',
         ownerEmail: 'ceo@crescentbay.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'enterprise',
         startMode: 'pay_now',
       })
@@ -269,13 +270,13 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
     );
     bmBCookie = bmBChg.cookies.get(SESSION_COOKIE_NAME)?.value || '';
 
-    // Products A & B
+    // Products A & B (created by operational General Manager)
     const pARes = await managerProductsPostRoute(
       makeJsonReq(
         'http://localhost/api/manager/products',
         'POST',
         { departmentId: deptAId, name: 'Lagos Jollof', sellingPrice: 5000, openingQty: 25 },
-        ceoCookie
+        gmCookie
       )
     );
     expect(pARes.status).toBe(201);
@@ -286,7 +287,7 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         'http://localhost/api/manager/products',
         'POST',
         { departmentId: deptBId, name: 'Abuja Suya', sellingPrice: 6000, openingQty: 25 },
-        ceoCookie
+        gmCookie
       )
     );
     expect(pBRes.status).toBe(201);
@@ -297,7 +298,7 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         'http://localhost/api/manager/products',
         'POST',
         { departmentId: deptBId, name: 'Raw Beef B', sellingPrice: 2000, openingQty: 50, productType: 'ingredient' },
-        ceoCookie
+        gmCookie
       )
     );
     expect(ingBRes.status).toBe(201);
@@ -309,7 +310,7 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         'http://localhost/api/manager/products',
         'POST',
         { kind: 'room_category', branchId: branchBId, name: 'Abuja Suite', basePrice: 80000 },
-        ceoCookie
+        gmCookie
       )
     );
     expect(catRes.status).toBe(201);
@@ -320,7 +321,7 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         'http://localhost/api/manager/products',
         'POST',
         { kind: 'room', branchId: branchBId, categoryId: catBId, roomNumber: 'ABJ-201', pricePerNight: 80000 },
-        ceoCookie
+        gmCookie
       )
     );
     expect(rmRes.status).toBe(201);
@@ -331,7 +332,7 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         'http://localhost/api/manager/products',
         'POST',
         { kind: 'table', branchId: branchAId, tableNumber: 'TA-1', capacity: 4 },
-        ceoCookie
+        gmCookie
       )
     );
     expect(tblARes.status).toBe(201);
@@ -344,19 +345,19 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         'http://localhost/api/manager/products',
         'POST',
         { kind: 'table', branchId: branchBId, tableNumber: 'TB-1', capacity: 4 },
-        ceoCookie
+        gmCookie
       )
     );
     expect(tblBRes.status).toBe(201);
     tableBId = (await tblBRes.json()).id;
 
-    // Zone B & Rider B
+    // Zone B & Rider B (created by operational General Manager)
     const zBRes = await deliveryZonePostRoute(
       makeJsonReq(
         'http://localhost/api/manager/delivery/zones',
         'POST',
         { branchId: branchBId, name: 'Wuse II Zone', deliveryFee: 2500 },
-        ceoCookie
+        gmCookie
       )
     );
     expect(zBRes.status).toBe(201);
@@ -374,7 +375,7 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
           branchId: branchBId,
           riderType: 'in_house',
         },
-        ceoCookie
+        gmCookie
       )
     );
     expect(rBRes.status).toBe(201);
@@ -701,7 +702,7 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         'http://localhost/api/manager/menu',
         'POST',
         { action: 'adopt_catalogue', branchId: branchAId, departmentId: deptBId, selections: [] },
-        ceoCookie
+        gmCookie
       )
     );
     expect(badAdopt.status).toBe(400);
@@ -1100,7 +1101,7 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         'http://localhost/api/manager/procurement',
         'POST',
         { kind: 'supplier_invoice', branchId: branchBId, supplierId: supId, subtotal: 45000 },
-        ceoCookie
+        gmCookie
       )
     );
     expect(invBRes.status).toBe(201);
@@ -1122,7 +1123,7 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         'http://localhost/api/manager/purchase-orders',
         'POST',
         { departmentId: deptAId, supplierId: supId, items: [{ productId: prodBId, quantity: 5, unitCost: 3000 }] },
-        ceoCookie
+        gmCookie
       )
     );
     expect(badPo.status).toBe(400);
@@ -1500,7 +1501,7 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         'http://localhost/api/staff/cashier',
         'POST',
         { action: 'open', departmentId: deptBId, openingCash: 5000 },
-        ceoCookie
+        gmCookie
       )
     );
     expect(openBRes.status).toBe(201);
@@ -1521,7 +1522,7 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         'http://localhost/api/staff/cashier',
         'POST',
         { action: 'open', departmentId: deptA2Id, openingCash: 2000 },
-        ceoCookie
+        gmCookie
       )
     );
     expect(openA2Res.status).toBe(201);
@@ -1675,7 +1676,7 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         `http://localhost/api/accountant/folios/${mixedFolioId}/pay`,
         'POST',
         { payments: [{ method: 'cash', amount: 3000 }] },
-        ceoCookie
+        gmCookie
       ),
       { params: Promise.resolve({ id: mixedFolioId }) }
     );
@@ -1804,7 +1805,7 @@ describe('Phase B Audit Remediation — Security, Concurrency, Delegation & UI R
         'http://localhost/api/manager/delivery/riders',
         'POST',
         { fullName: 'No Branch Rider', phone: '+2348055566677', vehicleType: 'bike' },
-        ceoCookie
+        gmCookie
       )
     );
     expect(riderNoBranch.status).toBe(400);

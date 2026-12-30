@@ -79,6 +79,7 @@ describe('Centralized Customer Database, Departmental Billing, Accountant Portal
         ownerName: 'Chief Meridian',
         ownerEmail: 'ceo@meridian.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     const dataA = await regA.json();
@@ -97,6 +98,7 @@ describe('Centralized Customer Database, Departmental Billing, Accountant Portal
         ownerName: 'Rival CEO',
         ownerEmail: 'ceo@rival.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     bizBCookie = regB.cookies.get(SESSION_COOKIE_NAME)?.value || '';

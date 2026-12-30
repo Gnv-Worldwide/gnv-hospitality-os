@@ -203,6 +203,7 @@ export async function storeValidatedUpload(params: {
   businessId?: string | null;
   visibility: 'public' | 'private';
   privateKind?: 'guest_id' | 'private_doc';
+  assetPrefix?: string;
   userId?: string | null;
 }): Promise<StoredMediaResult> {
   if (!params.bytes || params.bytes.byteLength === 0) {
@@ -322,8 +323,11 @@ export async function storeValidatedUpload(params: {
     };
   }
 
-  // Public business/menu brand asset
-  const filename = `${safeBiz}-${randomHex}.${inspected.ext}`;
+  // Public business/menu/room brand asset (optionally tenant-prefixed e.g. rooms-<biz>-...)
+  const cleanPrefix = (params.assetPrefix || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  const filename = cleanPrefix
+    ? `${cleanPrefix}-${safeBiz}-${randomHex}.${inspected.ext}`
+    : `${safeBiz}-${randomHex}.${inspected.ext}`;
   const sb = getSupabaseStorageRuntimeConfig('public_asset');
   if (sb) {
     await ensureSupabaseBucket(sb, true);

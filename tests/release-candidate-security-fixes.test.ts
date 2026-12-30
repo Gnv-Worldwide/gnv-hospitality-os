@@ -70,6 +70,7 @@ describe('HOSPITALITY OS — Release Candidate Security & Integrity Fixes', () =
         ownerName: 'Chinedu Eze',
         ownerEmail: 'ceo@rcharbour.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     const regJson = await reg.json();

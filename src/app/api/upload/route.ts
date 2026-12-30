@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, withPlatformAdminTransaction, withTenantTransaction } from '@/lib/db/client';
-import { getCurrentSession } from '@/lib/auth/session';
+import {
+  assertNotCeoOperationalWrite,
+  getCurrentSession,
+  requirePermission,
+} from '@/lib/auth/session';
+import { PERMISSIONS } from '@/lib/auth/permissions';
 import { recordAuditLog } from '@/lib/domain/audit';
 import { storeValidatedUpload } from '@/lib/storage/media';
 import { checkRequestRateLimit } from '@/lib/utils/rate-limit';
@@ -29,10 +34,12 @@ export async function POST(req: NextRequest) {
     const formData = await req.formData();
     const file = formData.get('file');
     const purpose = String(formData.get('purpose') || 'brand_asset').trim();
+    const isRoomImagePurpose = purpose === 'room_image';
     const requestedPrivate =
       String(formData.get('visibility') || '') === 'private' ||
       purpose === 'transfer_proof' ||
       purpose === 'private_document' ||
+      purpose === 'damage_evidence' ||
       purpose === 'guest_id';
 
     if (!(file instanceof File)) {
@@ -41,6 +48,22 @@ export async function POST(req: NextRequest) {
 
     assertUploadedFilesWithinLimits([{ size: file.size, name: file.name }], MAX_FILE_UPLOAD_BYTES);
     assertFormDataTotalWithinLimit(formData);
+
+    if (isRoomImagePurpose) {
+      if (!session || !session.businessId) {
+        return NextResponse.json(
+          { error: 'Authenticated tenant session is required for room image uploads.' },
+          { status: 401 }
+        );
+      }
+      assertNotCeoOperationalWrite(session, 'upload room images');
+      requirePermission(session, PERMISSIONS.ROOMS_MANAGE);
+    }
+
+    if (purpose === 'damage_evidence' && session && session.businessId) {
+      assertNotCeoOperationalWrite(session, 'submit damaged goods reports');
+      requirePermission(session, PERMISSIONS.INVENTORY_WASTAGE);
+    }
 
     if (requestedPrivate && (!session || !session.businessId)) {
       return NextResponse.json(
@@ -56,6 +79,7 @@ export async function POST(req: NextRequest) {
       businessId: session?.businessId || null,
       visibility: requestedPrivate ? 'private' : 'public',
       privateKind: requestedPrivate ? (purpose === 'guest_id' ? 'guest_id' : 'private_doc') : undefined,
+      assetPrefix: isRoomImagePurpose ? 'rooms' : undefined,
       userId: session?.userId || null,
     });
 

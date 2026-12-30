@@ -120,6 +120,7 @@ describe('Phase 6A.3: Accountant Branch Isolation, RBAC & Transfer Atomicity', (
           ownerEmail: 'ceo@meridianhorizon.test',
           ownerPhone: '+2348021113301',
           ownerPassword: 'MeridianPassword6A3!',
+          ownerDateOfBirth: '1988-05-14',
           startMode: 'trial',
           requireEmailVerification: false,
         })
@@ -140,6 +141,7 @@ describe('Phase 6A.3: Accountant Branch Isolation, RBAC & Transfer Atomicity', (
           ownerEmail: 'ceo@crestlinedining.test',
           ownerPhone: '+2348021113302',
           ownerPassword: 'CrestlinePassword6A3!',
+          ownerDateOfBirth: '1988-05-14',
           startMode: 'trial',
           requireEmailVerification: false,
         })

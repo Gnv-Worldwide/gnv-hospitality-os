@@ -59,6 +59,8 @@ export function EnterpriseOperationsPanel({
   const [hkForm, setHkForm] = useState({ roomId: '', taskType: 'turnover', priority: 'normal', notes: '' });
   const [mntForm, setMntForm] = useState({ roomId: '', title: '', description: '', priority: 'medium' });
 
+  const firstBranchId = branches[0]?.id || '';
+
   const loadAll = useCallback(async () => {
     const [hrR, procR, hotR, supR] = await Promise.all([
       fetch('/api/manager/hr', { cache: 'no-store' }),
@@ -69,31 +71,31 @@ export function EnterpriseOperationsPanel({
     if (hrR.ok) {
       const h = await hrR.json();
       setHrData(h);
-      if (h.employees?.length > 0 && !schedForm.employeeId) {
-        setSchedForm((s) => ({ ...s, employeeId: h.employees[0].id }));
+      if (h.employees?.length > 0) {
+        setSchedForm((s) => (s.employeeId ? s : { ...s, employeeId: h.employees[0].id }));
       }
     }
     if (procR.ok) setProcData(await procR.json());
     if (hotR.ok) {
       const ho = await hotR.json();
       setHotelData(ho);
-      if (ho.rooms?.length > 0 && !hkForm.roomId) {
-        setHkForm((f) => ({ ...f, roomId: ho.rooms[0].id }));
-        setMntForm((f) => ({ ...f, roomId: ho.rooms[0].id }));
+      if (ho.rooms?.length > 0) {
+        setHkForm((f) => (f.roomId ? f : { ...f, roomId: ho.rooms[0].id }));
+        setMntForm((f) => (f.roomId ? f : { ...f, roomId: ho.rooms[0].id }));
       }
     }
     if (supR.ok) {
       const sj = await supR.json();
       setSuppliers(sj.suppliers || []);
-      if (sj.suppliers?.length > 0 && !invForm.supplierId) {
-        setInvForm((f) => ({ ...f, supplierId: sj.suppliers[0].id }));
+      if (sj.suppliers?.length > 0) {
+        setInvForm((f) => (f.supplierId ? f : { ...f, supplierId: sj.suppliers[0].id }));
       }
     }
-    if (branches.length > 0 && !prForm.branchId) {
-      setPrForm((f) => ({ ...f, branchId: branches[0].id }));
-      setInvForm((f) => ({ ...f, branchId: branches[0].id }));
+    if (firstBranchId) {
+      setPrForm((f) => (f.branchId ? f : { ...f, branchId: firstBranchId }));
+      setInvForm((f) => (f.branchId ? f : { ...f, branchId: firstBranchId }));
     }
-  }, [branches, hkForm.roomId, invForm.supplierId, prForm.branchId, schedForm.employeeId]);
+  }, [firstBranchId]);
 
   useEffect(() => {
     loadAll();

@@ -9,6 +9,8 @@ process.env.HOSPITALITY_DB_PATH = TEST_DB_PATH;
 process.env.CRON_SECRET = 'upload_hardening_cron_secret_1234567890';
 
 import { closeDbForTest, getDb, newId } from '@/lib/db/client';
+import { hashPassword } from '@/lib/auth/crypto';
+import { ROLE_DEFAULT_PERMISSIONS } from '@/lib/auth/permissions';
 import { ensureGnvPlatformBaseline } from '@/lib/db/seed';
 import { SESSION_COOKIE_NAME } from '@/lib/auth/session';
 import {
@@ -85,6 +87,7 @@ describe('HOSPITALITY OS — Pre-Cutover Upload Hardening & Security Boundaries'
   let bizAId = '';
   let bizABranchId = '';
   let bizACeoCookie = '';
+  let bizAMgrCookie = '';
   let bizACeoUserId = '';
   let bizBId = '';
   let bizBCeoCookie = '';
@@ -120,6 +123,7 @@ describe('HOSPITALITY OS — Pre-Cutover Upload Hardening & Security Boundaries'
         ownerName: 'Adaora Nwosu',
         ownerEmail: 'ceo-a@savannahpalms.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     const jA = await regA.json();
@@ -148,6 +152,30 @@ describe('HOSPITALITY OS — Pre-Cutover Upload Hardening & Security Boundaries'
       ).cookies.get(SESSION_COOKIE_NAME)?.value || '';
     expect(bizACeoCookie).toBeTruthy();
 
+    const mgrAId = newId('usr');
+    await db
+      .prepare(
+        `INSERT INTO users (id, email, phone, password_hash, full_name, portal_type, email_verified, must_change_password)
+         VALUES (?, 'gm-a@savannahpalms.test', '+2348051001199', ?, 'Operational GM', 'staff', 1, 0)`
+      )
+      .run(mgrAId, hashPassword('ManagerPass123!'));
+    await db
+      .prepare(
+        `INSERT INTO employees (id, user_id, business_id, branch_id, department_id, role, employee_code, permissions_json)
+         VALUES (?, ?, ?, ?, NULL, 'manager', 'SP-GM1', ?)`
+      )
+      .run(newId('emp'), mgrAId, bizAId, bizABranchId, JSON.stringify(ROLE_DEFAULT_PERMISSIONS.manager));
+    bizAMgrCookie =
+      (
+        await loginRoute(
+          makeJsonReq('http://localhost/api/auth/login', 'POST', {
+            email: 'gm-a@savannahpalms.test',
+            password: 'ManagerPass123!',
+          })
+        )
+      ).cookies.get(SESSION_COOKIE_NAME)?.value || '';
+    expect(bizAMgrCookie).toBeTruthy();
+
     // Business B
     const regB = await registerBusinessRoute(
       makeJsonReq('http://localhost/api/businesses/register', 'POST', {
@@ -162,6 +190,7 @@ describe('HOSPITALITY OS — Pre-Cutover Upload Hardening & Security Boundaries'
         ownerName: 'Emeka Okafor',
         ownerEmail: 'ceo-b@creeksidelounge.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     const jB = await regB.json();
@@ -508,7 +537,7 @@ describe('HOSPITALITY OS — Pre-Cutover Upload Hardening & Security Boundaries'
     const createRes = await maintenancePost(
       new NextRequest('http://localhost/api/manager/maintenance', {
         method: 'POST',
-        headers: { cookie: `${SESSION_COOKIE_NAME}=${bizACeoCookie}` },
+        headers: { cookie: `${SESSION_COOKIE_NAME}=${bizAMgrCookie}` },
         body: createFd,
       })
     );
@@ -559,7 +588,7 @@ describe('HOSPITALITY OS — Pre-Cutover Upload Hardening & Security Boundaries'
     const vidRes = await maintenancePost(
       new NextRequest('http://localhost/api/manager/maintenance', {
         method: 'POST',
-        headers: { cookie: `${SESSION_COOKIE_NAME}=${bizACeoCookie}` },
+        headers: { cookie: `${SESSION_COOKIE_NAME}=${bizAMgrCookie}` },
         body: vidFd,
       })
     );
@@ -574,7 +603,7 @@ describe('HOSPITALITY OS — Pre-Cutover Upload Hardening & Security Boundaries'
     const overPatchRes = await maintenancePatch(
       new NextRequest('http://localhost/api/manager/maintenance', {
         method: 'PATCH',
-        headers: { cookie: `${SESSION_COOKIE_NAME}=${bizACeoCookie}` },
+        headers: { cookie: `${SESSION_COOKIE_NAME}=${bizAMgrCookie}` },
         body: overPatchFd,
       })
     );
@@ -590,7 +619,7 @@ describe('HOSPITALITY OS — Pre-Cutover Upload Hardening & Security Boundaries'
     const aggRes = await maintenancePost(
       new NextRequest('http://localhost/api/manager/maintenance', {
         method: 'POST',
-        headers: { cookie: `${SESSION_COOKIE_NAME}=${bizACeoCookie}` },
+        headers: { cookie: `${SESSION_COOKIE_NAME}=${bizAMgrCookie}` },
         body: aggFd,
       })
     );

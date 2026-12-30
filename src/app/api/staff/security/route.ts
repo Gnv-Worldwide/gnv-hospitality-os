@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb, newId, nowIso, withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
+  assertNotCeoOperationalWrite,
   AuthError,
   buildSqlBranchFilter,
   hasPermission,
@@ -115,6 +116,7 @@ export async function POST(req: NextRequest) {
     const now = nowIso();
     await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'create routine gate or patrol security logs');
       await assertBranchAccessOrAlert(session, branchId, 'create security log', { tx });
       await assertBranchOperational(tx, session.businessId, branchId, 'security operations');
       await tx

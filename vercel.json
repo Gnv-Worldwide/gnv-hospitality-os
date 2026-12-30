@@ -25,6 +25,10 @@
     {
       "path": "/api/cron/refund-recovery",
       "schedule": "0 3 * * *"
+    },
+    {
+      "path": "/api/cron/birthdays",
+      "schedule": "0 6 * * *"
     }
   ]
 }

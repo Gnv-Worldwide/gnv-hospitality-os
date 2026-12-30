@@ -3,6 +3,7 @@ import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
+  assertNotCeoOperationalWrite,
   requirePermission,
   requireSession,
   requireTenantStaffSession,
@@ -61,6 +62,7 @@ export async function POST(req: NextRequest) {
     const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
     const result = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'modify live staff menu item availability');
       const prod = (await tx
         .prepare(`SELECT id, branch_id, department_id FROM products WHERE id = ? AND business_id = ?`)
         .get(String(body.productId || ''), session.businessId)) as

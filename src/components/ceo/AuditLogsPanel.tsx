@@ -13,11 +13,17 @@ export function AuditLogsPanel({
   const [totalPages, setTotalPages] = useState(1);
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [entityType, setEntityType] = useState('');
   const [branchId, setBranchId] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search), 300);
+    return () => clearTimeout(t);
+  }, [search]);
 
   const loadLogs = useCallback(async () => {
     setLoading(true);
@@ -25,7 +31,7 @@ export function AuditLogsPanel({
       const sp = new URLSearchParams();
       sp.set('page', String(page));
       sp.set('limit', '25');
-      if (search.trim()) sp.set('search', search.trim());
+      if (debouncedSearch.trim()) sp.set('search', debouncedSearch.trim());
       if (entityType) sp.set('entityType', entityType);
       if (branchId) sp.set('branchId', branchId);
       if (dateFrom) sp.set('dateFrom', dateFrom);
@@ -41,7 +47,7 @@ export function AuditLogsPanel({
     } finally {
       setLoading(false);
     }
-  }, [page, search, entityType, branchId, dateFrom, dateTo]);
+  }, [page, debouncedSearch, entityType, branchId, dateFrom, dateTo]);
 
   useEffect(() => {
     loadLogs();

@@ -623,9 +623,10 @@ export async function sendSingleLoggedEmail(
 
     const retries = Number(logRow?.retry_count ?? 0);
     const maxRetries = Number(logRow?.max_retries ?? 3);
+    const backoffMs = 5 * 60_000 * Math.pow(2, Math.min(retries, 6));
     const nextRetry =
       retries < maxRetries
-        ? new Date(Date.now() + (retries + 1) * 5 * 60_000).toISOString()
+        ? new Date(Date.now() + backoffMs).toISOString()
         : null;
 
     await exec
@@ -1493,23 +1494,32 @@ export async function runEmailCentreSweep(db: DbClient, referenceDate: Date = ne
   });
 
   let campaignsTriggered = 0;
+  let failed = 0;
   for (const camp of dueCampaigns) {
-    await executeEmailCampaign(db, camp.id, {
-      userId: camp.created_by_user_id || 'usr_gnv_superadmin',
-      fullName: camp.created_by_name || 'GNV Scheduled Broadcaster',
-    });
-    campaignsTriggered += 1;
+    try {
+      await executeEmailCampaign(db, camp.id, {
+        userId: camp.created_by_user_id || 'usr_gnv_superadmin',
+        fullName: camp.created_by_name || 'GNV Scheduled Broadcaster',
+      });
+      campaignsTriggered += 1;
+    } catch {
+      failed += 1;
+    }
   }
 
   let retriedCount = 0;
   for (const r of dueRetries) {
-    const res = await retryFailedEmailLogs(
-      db,
-      { logId: r.id },
-      { userId: 'usr_gnv_superadmin', fullName: 'GNV Email Retry Scheduler' }
-    );
-    retriedCount += res.retried;
+    try {
+      const res = await retryFailedEmailLogs(
+        db,
+        { logId: r.id },
+        { userId: 'usr_gnv_superadmin', fullName: 'GNV Email Retry Scheduler' }
+      );
+      retriedCount += res.retried;
+    } catch {
+      failed += 1;
+    }
   }
 
-  return { campaignsTriggered, retriedCount, provider: getEmailProviderConfigStatus() };
+  return { campaignsTriggered, retriedCount, failed, provider: getEmailProviderConfigStatus() };
 }

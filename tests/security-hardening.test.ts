@@ -110,6 +110,7 @@ describe('HOSPITALITY OS — Security Hardening & Identification Data Protection
         ownerName: 'Chidi Obi',
         ownerEmail: 'ceo@savannahcrown.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     expect(regA.status).toBe(201);
@@ -239,6 +240,7 @@ describe('HOSPITALITY OS — Security Hardening & Identification Data Protection
         ownerName: 'Bola Ade',
         ownerEmail: 'ceo@atlanticcrest.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     expect(regB.status).toBe(201);
@@ -276,6 +278,7 @@ describe('HOSPITALITY OS — Security Hardening & Identification Data Protection
         ownerName: 'Seyi Balogun',
         ownerEmail: 'owner@bukaexpress.test',
         ownerPassword: 'Password123!',
+        ownerDateOfBirth: '1988-05-14',
       })
     );
     expect(regR.status).toBe(201);

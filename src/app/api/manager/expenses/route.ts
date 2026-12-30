@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { newId, withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
+  assertNotCeoOperationalWrite,
   buildSqlBranchFilter,
   requireManagementSession,
   requirePermission,
@@ -79,6 +80,7 @@ export async function POST(req: NextRequest) {
       await assertSubscriptionAccess(tx, session.businessId, {
         feature: SAAS_FEATURES.EXPENSE_MANAGEMENT,
       });
+      assertNotCeoOperationalWrite(session, 'submit operational expenses (use Expense Approvals to approve/reject requests)');
       await assertBranchAccessOrAlert(session, branchId, 'record expense', { tx });
       await assertBranchOperational(tx, session.businessId, branchId, 'expense recording', {
         allowTemporarilyClosed: true,

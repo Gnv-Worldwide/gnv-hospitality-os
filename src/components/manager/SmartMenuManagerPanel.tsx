@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Calendar,
@@ -14,6 +14,7 @@ import {
   Plus,
   Search,
   Sparkles,
+  Trash2,
   UtensilsCrossed,
   XCircle,
 } from 'lucide-react';
@@ -132,6 +133,14 @@ export function SmartMenuManagerPanel({
   const [draftPrep, setDraftPrep] = useState<Record<string, string>>({});
   const [selectedCatIds, setSelectedCatIds] = useState<Record<string, boolean>>({});
   const [adoptScheduled, setAdoptScheduled] = useState(false);
+  const [manageMenuItem, setManageMenuItem] = useState<EvaluatedItem | null>(null);
+  const [menuRemoveAction, setMenuRemoveAction] = useState<
+    'remove_from_department' | 'archive_item' | 'reassign_department' | 'delete_item'
+  >('remove_from_department');
+  const [menuTargetDeptId, setMenuTargetDeptId] = useState('');
+  const [menuRemoveReason, setMenuRemoveReason] = useState('');
+  const menuAbortRef = useRef<AbortController | null>(null);
+  const catAbortRef = useRef<AbortController | null>(null);
 
   // Weekly Scheduler state
   const [selectedDay, setSelectedDay] = useState<number>(1); // Monday
@@ -174,52 +183,62 @@ export function SmartMenuManagerPanel({
   });
 
   const loadMenuOverview = useCallback(async () => {
+    menuAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    menuAbortRef.current = ctrl;
     try {
       const qs = branchId ? `?branchId=${encodeURIComponent(branchId)}` : '';
-      const res = await fetch(`/api/manager/menu${qs}`);
+      const res = await fetch(`/api/manager/menu${qs}`, { signal: ctrl.signal });
       if (res.ok) {
         const json = await res.json();
         setMenuData(json);
-        if (!assignForm.productId && json.evaluatedMenu?.length > 0) {
-          setAssignForm((f) => ({ ...f, productId: json.evaluatedMenu[0].id }));
-        }
-        if (!overrideForm.productId && json.evaluatedMenu?.length > 0) {
-          setOverrideForm((f) => ({ ...f, productId: json.evaluatedMenu[0].id }));
+        if (json.evaluatedMenu?.length > 0) {
+          setAssignForm((f) => (f.productId ? f : { ...f, productId: json.evaluatedMenu[0].id }));
+          setOverrideForm((f) => (f.productId ? f : { ...f, productId: json.evaluatedMenu[0].id }));
         }
       }
     } catch {
-      // transient network skip
+      // transient or aborted skip
     }
-  }, [branchId, assignForm.productId, overrideForm.productId]);
+  }, [branchId]);
 
   const loadCatalogue = useCallback(async () => {
+    catAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    catAbortRef.current = ctrl;
     try {
-      const params = new URLSearchParams({ mode: 'catalogue' });
+      const params = new URLSearchParams({ mode: 'catalogue', limit: '150' });
       if (catFilters.q) params.set('q', catFilters.q);
       if (catFilters.superCategory) params.set('superCategory', catFilters.superCategory);
       if (catFilters.country) params.set('country', catFilters.country);
       if (catFilters.ingredient) params.set('ingredient', catFilters.ingredient);
       if (catFilters.meatFish) params.set('meatFish', catFilters.meatFish);
       if (catFilters.preparation) params.set('preparation', catFilters.preparation);
-      const res = await fetch(`/api/manager/menu?${params.toString()}`);
+      const res = await fetch(`/api/manager/menu?${params.toString()}`, { signal: ctrl.signal });
       if (res.ok) {
         const json = await res.json();
         setCatalogue(json.catalogue || []);
         setSuperCategories(json.superCategories || {});
       }
     } catch {
-      // transient skip
+      // transient or aborted skip
     }
   }, [catFilters]);
 
   useEffect(() => {
-    loadMenuOverview();
+    void loadMenuOverview();
+    return () => menuAbortRef.current?.abort();
   }, [loadMenuOverview]);
 
   useEffect(() => {
-    if (subTab === 'catalogue') {
-      loadCatalogue();
-    }
+    if (subTab !== 'catalogue') return;
+    const timer = setTimeout(() => {
+      void loadCatalogue();
+    }, 220);
+    return () => {
+      clearTimeout(timer);
+      catAbortRef.current?.abort();
+    };
   }, [subTab, loadCatalogue]);
 
   useEffect(() => {
@@ -425,35 +444,52 @@ export function SmartMenuManagerPanel({
                       )}
                     </td>
                     <td className="py-2.5">
-                      {Number(item.sold_out_manual) === 1 ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {Number(item.sold_out_manual) === 1 ? (
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() =>
+                              runMenuAction(
+                                { action: 'toggle_availability', productId: item.id, available: true },
+                                `${item.name} marked AVAILABLE on customer menu.`
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold"
+                          >
+                            <CheckCircle2 className="w-3 h-3" /> Mark Available
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() =>
+                              runMenuAction(
+                                { action: 'toggle_availability', productId: item.id, available: false, reason: 'Kitchen/Manager marked sold out' },
+                                `${item.name} marked SOLD OUT.`
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-500/40 text-rose-400 hover:bg-rose-500/10 font-semibold"
+                          >
+                            <XCircle className="w-3 h-3" /> Mark Sold Out
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={loading}
-                          onClick={() =>
-                            runMenuAction(
-                              { action: 'toggle_availability', productId: item.id, available: true },
-                              `${item.name} marked AVAILABLE on customer menu.`
-                            )
-                          }
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold"
+                          onClick={() => {
+                            setManageMenuItem(item);
+                            setMenuRemoveAction('remove_from_department');
+                            setMenuTargetDeptId(
+                              departments.find((d) => d.name !== item.department_name)?.id || ''
+                            );
+                            setMenuRemoveReason('');
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[var(--border-subtle)] text-amber-300 hover:bg-amber-500/10 font-semibold"
                         >
-                          <CheckCircle2 className="w-3 h-3" /> Mark Available
+                          <Trash2 className="w-3 h-3" /> Remove / Move
                         </button>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={loading}
-                          onClick={() =>
-                            runMenuAction(
-                              { action: 'toggle_availability', productId: item.id, available: false, reason: 'Kitchen/Manager marked sold out' },
-                              `${item.name} marked SOLD OUT.`
-                            )
-                          }
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-500/40 text-rose-400 hover:bg-rose-500/10 font-semibold"
-                        >
-                          <XCircle className="w-3 h-3" /> Mark Sold Out
-                        </button>
-                      )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -1197,6 +1233,81 @@ export function SmartMenuManagerPanel({
             <Plus className="w-4 h-4" /> Create Private Business Item
           </button>
         </form>
+      )}
+
+      {manageMenuItem && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 text-xs">
+            <h4 className="text-sm font-semibold">Remove / Move Department Menu Item</h4>
+            <p className="text-[var(--text-secondary)]">
+              Item: <strong className="text-white">{manageMenuItem.name}</strong> (Currently in <strong>{manageMenuItem.department_name}</strong>)
+            </p>
+            <select
+              value={menuRemoveAction}
+              onChange={(e) => setMenuRemoveAction(e.target.value as typeof menuRemoveAction)}
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+            >
+              <option value="remove_from_department">Remove from {manageMenuItem.department_name} Menu (Archive)</option>
+              <option value="reassign_department">Move to Correct Department (e.g. Kitchen / Restaurant)</option>
+              <option value="archive_item">Archive Item</option>
+              <option value="delete_item">Permanently Delete Custom Record (If No Order/Stock History)</option>
+            </select>
+            {menuRemoveAction === 'reassign_department' && (
+              <select
+                value={menuTargetDeptId}
+                onChange={(e) => setMenuTargetDeptId(e.target.value)}
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+              >
+                <option value="">Select Target Department...</option>
+                {departments.map((d) => (
+                  <option key={d.id} value={d.id}>{d.name} ({d.type})</option>
+                ))}
+              </select>
+            )}
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] text-amber-200">
+              {menuRemoveAction === 'delete_item'
+                ? 'Deletes this custom entry ONLY if it has zero historical orders or stock movements. The Global Food & Beverage Catalogue is never altered.'
+                : menuRemoveAction === 'reassign_department'
+                  ? 'Moves this item cleanly from its current department (such as Bar) to the selected department while keeping history intact.'
+                  : 'Safely unassigns & archives this item from the department menu while preserving historical transactions, inventory ledger records, and the Global Catalogue.'}
+            </div>
+            <input
+              placeholder="Reason (e.g. Added to Bar by mistake)"
+              value={menuRemoveReason}
+              onChange={(e) => setMenuRemoveReason(e.target.value)}
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+            />
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setManageMenuItem(null)} className="px-3 py-1.5 rounded-xl border border-[var(--border-subtle)]">
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={async () => {
+                  const target = manageMenuItem;
+                  setManageMenuItem(null);
+                  await runMenuAction(
+                    {
+                      action: menuRemoveAction,
+                      productId: target.id,
+                      targetDepartmentId: menuTargetDeptId || undefined,
+                      reason: menuRemoveReason,
+                    },
+                    menuRemoveAction === 'reassign_department'
+                      ? `"${target.name}" moved to the selected department cleanly.`
+                      : menuRemoveAction === 'delete_item'
+                        ? `"${target.name}" deleted cleanly (Global Catalogue preserved).`
+                        : `"${target.name}" removed from ${target.department_name} cleanly (history & Global Catalogue preserved).`
+                  );
+                }}
+                className="px-4 py-1.5 rounded-xl bg-rose-600 text-white font-semibold"
+              >
+                Confirm
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

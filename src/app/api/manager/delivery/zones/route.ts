@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
+  assertNotCeoOperationalWrite,
   getAuthorizedBranchIds,
   requirePermission,
   requireSession,
@@ -50,6 +51,7 @@ export async function POST(req: NextRequest) {
     const targetBranchId = String(body.branchId || session.branchId || '');
     const zone = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'create delivery zones');
       await assertBranchAccessOrAlert(session, targetBranchId, 'create delivery zone', { tx });
       await assertBranchOperational(tx, session.businessId, targetBranchId, 'delivery zone creation', {
         allowTemporarilyClosed: true,
@@ -95,6 +97,7 @@ export async function PATCH(req: NextRequest) {
     const zoneId = String(body.id).trim();
     const outcome = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'modify delivery zones');
       const existingZone = (await tx
         .prepare(`SELECT id, branch_id FROM delivery_zones WHERE id = ? AND business_id = ? LIMIT 1`)
         .get(zoneId, session.businessId)) as { id: string; branch_id: string } | undefined;

@@ -33,8 +33,11 @@ export async function GET(req: NextRequest) {
         .all() as Promise<Array<Record<string, unknown>>>,
       db
         .prepare(
-          `SELECT r.id, r.business_id, r.branch_id, r.room_number, r.floor, r.price_per_night, r.description, r.images_json, r.status,
-                  rc.name AS category_name, rc.max_occupancy, rc.amenities_json,
+          `SELECT r.id, r.business_id, r.branch_id, r.room_number, r.room_name, r.floor, r.price_per_night, r.description,
+                  r.bed_type, r.max_occupancy, r.facilities_json, r.primary_image_url, r.images_json, r.status,
+                  rc.name AS category_name, rc.max_occupancy AS category_max_occupancy,
+                  rc.bed_type AS category_bed_type, rc.amenities_json AS category_amenities_json,
+                  rc.image_url AS category_image_url,
                   b.name AS business_name, b.slug AS business_slug, b.currency, b.tax_rate, b.service_charge_rate,
                   br.name AS branch_name, br.city, br.state
            FROM rooms r
@@ -111,27 +114,38 @@ export async function GET(req: NextRequest) {
       (b) => ['Bars', 'Clubs', 'Lounges'].includes(b.category) || b.services.some((s) => /bar|cocktail|lounge/i.test(s))
     );
 
-    const availableRooms = roomsRaw.map((rm) => ({
-      id: String(rm.id),
-      businessId: String(rm.business_id),
-      businessName: String(rm.business_name),
-      businessSlug: String(rm.business_slug),
-      branchId: String(rm.branch_id),
-      branchName: String(rm.branch_name),
-      city: String(rm.city || ''),
-      state: String(rm.state || ''),
-      roomNumber: String(rm.room_number),
-      categoryName: String(rm.category_name),
-      maxOccupancy: Number(rm.max_occupancy || 2),
-      amenities: safeJsonParse<string[]>(rm.amenities_json, []),
-      images: safeJsonParse<string[]>(rm.images_json, []),
-      pricePerNight: Number(rm.price_per_night || 0),
-      currency: String(rm.currency || 'NGN'),
-      taxRate: Number(rm.tax_rate || 0),
-      serviceChargeRate: Number(rm.service_charge_rate || 0),
-      description: String(rm.description || ''),
-      status: String(rm.status),
-    }));
+    const availableRooms = roomsRaw.map((rm) => {
+      const imgs = safeJsonParse<string[]>(rm.images_json, []);
+      const fallbackImg = String(rm.primary_image_url || rm.category_image_url || '').trim();
+      const orderedImages = imgs.length > 0 ? imgs : fallbackImg ? [fallbackImg] : [];
+      const facs = safeJsonParse<string[]>(rm.facilities_json, []);
+      const catFacs = safeJsonParse<string[]>(rm.category_amenities_json, []);
+      return {
+        id: String(rm.id),
+        businessId: String(rm.business_id),
+        businessName: String(rm.business_name),
+        businessSlug: String(rm.business_slug),
+        branchId: String(rm.branch_id),
+        branchName: String(rm.branch_name),
+        city: String(rm.city || ''),
+        state: String(rm.state || ''),
+        roomNumber: String(rm.room_number),
+        roomName: String(rm.room_name || ''),
+        categoryName: String(rm.category_name),
+        maxOccupancy: Number(rm.max_occupancy || rm.category_max_occupancy || 2),
+        bedType: String(rm.bed_type || rm.category_bed_type || ''),
+        amenities: facs.length ? facs : catFacs,
+        facilities: facs.length ? facs : catFacs,
+        primaryImageUrl: String(rm.primary_image_url || orderedImages[0] || ''),
+        images: orderedImages,
+        pricePerNight: Number(rm.price_per_night || 0),
+        currency: String(rm.currency || 'NGN'),
+        taxRate: Number(rm.tax_rate || 0),
+        serviceChargeRate: Number(rm.service_charge_rate || 0),
+        description: String(rm.description || ''),
+        status: String(rm.status),
+      };
+    });
 
     const filteredItems = itemsRaw.filter((it) => {
       if (category && category !== 'All' && String(it.category_name).toLowerCase() !== category.toLowerCase()) {

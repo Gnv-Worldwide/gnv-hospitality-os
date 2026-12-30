@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
+  assertNotCeoOperationalWrite,
   requirePermission,
   requireSession,
   requireTenantStaffSession,
@@ -24,6 +25,7 @@ export async function PATCH(
 
     const result = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'resolve operational delivery issues');
       const issueRow = (await tx
         .prepare(
           `SELECT di.id, d.branch_id

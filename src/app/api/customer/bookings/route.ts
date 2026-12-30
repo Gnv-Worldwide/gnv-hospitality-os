@@ -26,7 +26,7 @@ export async function GET(req: NextRequest) {
     const raw = (await withCustomerTransaction(session.userId, session.customerId, (tx) =>
       tx
         .prepare(
-          `SELECT r.*, rm.room_number, rm.images_json, rc.name AS room_category, b.name AS business_name, b.slug AS business_slug, b.currency,
+          `SELECT r.*, rm.room_number, rm.room_name, rm.primary_image_url, rm.images_json, rc.name AS room_category, rc.image_url AS category_image_url, b.name AS business_name, b.slug AS business_slug, b.currency,
                   br.name AS branch_name, br.address AS branch_address,
                   gr.id AS guest_registration_id, gr.city AS guest_city, gr.country AS guest_country,
                   gr.id_type AS guest_id_type, gr.id_number_masked AS guest_id_masked

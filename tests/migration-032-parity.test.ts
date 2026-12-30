@@ -143,12 +143,12 @@ describe('Migration 032 Isolated Production Parity Verification (PostgreSQL 17.1
       const roleDiag = await inspectPgRuntimeRole(appPool);
       expect(roleDiag.restrictedRuntimeCompliant).toBe(true);
 
-      const checkReadinessAsRuntime = async () => {
+      const checkReadinessAsRuntime = async (scope: '032' | '033' = '032') => {
         const mc = await appPool!.connect();
         try {
           await mc.query('BEGIN READ ONLY');
           await mc.query('SET LOCAL ROLE hospitality_rls_enforced');
-          const res = await evaluatePgReadiness(mc);
+          const res = await evaluatePgReadiness(mc, { scope });
           await mc.query('COMMIT');
           return res;
         } finally {
@@ -215,10 +215,16 @@ describe('Migration 032 Isolated Production Parity Verification (PostgreSQL 17.1
       expect(pol032.with_check).toContain("current_setting('app.current_customer_id'::text, true)");
       expect(pol032.with_check).toContain('customer_folios');
 
-      const afterReadiness = await checkReadinessAsRuntime();
+      const afterReadiness = await checkReadinessAsRuntime('032');
       expect(afterReadiness.ready).toBe(true);
       expect(afterReadiness.reasons).toEqual([]);
       expect(afterReadiness.extendedSchemaDiag?.failedChecks).toEqual([]);
+
+      // Strict default Migration 033 scope must still fail closed on 032-only baseline
+      const readiness033On032 = await checkReadinessAsRuntime('033');
+      expect(readiness033On032.ready).toBe(false);
+      expect(readiness033On032.extendedSchemaDiag?.failedChecks).toContain('table:033:damaged_goods_reports');
+      expect(readiness033On032.extendedSchemaDiag?.failedChecks).toContain('table:033:cron_job_executions');
 
       // 8) Verify unauthorized roles (PUBLIC, anon, authenticated, service_role, bare hos_app_pool)
       const privRes = await ownerPool.query(`

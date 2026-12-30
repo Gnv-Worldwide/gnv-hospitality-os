@@ -311,6 +311,13 @@ export async function resolveSessionFromRawToken(rawToken: string): Promise<Auth
       }
     }
     const overrides = parsePermissionOverrides(row.permission_overrides_json);
+    if (
+      (row.role === 'manager' || row.role === 'branch_manager' || row.role === 'supervisor') &&
+      !permissions.includes(PERMISSIONS.TABLES_MANAGE) &&
+      !overrides.revokes.includes(PERMISSIONS.TABLES_MANAGE)
+    ) {
+      permissions = [...permissions, PERMISSIONS.TABLES_MANAGE];
+    }
     if (overrides.grants.length > 0 || overrides.revokes.length > 0) {
       permissions = applyPermissionOverrides(permissions, overrides);
     }
@@ -667,6 +674,13 @@ export async function getTrustedEmployeeAuthority(
       }
     }
     const overrides = parsePermissionOverrides(row.permission_overrides_json);
+    if (
+      (rawRole === 'manager' || rawRole === 'branch_manager' || rawRole === 'supervisor') &&
+      !permissions.includes(PERMISSIONS.TABLES_MANAGE) &&
+      !overrides.revokes.includes(PERMISSIONS.TABLES_MANAGE)
+    ) {
+      permissions = [...permissions, PERMISSIONS.TABLES_MANAGE];
+    }
     if (overrides.grants.length > 0 || overrides.revokes.length > 0) {
       permissions = applyPermissionOverrides(permissions, overrides);
     }
@@ -704,6 +718,19 @@ export async function getTrustedEmployeeAuthority(
 export function requirePermission(session: AuthSession, permission: Permission): void {
   if (!hasPermission(session, permission)) {
     throw new AuthError(`Missing required permission: ${permission}`, 403, 'FORBIDDEN_PERMISSION');
+  }
+}
+
+export function assertNotCeoOperationalWrite(
+  session: AuthSession,
+  operationDescription = 'perform routine operational modifications'
+): void {
+  if (isCeoAuthority(session)) {
+    throw new AuthError(
+      `CEO portal is restricted to executive monitoring and approvals. CEO cannot directly ${operationDescription}; delegate operational execution to an authorized manager or department staff.`,
+      403,
+      'CEO_MONITORING_ONLY'
+    );
   }
 }
 

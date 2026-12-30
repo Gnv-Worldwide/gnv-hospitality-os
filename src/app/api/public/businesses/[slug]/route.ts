@@ -93,8 +93,11 @@ export async function GET(
           ? Promise.resolve([] as Array<Record<string, unknown>>)
           : (tx
               .prepare(
-                `SELECT r.id, r.branch_id, r.room_number, r.floor, r.price_per_night, r.description, r.images_json, r.status,
-                        rc.name AS category_name, rc.max_occupancy, rc.amenities_json
+                `SELECT r.id, r.branch_id, r.room_number, r.room_name, r.floor, r.price_per_night, r.description,
+                        r.bed_type, r.max_occupancy, r.facilities_json, r.primary_image_url, r.images_json, r.status,
+                        rc.name AS category_name, rc.max_occupancy AS category_max_occupancy,
+                        rc.bed_type AS category_bed_type, rc.amenities_json AS category_amenities_json,
+                        rc.image_url AS category_image_url
                  FROM rooms r
                  JOIN room_categories rc ON rc.id = r.category_id
                  WHERE r.business_id = ? AND r.branch_id = ? AND r.is_active = 1
@@ -192,15 +195,24 @@ export async function GET(
         checkIn && checkOut
           ? rm.status !== 'maintenance' && !conflictedRoomIds.has(String(rm.id))
           : rm.status === 'available' || rm.status === 'reserved';
+      const imgs = safeJsonParse<string[]>(rm.images_json, []);
+      const fallbackImg = String(rm.primary_image_url || rm.category_image_url || '').trim();
+      const orderedImages = imgs.length > 0 ? imgs : fallbackImg ? [fallbackImg] : [];
+      const facs = safeJsonParse<string[]>(rm.facilities_json, []);
+      const catFacs = safeJsonParse<string[]>(rm.category_amenities_json, []);
       return {
         id: rm.id,
         branchId: rm.branch_id,
         roomNumber: rm.room_number,
+        roomName: String(rm.room_name || ''),
         floor: rm.floor,
         categoryName: rm.category_name,
-        maxOccupancy: rm.max_occupancy,
-        amenities: safeJsonParse<string[]>(rm.amenities_json, []),
-        images: safeJsonParse<string[]>(rm.images_json, []),
+        maxOccupancy: Number(rm.max_occupancy || rm.category_max_occupancy || 2),
+        bedType: String(rm.bed_type || rm.category_bed_type || ''),
+        amenities: facs.length ? facs : catFacs,
+        facilities: facs.length ? facs : catFacs,
+        primaryImageUrl: String(rm.primary_image_url || orderedImages[0] || ''),
+        images: orderedImages,
         pricePerNight: rm.price_per_night,
         description: rm.description,
         status: rm.status,

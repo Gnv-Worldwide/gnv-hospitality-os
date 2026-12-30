@@ -128,6 +128,7 @@ describe('Stage 2: Root Control Centre, GNV Staff Portal, Super Admin Extension 
         ownerName: 'Yemi Harbour',
         ownerEmail: 'ceo@lagosharbour.test',
         ownerPassword: 'CeoPassword123!',
+        ownerDateOfBirth: '1988-05-14',
         address: '2 Marina Rd',
         city: 'Lagos',
         state: 'Lagos',

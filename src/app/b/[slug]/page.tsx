@@ -31,6 +31,7 @@ import {
   PaymentVerificationModal,
   PendingGatewaySession,
 } from '@/components/customer/PaymentVerificationModal';
+import { RoomGalleryModal } from '@/components/customer/RoomGalleryModal';
 import { GuestRegistrationFormSection } from '@/components/booking/GuestRegistrationFormSection';
 import { BrandLogo } from '@/components/ui/BrandLogo';
 import {
@@ -44,10 +45,14 @@ interface RoomItem {
   id: string;
   branchId: string;
   roomNumber: string;
+  roomName?: string;
   floor: string;
   categoryName: string;
+  bedType?: string;
   maxOccupancy: number;
   amenities: string[];
+  facilities?: string[];
+  primaryImageUrl?: string;
   images: string[];
   pricePerNight: number;
   description: string;
@@ -141,6 +146,7 @@ function PublicBusinessContent() {
 
   // Room booking modal state
   const [bookingRoom, setBookingRoom] = useState<RoomItem | null>(null);
+  const [galleryRoom, setGalleryRoom] = useState<RoomItem | null>(null);
   const [guestForm, setGuestForm] = useState<GuestRegistrationFormValue>(() => createEmptyGuestRegistrationValue());
   const [guestFieldErrors, setGuestFieldErrors] = useState<Record<string, string>>({});
   const [bookingModalError, setBookingModalError] = useState<string | null>(null);
@@ -1196,11 +1202,51 @@ function PublicBusinessContent() {
                       className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden flex flex-col justify-between"
                     >
                       <div>
-                        <img
-                          src={resolveRoomImage(rm.images, rm.categoryName)}
-                          alt={`Room ${rm.roomNumber}`}
-                          className="w-full h-44 object-cover"
-                        />
+                        <div className="relative group">
+                          <img
+                            src={resolveRoomImage(rm.images, rm.categoryName)}
+                            alt={`Room ${rm.roomNumber}`}
+                            loading="lazy"
+                            decoding="async"
+                            onError={(e) => {
+                              (e.currentTarget as HTMLImageElement).src = '/images/room-suite.svg';
+                            }}
+                            onClick={() => setGalleryRoom(rm)}
+                            className="w-full h-44 object-cover cursor-pointer"
+                          />
+                          {rm.images.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setGalleryRoom(rm)}
+                              className="absolute bottom-2 right-2 px-2.5 py-1 rounded-lg bg-black/70 text-white text-[11px] font-semibold hover:bg-black"
+                            >
+                              View Gallery ({rm.images.length})
+                            </button>
+                          )}
+                        </div>
+                        {rm.images.length > 1 && (
+                          <div className="flex gap-1.5 px-3 pt-2 overflow-x-auto">
+                            {rm.images.slice(0, 4).map((url, idx) => (
+                              <button
+                                key={`${url}-${idx}`}
+                                type="button"
+                                onClick={() => setGalleryRoom(rm)}
+                                className="shrink-0 rounded border border-[var(--border-subtle)] overflow-hidden"
+                              >
+                                <img
+                                  src={url}
+                                  alt={`Room ${rm.roomNumber} preview ${idx + 1}`}
+                                  loading="lazy"
+                                  decoding="async"
+                                  onError={(e) => {
+                                    (e.currentTarget as HTMLImageElement).src = '/images/room-suite.svg';
+                                  }}
+                                  className="w-12 h-9 object-cover"
+                                />
+                              </button>
+                            ))}
+                          </div>
+                        )}
                         <div className="p-5 space-y-2.5">
                           <div className="flex items-center justify-between">
                             <span className="text-xs font-semibold text-sky-400 uppercase tracking-wider">
@@ -1217,11 +1263,14 @@ function PublicBusinessContent() {
                             </span>
                           </div>
                           <h3 className="text-lg font-bold">
-                            Room {rm.roomNumber} <span className="text-xs font-normal text-[var(--text-secondary)]">• Max {rm.maxOccupancy} guests</span>
+                            Room {rm.roomNumber}{rm.roomName ? ` — ${rm.roomName}` : ''}{' '}
+                            <span className="text-xs font-normal text-[var(--text-secondary)]">
+                              • Max {rm.maxOccupancy} guests{rm.bedType ? ` • ${rm.bedType}` : ''}
+                            </span>
                           </h3>
                           <p className="text-xs text-[var(--text-secondary)]">{rm.description}</p>
                           <div className="flex flex-wrap gap-1.5">
-                            {rm.amenities.map((am) => (
+                            {(rm.facilities || rm.amenities).map((am) => (
                               <span
                                 key={am}
                                 className="px-2 py-0.5 rounded-md bg-[var(--bg-elevated)] text-[11px] text-[var(--text-secondary)]"
@@ -1308,8 +1357,20 @@ function PublicBusinessContent() {
             className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 sm:p-6 space-y-4 shadow-2xl"
           >
             <div>
+              {bookingRoom.images.length > 0 && (
+                <div className="mb-3 rounded-xl overflow-hidden border border-[var(--border-subtle)]">
+                  <img
+                    src={resolveRoomImage(bookingRoom.images, bookingRoom.categoryName)}
+                    alt={`Room ${bookingRoom.roomNumber}`}
+                    onError={(e) => {
+                      (e.currentTarget as HTMLImageElement).src = '/images/room-suite.svg';
+                    }}
+                    className="w-full h-36 object-cover"
+                  />
+                </div>
+              )}
               <h3 className="text-lg font-bold">
-                Reserve Room {bookingRoom.roomNumber} ({bookingRoom.categoryName})
+                Reserve Room {bookingRoom.roomNumber}{bookingRoom.roomName ? ` — ${bookingRoom.roomName}` : ''} ({bookingRoom.categoryName})
               </h3>
               <p className="text-xs text-[var(--text-secondary)]">
                 {checkIn} → {checkOut} ({nights} night{nights > 1 ? 's' : ''}) • Total est.:{' '}
@@ -1397,6 +1458,26 @@ function PublicBusinessContent() {
             }
             setGatewaySession(null);
           }}
+        />
+      )}
+
+      {galleryRoom && (
+        <RoomGalleryModal
+          room={{
+            roomNumber: galleryRoom.roomNumber,
+            roomName: galleryRoom.roomName,
+            categoryName: galleryRoom.categoryName,
+            bedType: galleryRoom.bedType,
+            maxOccupancy: galleryRoom.maxOccupancy,
+            pricePerNight: galleryRoom.pricePerNight,
+            currency,
+            description: galleryRoom.description,
+            facilities: galleryRoom.facilities || galleryRoom.amenities,
+            images: galleryRoom.images,
+            available: galleryRoom.availableForDates && !data.branchUnavailable,
+            onReserve: () => setBookingRoom(galleryRoom),
+          }}
+          onClose={() => setGalleryRoom(null)}
         />
       )}
 

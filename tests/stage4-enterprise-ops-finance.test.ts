@@ -206,6 +206,7 @@ describe('Stage 4 — Enterprise Ops, KYC Verification, Subscription Finance, An
         ownerName: 'Adaeze CEO',
         ownerEmail: 'ceo.vi@stage4.test',
         ownerPassword: 'CeoStage4Password!2026',
+        ownerDateOfBirth: '1988-05-14',
         address: '10 Victoria Island',
         city: 'Lagos',
         state: 'Lagos',
@@ -234,6 +235,7 @@ describe('Stage 4 — Enterprise Ops, KYC Verification, Subscription Finance, An
         ownerName: 'Tunde CEO',
         ownerEmail: 'ceo.ikeja@stage4.test',
         ownerPassword: 'CeoStage4Password!2026',
+        ownerDateOfBirth: '1988-05-14',
         address: '22 Allen Avenue',
         city: 'Lagos',
         state: 'Lagos',
@@ -913,7 +915,7 @@ describe('Stage 4 — Enterprise Ops, KYC Verification, Subscription Finance, An
     const monText = await monRes.text();
     const monJson = JSON.parse(monText) as { sanitized: boolean; subsystems: { cronJobs: Array<{ key: string }> } };
     expect(monJson.sanitized).toBe(true);
-    expect(monJson.subsystems.cronJobs.length).toBe(7);
+    expect(monJson.subsystems.cronJobs.length).toBe(8);
     expect(monText).not.toContain('sk_test_stage4_dummy_paystack_secret');
     expect(monText).not.toContain('whsec_stage4_test_paystack_webhook_secret');
     expect(monText).not.toContain('stage4-test-auth-secret');

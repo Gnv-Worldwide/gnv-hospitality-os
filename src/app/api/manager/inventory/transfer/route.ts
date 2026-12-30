@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
+  assertNotCeoOperationalWrite,
   requireManagementSession,
   requirePermission,
   requireSession,
@@ -24,6 +25,7 @@ export async function POST(req: NextRequest) {
       await assertSubscriptionAccess(tx, session.businessId, {
         feature: SAAS_FEATURES.INVENTORY_MANAGEMENT,
       });
+      assertNotCeoOperationalWrite(session, 'transfer stock between departments');
 
       const srcProd = (await tx
         .prepare(`SELECT id, branch_id FROM products WHERE id = ? AND business_id = ?`)

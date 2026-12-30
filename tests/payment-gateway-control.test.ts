@@ -130,6 +130,7 @@ describe('Centralized Payment Gateway Control (Paystack Active & Flutterwave Dor
           ownerName: `CEO ${cfg.slugTag.toUpperCase()}`,
           ownerEmail: cfg.email,
           ownerPassword: 'OwnerPass2027!',
+          ownerDateOfBirth: '1988-05-14',
           planCode: 'professional',
           activateTrial: true,
           requireEmailVerification: false,

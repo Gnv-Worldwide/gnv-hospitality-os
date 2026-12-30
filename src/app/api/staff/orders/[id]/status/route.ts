@@ -3,6 +3,7 @@ import { withTenantTransaction } from '@/lib/db/client';
 import {
   assertBranchAccessOrAlert,
   assertDepartmentAccessOrAlert,
+  assertNotCeoOperationalWrite,
   assertSameBusinessOrAlert,
   requirePermission,
   requireSession,
@@ -37,6 +38,7 @@ export async function PATCH(
 
     const result = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'update department order status');
       const existing = (await tx
         .prepare(`SELECT business_id, branch_id, department_id FROM department_orders WHERE id = ?`)
         .get(id)) as { business_id: string; branch_id: string; department_id: string } | undefined;

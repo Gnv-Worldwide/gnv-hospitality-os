@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { newId, nowIso, withTenantTransaction } from '@/lib/db/client';
-import { assertBranchAccessOrAlert, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
+import { assertBranchAccessOrAlert, assertNotCeoOperationalWrite, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
 import { assertBranchOperational } from '@/lib/domain/branches';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
@@ -12,6 +12,7 @@ export async function GET(req: NextRequest) {
 
     const result = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      const employeeScopeId = session.employeeId || '';
       const [attendance, schedules, leaveRequests] = await Promise.all([
         tx
           .prepare(
@@ -19,7 +20,7 @@ export async function GET(req: NextRequest) {
              WHERE employee_id = ? AND business_id = ?
              ORDER BY attendance_date DESC LIMIT 30`
           )
-          .all(session.employeeId!, session.businessId),
+          .all(employeeScopeId, session.businessId),
         tx
           .prepare(
             `SELECT s.*, d.name AS department_name, b.name AS branch_name
@@ -29,14 +30,14 @@ export async function GET(req: NextRequest) {
              WHERE s.employee_id = ? AND s.business_id = ?
              ORDER BY s.shift_date DESC LIMIT 30`
           )
-          .all(session.employeeId!, session.businessId),
+          .all(employeeScopeId, session.businessId),
         tx
           .prepare(
             `SELECT * FROM employee_leave_requests
              WHERE employee_id = ? AND business_id = ?
              ORDER BY created_at DESC LIMIT 30`
           )
-          .all(session.employeeId!, session.businessId),
+          .all(employeeScopeId, session.businessId),
       ]);
       return { attendance, schedules, leaveRequests };
     });
@@ -57,6 +58,7 @@ export async function POST(req: NextRequest) {
 
     const result = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
+      assertNotCeoOperationalWrite(session, 'staff HR self-service write');
 
       if (body.action === 'clock_in') {
         const targetBranchId = String(body.branchId || session.branchId || '').trim();

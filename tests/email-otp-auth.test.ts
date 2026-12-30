@@ -88,6 +88,7 @@ describe('Email 6-Digit OTP Verification (Business Registration & Forgot Passwor
         ownerName: 'Emeka Horizon',
         ownerEmail,
         ownerPassword: 'InitialPassword123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'essential',
         requireEmailVerification: true,
       })
@@ -557,6 +558,7 @@ describe('Email 6-Digit OTP Verification (Business Registration & Forgot Passwor
         ownerName: 'Ada Harbor',
         ownerEmail: failEmail,
         ownerPassword: 'HarborPassword123!',
+        ownerDateOfBirth: '1988-05-14',
         planCode: 'essential',
         requireEmailVerification: true,
       })

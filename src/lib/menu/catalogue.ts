@@ -10,6 +10,15 @@ export type CatalogueSuperCategory =
   | 'meat_poultry'
   | 'fish_seafood'
   | 'drinks_beverages'
+  | 'whisky_cognac'
+  | 'red_wines'
+  | 'white_wines'
+  | 'beer_stout'
+  | 'soft_drinks'
+  | 'spirits_liqueurs'
+  | 'champagne_sparkling'
+  | 'energy_water_juices'
+  | 'cocktails_mocktails'
   | 'desserts_snacks';
 
 export const SUPER_CATEGORY_LABELS: Record<CatalogueSuperCategory, string> = {
@@ -20,8 +29,39 @@ export const SUPER_CATEGORY_LABELS: Record<CatalogueSuperCategory, string> = {
   meat_poultry: 'Meat & Poultry',
   fish_seafood: 'Fish & Seafood',
   drinks_beverages: 'Drinks & Beverages',
+  whisky_cognac: 'Whisky & Cognac',
+  red_wines: 'Red Wines',
+  white_wines: 'White Wines',
+  beer_stout: 'Beer & Stout',
+  soft_drinks: 'Soft Drinks & Malt',
+  spirits_liqueurs: 'Spirits (Vodka, Gin, Rum, Brandy, Tequila)',
+  champagne_sparkling: 'Champagne & Sparkling Wine',
+  energy_water_juices: 'Energy Drinks, Water & Fruit Juices',
+  cocktails_mocktails: 'Cocktails, Mocktails & Non-Alcoholic',
   desserts_snacks: 'Desserts & Snacks',
 };
+
+export const BEVERAGE_SUPER_CATEGORIES: CatalogueSuperCategory[] = [
+  'whisky_cognac',
+  'red_wines',
+  'white_wines',
+  'beer_stout',
+  'soft_drinks',
+  'spirits_liqueurs',
+  'champagne_sparkling',
+  'energy_water_juices',
+  'cocktails_mocktails',
+  'drinks_beverages',
+];
+
+export interface BeverageSizeVariant {
+  label: string;
+  volumeMl: number;
+  suggestedPrice: number;
+  suggestedPurchasePrice?: number;
+  isFractional?: boolean;
+  servingSizeMl?: number;
+}
 
 const MEAT_PREPS = ['Fried', 'Grilled', 'Roasted', 'Boiled', 'Smoked', 'Peppered', 'Barbecued', 'Stewed'];
 const FISH_PREPS = ['Grilled', 'Fried', 'Peppered', 'Stewed', 'Barbecued', 'Roasted', 'Smoked'];
@@ -341,10 +381,163 @@ const RAW_CATALOGUE_SEEDS: CatSeedTuple[] = [
   ['Samosas', 'desserts_snacks', 'Small Chops', 'Global', 'kitchen', 'prepared_food', 'portion', GRILL_IMG, ['Crisp pastry', 'Minced beef or spiced vegetables'], '', ['Crispy Fried'], 0, 2500],
 ];
 
+// Compact structured beverage seed specification preserving backward compatibility with indices 0..N
+interface StructuredBeverageSeed {
+  name: string;
+  brand: string;
+  superCategory: CatalogueSuperCategory;
+  subCategory: string;
+  country: string;
+  unit: string;
+  imageUrl: string;
+  isAlcoholic: boolean;
+  abv: number;
+  isFractional: boolean;
+  sizeLabel: string;
+  bottleVolumeMl: number;
+  servingSizeMl: number;
+  suggestedPrice: number;
+  barcode?: string;
+  availableSizes: BeverageSizeVariant[];
+  description: string;
+}
+
+const STANDARD_SPIRIT_SIZES = (price70: number, price1L: number): BeverageSizeVariant[] => [
+  { label: '20cl Pocket Bottle', volumeMl: 200, suggestedPrice: Math.round(price70 * 0.35), isFractional: false, servingSizeMl: 0 },
+  { label: '35cl Half Bottle', volumeMl: 350, suggestedPrice: Math.round(price70 * 0.58), isFractional: false, servingSizeMl: 0 },
+  { label: '70cl Bottle', volumeMl: 700, suggestedPrice: price70, isFractional: true, servingSizeMl: 35 },
+  { label: '75cl Bottle', volumeMl: 750, suggestedPrice: Math.round(price70 * 1.07), isFractional: true, servingSizeMl: 35 },
+  { label: '1 Litre Bottle', volumeMl: 1000, suggestedPrice: price1L, isFractional: true, servingSizeMl: 35 },
+];
+
+const WINE_SIZES = (price75: number): BeverageSizeVariant[] => [
+  { label: '37.5cl Half Bottle', volumeMl: 375, suggestedPrice: Math.round(price75 * 0.55), isFractional: false, servingSizeMl: 0 },
+  { label: '75cl Standard Bottle', volumeMl: 750, suggestedPrice: price75, isFractional: true, servingSizeMl: 150 },
+  { label: '1.5L Magnum Bottle', volumeMl: 1500, suggestedPrice: Math.round(price75 * 1.95), isFractional: true, servingSizeMl: 150 },
+];
+
+const BEER_SIZES = (price33: number, price50: number, price60: number): BeverageSizeVariant[] => [
+  { label: '33cl Can / Sleek', volumeMl: 330, suggestedPrice: price33, isFractional: false, servingSizeMl: 0 },
+  { label: '50cl Can / Draught', volumeMl: 500, suggestedPrice: price50, isFractional: false, servingSizeMl: 0 },
+  { label: '60cl Large Bottle', volumeMl: 600, suggestedPrice: price60, isFractional: false, servingSizeMl: 0 },
+];
+
+const SOFT_DRINK_SIZES = (price33: number, price50: number, price1L: number): BeverageSizeVariant[] => [
+  { label: '33cl Can / 35cl PET', volumeMl: 330, suggestedPrice: price33, isFractional: false, servingSizeMl: 0 },
+  { label: '50cl Bottle', volumeMl: 500, suggestedPrice: price50, isFractional: false, servingSizeMl: 0 },
+  { label: '60cl PET Bottle', volumeMl: 600, suggestedPrice: Math.round(price50 * 1.15), isFractional: false, servingSizeMl: 0 },
+  { label: '1 Litre Family Bottle', volumeMl: 1000, suggestedPrice: price1L, isFractional: false, servingSizeMl: 0 },
+];
+
+const STRUCTURED_BEVERAGE_SEEDS: StructuredBeverageSeed[] = [
+  // A. WHISKY & COGNAC
+  { name: 'Johnnie Walker Red Label', brand: 'Johnnie Walker', superCategory: 'whisky_cognac', subCategory: 'Blended Scotch Whisky', country: 'Scotland', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 38000, availableSizes: STANDARD_SPIRIT_SIZES(38000, 48000), description: 'Vibrant blended Scotch whisky ideal for neat pours, ice, or whisky cocktails.' },
+  { name: 'Johnnie Walker Black Label', brand: 'Johnnie Walker', superCategory: 'whisky_cognac', subCategory: '12 Year Blended Scotch', country: 'Scotland', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 75000, availableSizes: STANDARD_SPIRIT_SIZES(75000, 95000), description: 'Iconic 12-year aged smoky and velvety blended Scotch whisky.' },
+  { name: 'Johnnie Walker Gold Label Reserve', brand: 'Johnnie Walker', superCategory: 'whisky_cognac', subCategory: 'Premium Blended Scotch', country: 'Scotland', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 35, suggestedPrice: 115000, availableSizes: STANDARD_SPIRIT_SIZES(115000, 145000), description: 'Rich golden honeyed luxury Scotch reserve for VIP bottle service.' },
+  { name: 'Jameson Irish Whiskey', brand: 'Jameson', superCategory: 'whisky_cognac', subCategory: 'Irish Whiskey', country: 'Ireland', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 45000, availableSizes: STANDARD_SPIRIT_SIZES(45000, 58000), description: 'Triple-distilled smooth Irish whiskey with vanilla and toasted wood notes.' },
+  { name: 'Jameson Black Barrel', brand: 'Jameson', superCategory: 'whisky_cognac', subCategory: 'Irish Whiskey', country: 'Ireland', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 68000, availableSizes: STANDARD_SPIRIT_SIZES(68000, 86000), description: 'Double-charred barrel Irish whiskey with spice and butterscotch depth.' },
+  { name: "Jack Daniel's Old No. 7", brand: "Jack Daniel's", superCategory: 'whisky_cognac', subCategory: 'Tennessee Whiskey', country: 'USA', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 52000, availableSizes: STANDARD_SPIRIT_SIZES(52000, 68000), description: 'Charcoal-mellowed Tennessee whiskey for shots, mixers, and bottle service.' },
+  { name: 'Chivas Regal 12 Year', brand: 'Chivas Regal', superCategory: 'whisky_cognac', subCategory: 'Blended Scotch Whisky', country: 'Scotland', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 65000, availableSizes: STANDARD_SPIRIT_SIZES(65000, 84000), description: '12-year aged Speyside-led blended Scotch whisky.' },
+  { name: 'Chivas Regal 18 Year', brand: 'Chivas Regal', superCategory: 'whisky_cognac', subCategory: 'Luxury Scotch Whisky', country: 'Scotland', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 145000, availableSizes: STANDARD_SPIRIT_SIZES(145000, 185000), description: 'Gold Signature 18-year luxury Scotch whisky.' },
+  { name: "Ballantine's Finest", brand: "Ballantine's", superCategory: 'whisky_cognac', subCategory: 'Blended Scotch Whisky', country: 'Scotland', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 36000, availableSizes: STANDARD_SPIRIT_SIZES(36000, 46000), description: 'Smooth balanced blended Scotch whisky for everyday bar pours.' },
+  { name: 'Glenfiddich 12 Year', brand: 'Glenfiddich', superCategory: 'whisky_cognac', subCategory: 'Single Malt Scotch', country: 'Scotland', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 95000, availableSizes: STANDARD_SPIRIT_SIZES(95000, 120000), description: 'Fruity and oak-matured Speyside single malt Scotch whisky.' },
+  { name: 'Glenfiddich 15 Year', brand: 'Glenfiddich', superCategory: 'whisky_cognac', subCategory: 'Single Malt Scotch', country: 'Scotland', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 140000, availableSizes: STANDARD_SPIRIT_SIZES(140000, 175000), description: 'Solera reserve 15-year single malt whisky.' },
+  { name: 'Glenfiddich 18 Year', brand: 'Glenfiddich', superCategory: 'whisky_cognac', subCategory: 'Single Malt Scotch', country: 'Scotland', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 220000, availableSizes: STANDARD_SPIRIT_SIZES(220000, 270000), description: 'Small-batch 18-year single malt Scotch whisky for VIP tables.' },
+  { name: 'The Glenlivet 12 Year', brand: 'Glenlivet', superCategory: 'whisky_cognac', subCategory: 'Single Malt Scotch', country: 'Scotland', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 92000, availableSizes: STANDARD_SPIRIT_SIZES(92000, 118000), description: 'Classic Speyside single malt whisky with citrus and floral balance.' },
+  { name: 'Hennessy VS', brand: 'Hennessy', superCategory: 'whisky_cognac', subCategory: 'Cognac', country: 'France', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 88000, availableSizes: STANDARD_SPIRIT_SIZES(88000, 115000), description: 'Signature Hennessy Very Special French Cognac.' },
+  { name: 'Hennessy VSOP', brand: 'Hennessy', superCategory: 'whisky_cognac', subCategory: 'Cognac', country: 'France', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 145000, availableSizes: STANDARD_SPIRIT_SIZES(145000, 185000), description: 'Hennessy Privilege VSOP Cognac aged in toasted French oak.' },
+  { name: 'Martell VS', brand: 'Martell', superCategory: 'whisky_cognac', subCategory: 'Cognac', country: 'France', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 78000, availableSizes: STANDARD_SPIRIT_SIZES(78000, 99000), description: 'Smooth crystal-clear Martell Very Special Cognac.' },
+  { name: 'Martell Blue Swift', brand: 'Martell', superCategory: 'whisky_cognac', subCategory: 'Cognac', country: 'France', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 35, suggestedPrice: 135000, availableSizes: STANDARD_SPIRIT_SIZES(135000, 168000), description: 'VSOP Cognac finished in Bourbon casks.' },
+
+  // B. RED WINES
+  { name: 'Cabernet Sauvignon Reserve', brand: 'Global Cellar', superCategory: 'red_wines', subCategory: 'Cabernet Sauvignon', country: 'South Africa / Chile', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 13.5, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 150, suggestedPrice: 22000, availableSizes: WINE_SIZES(22000), description: 'Full-bodied Cabernet Sauvignon red wine with blackcurrant and oak structure.' },
+  { name: 'Merlot', brand: 'Global Cellar', superCategory: 'red_wines', subCategory: 'Merlot', country: 'France / Chile', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 13, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 150, suggestedPrice: 20000, availableSizes: WINE_SIZES(20000), description: 'Velvety smooth Merlot red wine with ripe plum and cocoa notes.' },
+  { name: 'Shiraz / Syrah', brand: 'Global Cellar', superCategory: 'red_wines', subCategory: 'Shiraz', country: 'Australia / South Africa', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 14, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 150, suggestedPrice: 21000, availableSizes: WINE_SIZES(21000), description: 'Rich peppery Shiraz red wine ideal for grills and steaks.' },
+  { name: 'Pinot Noir', brand: 'Global Cellar', superCategory: 'red_wines', subCategory: 'Pinot Noir', country: 'France / USA', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 13, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 150, suggestedPrice: 26000, availableSizes: WINE_SIZES(26000), description: 'Silky medium-bodied Pinot Noir with cherry and berry aromas.' },
+  { name: 'Malbec', brand: 'Global Cellar', superCategory: 'red_wines', subCategory: 'Malbec', country: 'Argentina', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 13.5, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 150, suggestedPrice: 24000, availableSizes: WINE_SIZES(24000), description: 'Deep Mendoza-style Malbec with dark fruit and spice.' },
+  { name: '4th Street Sweet Red Wine', brand: '4th Street', superCategory: 'red_wines', subCategory: 'Sweet Red Wine', country: 'South Africa', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 8, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 150, suggestedPrice: 12000, availableSizes: WINE_SIZES(12000), description: 'Popular fruity sweet red wine served chilled or ambient.' },
+  { name: 'Carlo Rossi California Red', brand: 'Carlo Rossi', superCategory: 'red_wines', subCategory: 'California Red', country: 'USA', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 12, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 150, suggestedPrice: 15000, availableSizes: WINE_SIZES(15000), description: 'Classic smooth medium-sweet California red wine.' },
+  { name: 'Drostdy-Hof Claret Select Red', brand: 'Drostdy-Hof', superCategory: 'red_wines', subCategory: 'Dry Red Wine', country: 'South Africa', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 13, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 150, suggestedPrice: 16500, availableSizes: WINE_SIZES(16500), description: 'Accessible South African dry red wine.' },
+
+  // C. WHITE WINES
+  { name: 'Chardonnay', brand: 'Global Cellar', superCategory: 'white_wines', subCategory: 'Chardonnay', country: 'France / South Africa', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 13, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 150, suggestedPrice: 22000, availableSizes: WINE_SIZES(22000), description: 'Crisp citrus and subtle vanilla-oak Chardonnay white wine.' },
+  { name: 'Sauvignon Blanc', brand: 'Global Cellar', superCategory: 'white_wines', subCategory: 'Sauvignon Blanc', country: 'New Zealand / South Africa', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 12.5, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 150, suggestedPrice: 23000, availableSizes: WINE_SIZES(23000), description: 'Zesty tropical Sauvignon Blanc served chilled with seafood.' },
+  { name: 'Riesling', brand: 'Global Cellar', superCategory: 'white_wines', subCategory: 'Riesling', country: 'Germany', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 11, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 150, suggestedPrice: 21000, availableSizes: WINE_SIZES(21000), description: 'Aromatic off-dry Riesling white wine with crisp peach notes.' },
+  { name: 'Pinot Grigio', brand: 'Global Cellar', superCategory: 'white_wines', subCategory: 'Pinot Grigio', country: 'Italy', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 12, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 150, suggestedPrice: 21000, availableSizes: WINE_SIZES(21000), description: 'Light Italian Pinot Grigio with green apple refreshment.' },
+  { name: 'Robertson Winery Sweet White', brand: 'Robertson Winery', superCategory: 'white_wines', subCategory: 'Sweet White Wine', country: 'South Africa', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 7.5, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 150, suggestedPrice: 13500, availableSizes: WINE_SIZES(13500), description: 'Chilled light natural sweet white wine.' },
+
+  // D. BEER & STOUT
+  { name: 'Heineken Lager', brand: 'Heineken', superCategory: 'beer_stout', subCategory: 'Premium Lager', country: 'Netherlands / Nigeria', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 5, isFractional: false, sizeLabel: '60cl Bottle', bottleVolumeMl: 600, servingSizeMl: 0, suggestedPrice: 2500, availableSizes: BEER_SIZES(1800, 2200, 2500), description: 'Crisp international golden premium lager beer.' },
+  { name: 'Guinness Foreign Extra Stout', brand: 'Guinness', superCategory: 'beer_stout', subCategory: 'Stout', country: 'Nigeria / Ireland', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 7.5, isFractional: false, sizeLabel: '60cl Large Bottle', bottleVolumeMl: 600, servingSizeMl: 0, suggestedPrice: 2500, availableSizes: BEER_SIZES(1800, 2200, 2500), description: 'Bold dark roasted stout brewed for full-bodied flavour.' },
+  { name: 'Guinness Smooth', brand: 'Guinness', superCategory: 'beer_stout', subCategory: 'Stout', country: 'Nigeria', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 6, isFractional: false, sizeLabel: '60cl Bottle', bottleVolumeMl: 600, servingSizeMl: 0, suggestedPrice: 2300, availableSizes: BEER_SIZES(1700, 2100, 2300), description: 'Smooth and creamy refreshment stout.' },
+  { name: 'Budweiser', brand: 'Budweiser', superCategory: 'beer_stout', subCategory: 'Lager', country: 'USA / Nigeria', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 5, isFractional: false, sizeLabel: '60cl Bottle', bottleVolumeMl: 600, servingSizeMl: 0, suggestedPrice: 2400, availableSizes: BEER_SIZES(1700, 2100, 2400), description: 'Beechwood-aged crisp lager beer.' },
+  { name: 'Star Lager', brand: 'Star', superCategory: 'beer_stout', subCategory: 'Lager', country: 'Nigeria', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 5.1, isFractional: false, sizeLabel: '60cl Bottle', bottleVolumeMl: 600, servingSizeMl: 0, suggestedPrice: 2000, availableSizes: BEER_SIZES(1500, 1800, 2000), description: 'Classic Nigerian golden lager beer.' },
+  { name: 'Gulder Lager', brand: 'Gulder', superCategory: 'beer_stout', subCategory: 'Lager', country: 'Nigeria', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 5.2, isFractional: false, sizeLabel: '60cl Bottle', bottleVolumeMl: 600, servingSizeMl: 0, suggestedPrice: 2000, availableSizes: BEER_SIZES(1500, 1800, 2000), description: 'Full-bodied Nigerian amber-gold lager.' },
+  { name: 'Trophy Lager', brand: 'Trophy', superCategory: 'beer_stout', subCategory: 'Lager', country: 'Nigeria', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 5, isFractional: false, sizeLabel: '60cl Bottle', bottleVolumeMl: 600, servingSizeMl: 0, suggestedPrice: 1800, availableSizes: BEER_SIZES(1400, 1600, 1800), description: 'Honourable smooth balanced lager beer.' },
+  { name: 'Goldberg Lager', brand: 'Goldberg', superCategory: 'beer_stout', subCategory: 'Lager', country: 'Nigeria', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 5, isFractional: false, sizeLabel: '60cl Bottle', bottleVolumeMl: 600, servingSizeMl: 0, suggestedPrice: 1800, availableSizes: BEER_SIZES(1400, 1600, 1800), description: 'Rich brewed golden lager.' },
+  { name: 'Desperados', brand: 'Desperados', superCategory: 'beer_stout', subCategory: 'Flavoured Beer', country: 'France / Nigeria', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 5.9, isFractional: false, sizeLabel: '33cl Bottle', bottleVolumeMl: 330, servingSizeMl: 0, suggestedPrice: 2200, availableSizes: BEER_SIZES(2200, 2600, 2900), description: 'Tequila-flavoured golden lager beer.' },
+  { name: 'Corona Extra', brand: 'Corona', superCategory: 'beer_stout', subCategory: 'Imported Lager', country: 'Mexico', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 4.5, isFractional: false, sizeLabel: '35.5cl Bottle', bottleVolumeMl: 355, servingSizeMl: 0, suggestedPrice: 3000, availableSizes: [{ label: '33cl Can', volumeMl: 330, suggestedPrice: 2800 }, { label: '35.5cl Bottle', volumeMl: 355, suggestedPrice: 3000 }], description: 'Mexican pale lager traditionally served chilled with lime.' },
+  { name: 'Legend Extra Stout', brand: 'Legend', superCategory: 'beer_stout', subCategory: 'Stout', country: 'Nigeria', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 7.5, isFractional: false, sizeLabel: '60cl Bottle', bottleVolumeMl: 600, servingSizeMl: 0, suggestedPrice: 2200, availableSizes: BEER_SIZES(1600, 1900, 2200), description: 'Rich bitter-sweet dark stout.' },
+
+  // E. SOFT DRINKS & MALT
+  { name: 'Coca-Cola (Classic)', brand: 'Coca-Cola', superCategory: 'soft_drinks', subCategory: 'Cola & Soda', country: 'Global', unit: 'bottle', imageUrl: DRINK_SOFT, isAlcoholic: false, abv: 0, isFractional: false, sizeLabel: '50cl Bottle', bottleVolumeMl: 500, servingSizeMl: 0, suggestedPrice: 1200, availableSizes: SOFT_DRINK_SIZES(1000, 1200, 2000), description: 'Ice-cold Coca-Cola classic cola refreshment.' },
+  { name: 'Pepsi Cola', brand: 'Pepsi', superCategory: 'soft_drinks', subCategory: 'Cola & Soda', country: 'Global', unit: 'bottle', imageUrl: DRINK_SOFT, isAlcoholic: false, abv: 0, isFractional: false, sizeLabel: '50cl Bottle', bottleVolumeMl: 500, servingSizeMl: 0, suggestedPrice: 1000, availableSizes: SOFT_DRINK_SIZES(900, 1000, 1800), description: 'Refreshing chilled Pepsi Cola.' },
+  { name: 'Fanta Orange', brand: 'Fanta', superCategory: 'soft_drinks', subCategory: 'Fruit Soda', country: 'Global', unit: 'bottle', imageUrl: DRINK_SOFT, isAlcoholic: false, abv: 0, isFractional: false, sizeLabel: '50cl Bottle', bottleVolumeMl: 500, servingSizeMl: 0, suggestedPrice: 1100, availableSizes: SOFT_DRINK_SIZES(950, 1100, 1900), description: 'Sparkling orange fruit soda.' },
+  { name: 'Sprite Lemon-Lime', brand: 'Sprite', superCategory: 'soft_drinks', subCategory: 'Citrus Soda', country: 'Global', unit: 'bottle', imageUrl: DRINK_SOFT, isAlcoholic: false, abv: 0, isFractional: false, sizeLabel: '50cl Bottle', bottleVolumeMl: 500, servingSizeMl: 0, suggestedPrice: 1100, availableSizes: SOFT_DRINK_SIZES(950, 1100, 1900), description: 'Crisp caffeine-free lemon-lime soda.' },
+  { name: 'Schweppes Tonic / Bitter Lemon / Chapman', brand: 'Schweppes', superCategory: 'soft_drinks', subCategory: 'Mixers & Soda', country: 'Global', unit: 'can', imageUrl: DRINK_SOFT, isAlcoholic: false, abv: 0, isFractional: false, sizeLabel: '33cl Can', bottleVolumeMl: 330, servingSizeMl: 0, suggestedPrice: 1300, availableSizes: SOFT_DRINK_SIZES(1300, 1500, 2400), description: 'Bar mixers and sparkling bitter lemon / tonic water / mojito cans.' },
+  { name: '7Up Lemon Lime', brand: '7Up', superCategory: 'soft_drinks', subCategory: 'Citrus Soda', country: 'Global', unit: 'bottle', imageUrl: DRINK_SOFT, isAlcoholic: false, abv: 0, isFractional: false, sizeLabel: '50cl Bottle', bottleVolumeMl: 500, servingSizeMl: 0, suggestedPrice: 1000, availableSizes: SOFT_DRINK_SIZES(900, 1000, 1800), description: 'Refreshing citrus soda.' },
+  { name: 'Mirinda Orange', brand: 'Mirinda', superCategory: 'soft_drinks', subCategory: 'Fruit Soda', country: 'Global', unit: 'bottle', imageUrl: DRINK_SOFT, isAlcoholic: false, abv: 0, isFractional: false, sizeLabel: '50cl Bottle', bottleVolumeMl: 500, servingSizeMl: 0, suggestedPrice: 1000, availableSizes: SOFT_DRINK_SIZES(900, 1000, 1800), description: 'Bright orange fruity carbonated drink.' },
+  { name: 'Maltina Classic', brand: 'Maltina', superCategory: 'soft_drinks', subCategory: 'Malt Drinks', country: 'Nigeria', unit: 'can', imageUrl: DRINK_SOFT, isAlcoholic: false, abv: 0, isFractional: false, sizeLabel: '33cl Can', bottleVolumeMl: 330, servingSizeMl: 0, suggestedPrice: 1500, availableSizes: [{ label: '33cl Can / Bottle', volumeMl: 330, suggestedPrice: 1500 }], description: 'Non-alcoholic nourishing Nigerian malt drink.' },
+  { name: 'Amstel Malta', brand: 'Amstel Malta', superCategory: 'soft_drinks', subCategory: 'Malt Drinks', country: 'Nigeria', unit: 'can', imageUrl: DRINK_SOFT, isAlcoholic: false, abv: 0, isFractional: false, sizeLabel: '33cl Can', bottleVolumeMl: 330, servingSizeMl: 0, suggestedPrice: 1500, availableSizes: [{ label: '33cl Can / Bottle', volumeMl: 330, suggestedPrice: 1500 }], description: 'Premium low-sugar non-alcoholic malt beverage.' },
+  { name: 'Malta Guinness', brand: 'Malta Guinness', superCategory: 'soft_drinks', subCategory: 'Malt Drinks', country: 'Nigeria', unit: 'can', imageUrl: DRINK_SOFT, isAlcoholic: false, abv: 0, isFractional: false, sizeLabel: '33cl Can', bottleVolumeMl: 330, servingSizeMl: 0, suggestedPrice: 1500, availableSizes: [{ label: '33cl Can / Bottle', volumeMl: 330, suggestedPrice: 1500 }], description: 'Rich dark non-alcoholic malt beverage.' },
+
+  // F. SPIRITS (VODKA, GIN, RUM, BRANDY, TEQUILA)
+  { name: 'Smirnoff Red Vodka', brand: 'Smirnoff', superCategory: 'spirits_liqueurs', subCategory: 'Vodka', country: 'Global', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 37.5, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 28000, availableSizes: STANDARD_SPIRIT_SIZES(28000, 36000), description: 'Triple-distilled pure grain vodka for shots and cocktails.' },
+  { name: 'Absolut Vodka', brand: 'Absolut', superCategory: 'spirits_liqueurs', subCategory: 'Vodka', country: 'Sweden', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 36000, availableSizes: STANDARD_SPIRIT_SIZES(36000, 48000), description: 'Swedish winter wheat vodka.' },
+  { name: 'Cîroc Snap Frost Vodka', brand: 'Cîroc', superCategory: 'spirits_liqueurs', subCategory: 'Vodka', country: 'France', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 78000, availableSizes: STANDARD_SPIRIT_SIZES(78000, 98000), description: 'Ultra-premium French grape vodka for VIP lounges.' },
+  { name: "Gordon's London Dry Gin", brand: "Gordon's", superCategory: 'spirits_liqueurs', subCategory: 'Gin', country: 'UK', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 24000, availableSizes: STANDARD_SPIRIT_SIZES(24000, 32000), description: 'Crisp juniper-forward London Dry Gin for Gin & Tonic.' },
+  { name: 'Bombay Sapphire Gin', brand: 'Bombay Sapphire', superCategory: 'spirits_liqueurs', subCategory: 'Gin', country: 'UK', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 40, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 35, suggestedPrice: 48000, availableSizes: STANDARD_SPIRIT_SIZES(48000, 62000), description: 'Vapour-infused botanical premium London Dry Gin.' },
+  { name: 'Bacardi Carta Blanca Rum', brand: 'Bacardi', superCategory: 'spirits_liqueurs', subCategory: 'Rum', country: 'Puerto Rico', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 37.5, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 35, suggestedPrice: 30000, availableSizes: STANDARD_SPIRIT_SIZES(30000, 38000), description: 'Light white rum ideal for Mojitos, Daiquiris, and Pina Coladas.' },
+  { name: 'Captain Morgan Spiced Gold', brand: 'Captain Morgan', superCategory: 'spirits_liqueurs', subCategory: 'Rum', country: 'Caribbean', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 35, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 35, suggestedPrice: 29000, availableSizes: STANDARD_SPIRIT_SIZES(29000, 37000), description: 'Smooth vanilla and spiced Caribbean gold rum.' },
+  { name: 'St-Rémy Authentic VSOP Brandy', brand: 'St-Rémy', superCategory: 'spirits_liqueurs', subCategory: 'Brandy', country: 'France', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 36, isFractional: true, sizeLabel: '70cl Bottle', bottleVolumeMl: 700, servingSizeMl: 35, suggestedPrice: 26000, availableSizes: STANDARD_SPIRIT_SIZES(26000, 34000), description: 'Classic French grape brandy aged in oak casks.' },
+  { name: 'Olmeca Gold Tequila', brand: 'Olmeca', superCategory: 'spirits_liqueurs', subCategory: 'Tequila', country: 'Mexico', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 38, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 35, suggestedPrice: 44000, availableSizes: STANDARD_SPIRIT_SIZES(44000, 56000), description: 'Mexican Reposado gold tequila for shots and Margaritas.' },
+  { name: 'José Cuervo Especial Gold', brand: 'José Cuervo', superCategory: 'spirits_liqueurs', subCategory: 'Tequila', country: 'Mexico', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 38, isFractional: true, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 35, suggestedPrice: 42000, availableSizes: STANDARD_SPIRIT_SIZES(42000, 54000), description: 'Blue-agave blend Mexican gold tequila.' },
+
+  // CHAMPAGNE & SPARKLING WINE
+  { name: 'Moët & Chandon Brut Impérial', brand: 'Moët & Chandon', superCategory: 'champagne_sparkling', subCategory: 'Champagne', country: 'France', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 12, isFractional: false, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 0, suggestedPrice: 185000, availableSizes: WINE_SIZES(185000), description: 'Iconic luxury French Champagne for celebrations and VIP suites.' },
+  { name: 'Veuve Clicquot Yellow Label Brut', brand: 'Veuve Clicquot', superCategory: 'champagne_sparkling', subCategory: 'Champagne', country: 'France', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 12, isFractional: false, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 0, suggestedPrice: 210000, availableSizes: WINE_SIZES(210000), description: 'Prestigious Pinot Noir-led French Brut Champagne.' },
+  { name: 'Luc Belaire Luxe Rosé', brand: 'Luc Belaire', superCategory: 'champagne_sparkling', subCategory: 'Sparkling Wine', country: 'France', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 12.5, isFractional: false, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 0, suggestedPrice: 95000, availableSizes: WINE_SIZES(95000), description: 'French sparkling wine popular for lounges and celebrations.' },
+  { name: 'André Brut Sparkling Wine', brand: 'André', superCategory: 'champagne_sparkling', subCategory: 'Sparkling Wine', country: 'USA', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: true, abv: 10.5, isFractional: false, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 0, suggestedPrice: 16000, availableSizes: WINE_SIZES(16000), description: 'Crisp celebratory sparkling wine.' },
+
+  // ENERGY DRINKS, WATER & FRUIT JUICES
+  { name: 'Red Bull Energy Drink', brand: 'Red Bull', superCategory: 'energy_water_juices', subCategory: 'Energy Drinks', country: 'Austria', unit: 'can', imageUrl: DRINK_SOFT, isAlcoholic: false, abv: 0, isFractional: false, sizeLabel: '25cl Can', bottleVolumeMl: 250, servingSizeMl: 0, suggestedPrice: 2800, availableSizes: [{ label: '25cl Classic Can', volumeMl: 250, suggestedPrice: 2800 }, { label: '35.5cl Large Can', volumeMl: 355, suggestedPrice: 3600 }], description: 'Functional energy drink and spirit mixer.' },
+  { name: 'Monster Energy', brand: 'Monster', superCategory: 'energy_water_juices', subCategory: 'Energy Drinks', country: 'USA', unit: 'can', imageUrl: DRINK_SOFT, isAlcoholic: false, abv: 0, isFractional: false, sizeLabel: '50cl Can', bottleVolumeMl: 500, servingSizeMl: 0, suggestedPrice: 2500, availableSizes: [{ label: '50cl Can', volumeMl: 500, suggestedPrice: 2500 }], description: '50cl energy drink refreshment.' },
+  { name: 'Eva Table Water', brand: 'Eva', superCategory: 'energy_water_juices', subCategory: 'Water', country: 'Nigeria', unit: 'bottle', imageUrl: DRINK_SOFT, isAlcoholic: false, abv: 0, isFractional: false, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 0, suggestedPrice: 600, availableSizes: [{ label: '50cl Bottle', volumeMl: 500, suggestedPrice: 500 }, { label: '75cl Bottle', volumeMl: 750, suggestedPrice: 600 }, { label: '1.5L Big Bottle', volumeMl: 1500, suggestedPrice: 1200 }], description: 'Pure purified bottled water.' },
+  { name: 'Perrier Sparkling Mineral Water', brand: 'Perrier', superCategory: 'energy_water_juices', subCategory: 'Sparkling Water', country: 'France', unit: 'bottle', imageUrl: DRINK_SOFT, isAlcoholic: false, abv: 0, isFractional: false, sizeLabel: '33cl Glass Bottle', bottleVolumeMl: 330, servingSizeMl: 0, suggestedPrice: 2800, availableSizes: [{ label: '33cl Glass Bottle', volumeMl: 330, suggestedPrice: 2800 }, { label: '75cl Glass Bottle', volumeMl: 750, suggestedPrice: 4800 }], description: 'Natural carbonated French mineral water.' },
+  { name: 'Chivita 100% Fruit Juice', brand: 'Chivita', superCategory: 'energy_water_juices', subCategory: 'Fruit Juices', country: 'Nigeria', unit: 'pack', imageUrl: DRINK_JUICE, isAlcoholic: false, abv: 0, isFractional: true, sizeLabel: '1 Litre Pack', bottleVolumeMl: 1000, servingSizeMl: 250, suggestedPrice: 3500, availableSizes: [{ label: '33cl Pack', volumeMl: 330, suggestedPrice: 1400 }, { label: '1 Litre Pack', volumeMl: 1000, suggestedPrice: 3500, isFractional: true, servingSizeMl: 250 }], description: '100% pure orange, pineapple, or apple juice (by pack or chilled glass).' },
+  { name: 'Chi Exotic Pineapple & Coconut', brand: 'Chi Exotic', superCategory: 'energy_water_juices', subCategory: 'Fruit Juices', country: 'Nigeria', unit: 'pack', imageUrl: DRINK_JUICE, isAlcoholic: false, abv: 0, isFractional: true, sizeLabel: '1 Litre Pack', bottleVolumeMl: 1000, servingSizeMl: 250, suggestedPrice: 3200, availableSizes: [{ label: '50cl Pack', volumeMl: 500, suggestedPrice: 1800 }, { label: '1 Litre Pack', volumeMl: 1000, suggestedPrice: 3200, isFractional: true, servingSizeMl: 250 }], description: 'Tropical pineapple and coconut fruit nectar.' },
+
+  // COCKTAILS, MOCKTAILS & NON-ALCOHOLIC BEVERAGES
+  { name: 'Classic Mojito Cocktail', brand: 'House Bar', superCategory: 'cocktails_mocktails', subCategory: 'Cocktails', country: 'Global', unit: 'glass', imageUrl: DRINK_COCKTAIL, isAlcoholic: true, abv: 11, isFractional: false, sizeLabel: '35cl Highball Glass', bottleVolumeMl: 350, servingSizeMl: 0, suggestedPrice: 7500, availableSizes: [{ label: '35cl Glass', volumeMl: 350, suggestedPrice: 7500 }, { label: '1 Litre Pitcher', volumeMl: 1000, suggestedPrice: 18000 }], description: 'White rum muddled with fresh mint, lime juice, sugar, and soda.' },
+  { name: 'Long Island Iced Tea', brand: 'House Bar', superCategory: 'cocktails_mocktails', subCategory: 'Cocktails', country: 'Global', unit: 'glass', imageUrl: DRINK_COCKTAIL, isAlcoholic: true, abv: 20, isFractional: false, sizeLabel: '40cl Tall Glass', bottleVolumeMl: 400, servingSizeMl: 0, suggestedPrice: 9500, availableSizes: [{ label: '40cl Tall Glass', volumeMl: 400, suggestedPrice: 9500 }], description: 'Vodka, gin, rum, tequila, triple sec, lemon, and cola.' },
+  { name: 'Virgin Mojito Mocktail', brand: 'House Bar', superCategory: 'cocktails_mocktails', subCategory: 'Mocktails', country: 'Global', unit: 'glass', imageUrl: DRINK_COCKTAIL, isAlcoholic: false, abv: 0, isFractional: false, sizeLabel: '35cl Highball Glass', bottleVolumeMl: 350, servingSizeMl: 0, suggestedPrice: 4500, availableSizes: [{ label: '35cl Glass', volumeMl: 350, suggestedPrice: 4500 }, { label: '1 Litre Jug', volumeMl: 1000, suggestedPrice: 11000 }], description: 'Refreshing non-alcoholic mint, fresh lime, and sparkling soda mocktail.' },
+  { name: 'Signature Chapman Mocktail', brand: 'House Bar', superCategory: 'cocktails_mocktails', subCategory: 'Mocktails', country: 'Nigeria', unit: 'glass', imageUrl: DRINK_COCKTAIL, isAlcoholic: false, abv: 0, isFractional: false, sizeLabel: '40cl Glass / Mug', bottleVolumeMl: 400, servingSizeMl: 0, suggestedPrice: 4000, availableSizes: [{ label: '40cl Glass', volumeMl: 400, suggestedPrice: 4000 }, { label: '1 Litre Pitcher', volumeMl: 1000, suggestedPrice: 9500 }], description: 'Classic Nigerian citrus Chapman garnished with cucumber and lime.' },
+  { name: 'Non-Alcoholic Sparkling Grape', brand: 'Pure Heaven', superCategory: 'cocktails_mocktails', subCategory: 'Non-Alcoholic Wine', country: 'Global', unit: 'bottle', imageUrl: DRINK_WINE, isAlcoholic: false, abv: 0, isFractional: false, sizeLabel: '75cl Bottle', bottleVolumeMl: 750, servingSizeMl: 0, suggestedPrice: 8500, availableSizes: WINE_SIZES(8500), description: 'Zero-alcohol celebratory sparkling white/red grape drink.' },
+];
+
 export interface GlobalCatalogueItem {
   id: string;
   code: string;
   name: string;
+  brand: string;
+  barcode: string;
+  sku: string;
+  sizeLabel: string;
+  bottleVolumeMl: number;
+  servingSizeMl: number;
+  availableSizes: BeverageSizeVariant[];
+  isFractional: boolean;
+  abv: number;
   superCategory: CatalogueSuperCategory;
   subCategory: string;
   countryOfOrigin: string;
@@ -366,41 +559,26 @@ function toCodeSlug(name: string, idx: number): string {
   return `CAT_${String(idx + 1).padStart(3, '0')}_${clean}`;
 }
 
+const CATALOGUE_SEED_CACHE = new Set<string>();
+
 export async function ensureGlobalCatalogueSeeded(db: DbClient): Promise<void> {
+  const totalExpected = RAW_CATALOGUE_SEEDS.length + STRUCTURED_BEVERAGE_SEEDS.length;
+  const cacheKey = `${db.dialect}:${process.env.HOSPITALITY_DB_PATH || 'pg'}:${totalExpected}`;
+  if (CATALOGUE_SEED_CACHE.has(cacheKey)) {
+    return;
+  }
+
   const existing = (await db.prepare(`SELECT code FROM global_food_catalogue`).all()) as Array<{ code: string }>;
   const existingSet = new Set(existing.map((r) => r.code));
-  const now = nowIso();
+  if (existingSet.size >= totalExpected && existingSet.has(`CAT_BEV_${String(RAW_CATALOGUE_SEEDS.length + STRUCTURED_BEVERAGE_SEEDS.length).padStart(3, '0')}`)) {
+    CATALOGUE_SEED_CACHE.add(cacheKey);
+    return;
+  }
 
-  for (let i = 0; i < RAW_CATALOGUE_SEEDS.length; i++) {
-    const [
-      name,
-      superCategory,
-      subCategory,
-      country,
-      deptType,
-      prodType,
-      unit,
-      img,
-      ingredients,
-      meatFishType,
-      preps,
-      isAlcoholic,
-      price,
-    ] = RAW_CATALOGUE_SEEDS[i]!;
-    const code = toCodeSlug(name, i);
-    if (existingSet.has(code)) continue;
-
-    const desc = `${name} (${subCategory} • ${country})${meatFishType ? ` featuring ${meatFishType}` : ''}${preps.length ? ` — Options: ${preps.join(', ')}` : ''}.`;
-    await db
-      .prepare(
-        `INSERT INTO global_food_catalogue
-         (id, code, name, super_category, sub_category, country_of_origin, department_type, product_type, default_unit,
-          description, image_url, ingredients_json, meat_fish_type, preparation_options_json, is_alcoholic, suggested_price, is_active, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
-      )
-      .run(
-        `gcat_${String(i + 1).padStart(3, '0')}`,
-        code,
+  const performSeed = async (targetDb: DbClient) => {
+    const now = nowIso();
+    for (let i = 0; i < RAW_CATALOGUE_SEEDS.length; i++) {
+      const [
         name,
         superCategory,
         subCategory,
@@ -408,17 +586,99 @@ export async function ensureGlobalCatalogueSeeded(db: DbClient): Promise<void> {
         deptType,
         prodType,
         unit,
-        desc,
         img,
-        JSON.stringify(ingredients),
+        ingredients,
         meatFishType,
-        JSON.stringify(preps),
+        preps,
         isAlcoholic,
         price,
-        now,
-        now
-      );
+      ] = RAW_CATALOGUE_SEEDS[i]!;
+      const code = toCodeSlug(name, i);
+      if (existingSet.has(code)) continue;
+
+      const desc = `${name} (${subCategory} • ${country})${meatFishType ? ` featuring ${meatFishType}` : ''}${preps.length ? ` — Options: ${preps.join(', ')}` : ''}.`;
+      await targetDb
+        .prepare(
+          `INSERT INTO global_food_catalogue
+           (id, code, name, super_category, sub_category, country_of_origin, department_type, product_type, default_unit,
+            description, image_url, ingredients_json, meat_fish_type, preparation_options_json, is_alcoholic, suggested_price, is_active, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+        )
+        .run(
+          `gcat_${String(i + 1).padStart(3, '0')}`,
+          code,
+          name,
+          superCategory,
+          subCategory,
+          country,
+          deptType,
+          prodType,
+          unit,
+          desc,
+          img,
+          JSON.stringify(ingredients),
+          meatFishType,
+          JSON.stringify(preps),
+          isAlcoholic,
+          price,
+          now,
+          now
+        );
+    }
+
+    for (let j = 0; j < STRUCTURED_BEVERAGE_SEEDS.length; j++) {
+      const item = STRUCTURED_BEVERAGE_SEEDS[j]!;
+      const seq = RAW_CATALOGUE_SEEDS.length + j + 1;
+      const cleanName = item.name.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 24);
+      const code = `CAT_BEV_${String(seq).padStart(3, '0')}_${cleanName}`;
+      if (existingSet.has(code)) continue;
+
+      const sizeLabels = item.availableSizes.map((s) => s.label);
+      await targetDb
+        .prepare(
+          `INSERT INTO global_food_catalogue
+           (id, code, name, super_category, sub_category, country_of_origin, department_type, product_type, default_unit,
+            description, image_url, ingredients_json, meat_fish_type, preparation_options_json, is_alcoholic, suggested_price,
+            brand, barcode, sku, size_label, bottle_volume_ml, serving_size_ml, available_sizes_json, is_fractional, abv,
+            is_active, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'bar', 'beverage', ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+        )
+        .run(
+          `gcat_bev_${String(j + 1).padStart(3, '0')}`,
+          code,
+          item.name,
+          item.superCategory,
+          item.subCategory,
+          item.country,
+          item.unit,
+          item.description,
+          item.imageUrl,
+          JSON.stringify([item.brand, item.subCategory, ...sizeLabels]),
+          JSON.stringify(['Chilled', 'Ice Bucket', 'Single Shot / Glass', 'Neat'].filter((v) => item.isAlcoholic || v === 'Chilled')),
+          item.isAlcoholic ? 1 : 0,
+          item.suggestedPrice,
+          item.brand,
+          item.barcode || '',
+          `BEV-${String(j + 1).padStart(3, '0')}`,
+          item.sizeLabel,
+          item.bottleVolumeMl,
+          item.servingSizeMl,
+          JSON.stringify(item.availableSizes),
+          item.isFractional ? 1 : 0,
+          item.abv,
+          now,
+          now
+        );
+    }
+  };
+
+  if (db.dialect === 'postgres' && db.rlsContext !== 'platform') {
+    const { withPlatformAdminTransaction } = await import('@/lib/db/client');
+    await withPlatformAdminTransaction('system_catalogue_seed', performSeed).catch(() => {});
+  } else {
+    await performSeed(db);
   }
+  CATALOGUE_SEED_CACHE.add(cacheKey);
 }
 
 export function hydrateCatalogueRow(row: Record<string, unknown>): GlobalCatalogueItem {
@@ -426,6 +686,15 @@ export function hydrateCatalogueRow(row: Record<string, unknown>): GlobalCatalog
     id: String(row.id),
     code: String(row.code),
     name: String(row.name),
+    brand: String(row.brand || ''),
+    barcode: String(row.barcode || ''),
+    sku: String(row.sku || ''),
+    sizeLabel: String(row.size_label || ''),
+    bottleVolumeMl: Number(row.bottle_volume_ml || 0),
+    servingSizeMl: Number(row.serving_size_ml || 0),
+    availableSizes: safeJsonParse<BeverageSizeVariant[]>(row.available_sizes_json, []),
+    isFractional: Number(row.is_fractional || 0) === 1,
+    abv: Number(row.abv || 0),
     superCategory: String(row.super_category) as CatalogueSuperCategory,
     subCategory: String(row.sub_category),
     countryOfOrigin: String(row.country_of_origin || 'Global'),
@@ -449,11 +718,18 @@ export async function searchGlobalCatalogue(
     q?: string;
     superCategory?: string;
     subCategory?: string;
+    departmentType?: 'kitchen' | 'bar';
+    productType?: 'prepared_food' | 'beverage' | 'ingredient';
+    brand?: string;
+    barcode?: string;
+    isAlcoholic?: boolean;
     country?: string;
     ingredient?: string;
     meatFish?: string;
     preparation?: string;
     includeInactive?: boolean;
+    limit?: number;
+    offset?: number;
   }
 ): Promise<GlobalCatalogueItem[]> {
   await ensureGlobalCatalogueSeeded(db);
@@ -465,8 +741,32 @@ export async function searchGlobalCatalogue(
     clauses.push('is_active = 1');
   }
   if (filters?.superCategory) {
-    clauses.push('super_category = ?');
-    args.push(filters.superCategory);
+    if (filters.superCategory === 'drinks_all') {
+      clauses.push(`(department_type = 'bar' OR product_type = 'beverage')`);
+    } else {
+      clauses.push('super_category = ?');
+      args.push(filters.superCategory);
+    }
+  }
+  if (filters?.departmentType) {
+    clauses.push('department_type = ?');
+    args.push(filters.departmentType);
+  }
+  if (filters?.productType) {
+    clauses.push('product_type = ?');
+    args.push(filters.productType);
+  }
+  if (filters?.brand) {
+    clauses.push('LOWER(brand) = ?');
+    args.push(filters.brand.toLowerCase());
+  }
+  if (filters?.barcode) {
+    clauses.push('barcode = ?');
+    args.push(filters.barcode);
+  }
+  if (typeof filters?.isAlcoholic === 'boolean') {
+    clauses.push('is_alcoholic = ?');
+    args.push(filters.isAlcoholic ? 1 : 0);
   }
   if (filters?.subCategory) {
     clauses.push('LOWER(sub_category) = ?');
@@ -493,6 +793,9 @@ export async function searchGlobalCatalogue(
     items = items.filter((item) => {
       const hay = [
         item.name,
+        item.brand,
+        item.barcode,
+        item.sizeLabel,
         item.subCategory,
         item.countryOfOrigin,
         item.meatFishType,
@@ -518,6 +821,12 @@ export async function searchGlobalCatalogue(
   }
   if (prepFilter) {
     items = items.filter((item) => item.preparationOptions.some((p) => p.toLowerCase().includes(prepFilter)));
+  }
+
+  if (typeof filters?.offset === 'number' || typeof filters?.limit === 'number') {
+    const start = Math.max(0, Number(filters?.offset || 0));
+    const lim = Math.max(1, Math.min(200, Number(filters?.limit || 100)));
+    items = items.slice(start, start + lim);
   }
 
   return items;
@@ -630,9 +939,12 @@ export async function adoptCatalogueItemsForBusiness(
     businessId: string;
     branchId: string;
     departmentId: string;
+    allowDepartmentMismatch?: boolean;
+    actorUserId?: string | null;
     selections: Array<{
       catalogueId: string;
       sellingPrice: number;
+      purchasePrice?: number;
       customName?: string;
       description?: string;
       imageUrl?: string;
@@ -641,6 +953,15 @@ export async function adoptCatalogueItemsForBusiness(
       isMenuScheduled?: boolean;
       dailyStockLimit?: number;
       openingQty?: number;
+      minStockLevel?: number;
+      supplierId?: string | null;
+      barcode?: string;
+      expiryDate?: string;
+      storageLocation?: string;
+      sizeLabel?: string;
+      bottleVolumeMl?: number;
+      servingSizeMl?: number;
+      isFractional?: boolean;
       isPopular?: boolean;
     }>;
   }
@@ -648,8 +969,10 @@ export async function adoptCatalogueItemsForBusiness(
   await ensureGlobalCatalogueSeeded(db);
 
   const dept = (await db
-    .prepare(`SELECT id, branch_id, type FROM departments WHERE id = ? AND business_id = ?`)
-    .get(params.departmentId, params.businessId)) as { id: string; branch_id: string; type: string } | undefined;
+    .prepare(`SELECT id, branch_id, type, name FROM departments WHERE id = ? AND business_id = ?`)
+    .get(params.departmentId, params.businessId)) as
+    | { id: string; branch_id: string; type: string; name: string }
+    | undefined;
   if (!dept) {
     throw new DomainError('Target department not found for this business.', 404);
   }
@@ -659,6 +982,7 @@ export async function adoptCatalogueItemsForBusiness(
 
   const createdIds: string[] = [];
   const now = nowIso();
+  const isBarTargetDept = String(dept.type).toLowerCase() === 'bar';
 
   for (const sel of params.selections) {
     const catRow = (await db
@@ -667,6 +991,27 @@ export async function adoptCatalogueItemsForBusiness(
     if (!catRow) continue;
 
     const cat = hydrateCatalogueRow(catRow);
+    // Prevent accidentally assigning kitchen prepared food items into a bar department unless explicitly overridden
+    if (!params.allowDepartmentMismatch && isBarTargetDept && cat.departmentType === 'kitchen' && cat.productType === 'prepared_food') {
+      throw new DomainError(
+        `"${cat.name}" is a Kitchen food item and cannot be assigned to Bar department "${dept.name}". Select a Kitchen or Restaurant department instead.`,
+        400,
+        'DEPARTMENT_CATALOGUE_MISMATCH'
+      );
+    }
+
+    // Validate optional tenant supplier ownership when provided
+    let validatedSupplierId: string | null = null;
+    if (sel.supplierId && String(sel.supplierId).trim()) {
+      const sup = (await db
+        .prepare(`SELECT id FROM suppliers WHERE id = ? AND business_id = ? LIMIT 1`)
+        .get(String(sel.supplierId).trim(), params.businessId)) as { id: string } | undefined;
+      if (!sup) {
+        throw new DomainError('Selected supplier does not belong to this business.', 403, 'FORBIDDEN_SUPPLIER');
+      }
+      validatedSupplierId = sup.id;
+    }
+
     // Ensure product_categories entry exists cleanly under business
     let catRec = (await db
       .prepare(`SELECT id FROM product_categories WHERE business_id = ? AND department_id = ? AND LOWER(name) = LOWER(?) LIMIT 1`)
@@ -680,24 +1025,41 @@ export async function adoptCatalogueItemsForBusiness(
     }
 
     const displayName = (sel.customName || cat.name).trim();
+    const sizeText = (sel.sizeLabel || cat.sizeLabel || '').trim();
     const prepLabel = sel.preparationMethod ? ` (${sel.preparationMethod})` : '';
-    const finalName = prepLabel && !displayName.includes(sel.preparationMethod || '')
-      ? `${displayName}${prepLabel}`
-      : displayName;
+    let finalName = displayName;
+    if (cat.productType === 'beverage' && sizeText && !displayName.toLowerCase().includes(sizeText.toLowerCase())) {
+      finalName = `${displayName} (${sizeText})`;
+    } else if (prepLabel && !displayName.includes(sel.preparationMethod || '')) {
+      finalName = `${displayName}${prepLabel}`;
+    }
 
+    const matchedSize = cat.availableSizes.find((s) => s.label === sizeText);
     const productId = newId('prd');
     const sku = `MNU-${Math.floor(100000 + Math.random() * 900000)}`;
-    const qty = Number(sel.openingQty ?? 100);
-    const price = Number(sel.sellingPrice || cat.suggestedPrice || 0);
+    const qty = Number(sel.openingQty ?? (cat.productType === 'beverage' ? 0 : 100));
+    const price = Number(sel.sellingPrice || matchedSize?.suggestedPrice || cat.suggestedPrice || 0);
+    const purchasePrice =
+      sel.purchasePrice !== undefined && Number(sel.purchasePrice) >= 0
+        ? Number(sel.purchasePrice)
+        : Math.round(price * 0.45);
+    const volumeMl = Number(sel.bottleVolumeMl ?? matchedSize?.volumeMl ?? cat.bottleVolumeMl ?? 0);
+    const servingMl = Number(sel.servingSizeMl ?? matchedSize?.servingSizeMl ?? cat.servingSizeMl ?? 0);
+    const isFractional =
+      sel.isFractional !== undefined
+        ? Boolean(sel.isFractional)
+        : Boolean(matchedSize?.isFractional ?? (cat.isFractional && servingMl > 0));
+    const isRecipeItem = cat.productType === 'beverage' ? 0 : 1;
 
     await db
       .prepare(
         `INSERT INTO products
-         (id, business_id, branch_id, department_id, category_id, name, sku, image_url, description, product_type, unit,
-          purchase_price, selling_price, opening_qty, current_qty, min_stock_level, is_recipe_item, is_popular, is_available, is_active,
+         (id, business_id, branch_id, department_id, category_id, name, sku, barcode, image_url, description, product_type, unit,
+          purchase_price, selling_price, opening_qty, current_qty, min_stock_level, supplier_id, expiry_date, location_label,
+          is_recipe_item, is_fractional, bottle_volume_ml, serving_size_ml, open_bottle_remaining_ml, is_popular, is_available, is_active,
           global_catalogue_id, is_menu_scheduled, prep_time_minutes, daily_stock_limit, sold_out_manual, is_alcoholic,
           country_of_origin, preparation_method, meat_fish_type, ingredients_tags_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 5, 1, ?, 1, 1, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         productId,
@@ -707,27 +1069,58 @@ export async function adoptCatalogueItemsForBusiness(
         catRec.id,
         finalName,
         sku,
+        String(sel.barcode || cat.barcode || '').trim(),
         sel.imageUrl || cat.imageUrl,
         sel.description || cat.description,
         cat.productType,
         cat.defaultUnit,
-        Math.round(price * 0.45),
+        purchasePrice,
         price,
         qty,
         qty,
+        Number(sel.minStockLevel ?? 5),
+        validatedSupplierId,
+        String(sel.expiryDate || ''),
+        String(sel.storageLocation || ''),
+        isRecipeItem,
+        isFractional ? 1 : 0,
+        volumeMl,
+        servingMl,
+        0,
         sel.isPopular ? 1 : 0,
         cat.id,
         sel.isMenuScheduled ? 1 : 0,
-        Number(sel.prepTimeMinutes || 20),
+        Number(sel.prepTimeMinutes || (cat.productType === 'beverage' ? 5 : 20)),
         Number(sel.dailyStockLimit || 0),
         cat.isAlcoholic ? 1 : 0,
         cat.countryOfOrigin,
-        sel.preparationMethod || '',
-        cat.meatFishType,
+        sel.preparationMethod || (sizeText || ''),
+        cat.brand || cat.meatFishType,
         JSON.stringify(cat.ingredients),
         now,
         now
       );
+
+    if (qty > 0 && params.actorUserId) {
+      await db
+        .prepare(
+          `INSERT INTO stock_movements
+           (id, business_id, branch_id, department_id, product_id, movement_type, quantity_delta, previous_qty, new_qty, unit_cost, reason, approved_by_user_id, performed_by_user_id)
+           VALUES (?, ?, ?, ?, ?, 'received', ?, 0, ?, ?, 'Catalogue item initial stock', ?, ?)`
+        )
+        .run(
+          newId('stk'),
+          params.businessId,
+          dept.branch_id,
+          dept.id,
+          productId,
+          qty,
+          qty,
+          purchasePrice,
+          params.actorUserId,
+          params.actorUserId
+        );
+    }
 
     createdIds.push(productId);
   }

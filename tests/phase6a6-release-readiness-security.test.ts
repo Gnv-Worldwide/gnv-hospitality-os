@@ -86,6 +86,7 @@ describe('Phase 6A.6: Consolidated Release Readiness, Cron Recovery & Realtime S
           ownerEmail: 'ceo@crowncourt.test',
           ownerPhone: '+2348051116601',
           ownerPassword: 'CrownPassword6A6!',
+          ownerDateOfBirth: '1988-05-14',
           startMode: 'trial',
           requireEmailVerification: false,
         })
@@ -106,6 +107,7 @@ describe('Phase 6A.6: Consolidated Release Readiness, Cron Recovery & Realtime S
           ownerEmail: 'ceo@zumaterrace.test',
           ownerPhone: '+2348051116602',
           ownerPassword: 'ZumaPassword6A6!',
+          ownerDateOfBirth: '1988-05-14',
           startMode: 'trial',
           requireEmailVerification: false,
         })
