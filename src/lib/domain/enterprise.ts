@@ -2,6 +2,7 @@ import type { DbClient } from '@/lib/db/client';
 import { newId, nowIso, withTenantTransaction } from '@/lib/db/client';
 import { DomainError, generateRef, roundMoney } from '@/lib/utils/format';
 import { recordAuditLog } from './audit';
+import { enrichAndSortEmployeeShifts } from './hr-shifts';
 
 // ============================================================
 // PHASE 3: PROCUREMENT (PURCHASE REQUESTS, SUPPLIER INVOICES, GRN & PAYMENTS)
@@ -382,71 +383,79 @@ export async function recordSupplierPayment(
 // PHASE 4: HR, ATTENDANCE, SHIFTS, LEAVE, DISCIPLINARY & CONFIGURABLE PAYROLL
 // ============================================================
 export async function listHrWorkspace(db: DbClient, businessId: string) {
-  const [employees, attendance, schedules, leaveRequests, disciplinaryRecords, payrollRuns] = await Promise.all([
-    db
-      .prepare(
-        `SELECT e.id, e.employee_code, e.role, e.job_title, e.emergency_contact, e.employment_type,
-                e.base_salary, e.pay_frequency, e.tax_rate_pct, e.default_allowance, e.default_deduction,
-                e.status, e.branch_id, e.department_id, u.full_name, u.email, u.phone,
-                b.name AS branch_name, d.name AS department_name
-         FROM employees e
-         JOIN users u ON u.id = e.user_id
-         JOIN branches b ON b.id = e.branch_id
-         LEFT JOIN departments d ON d.id = e.department_id
-         WHERE e.business_id = ?
-         ORDER BY u.full_name ASC`
-      )
-      .all(businessId),
-    db
-      .prepare(
-        `SELECT a.*, u.full_name, e.employee_code, e.role, b.name AS branch_name
-         FROM employee_attendance a
-         JOIN employees e ON e.id = a.employee_id
-         JOIN users u ON u.id = a.user_id
-         JOIN branches b ON b.id = a.branch_id
-         WHERE a.business_id = ?
-         ORDER BY a.attendance_date DESC, a.clock_in_at DESC LIMIT 100`
-      )
-      .all(businessId),
-    db
-      .prepare(
-        `SELECT s.*, u.full_name, e.employee_code, b.name AS branch_name, d.name AS department_name
-         FROM employee_shift_schedules s
-         JOIN employees e ON e.id = s.employee_id
-         JOIN users u ON u.id = e.user_id
-         JOIN branches b ON b.id = s.branch_id
-         LEFT JOIN departments d ON d.id = s.department_id
-         WHERE s.business_id = ?
-         ORDER BY s.shift_date DESC, s.start_time ASC LIMIT 120`
-      )
-      .all(businessId),
-    db
-      .prepare(
-        `SELECT lr.*, u.full_name, e.employee_code, e.role, e.branch_id
-         FROM employee_leave_requests lr
-         JOIN employees e ON e.id = lr.employee_id
-         JOIN users u ON u.id = lr.user_id
-         WHERE lr.business_id = ?
-         ORDER BY lr.created_at DESC LIMIT 80`
-      )
-      .all(businessId),
-    db
-      .prepare(
-        `SELECT dr.*, u.full_name AS employee_name, e.employee_code, e.branch_id, rec.full_name AS recorded_by_name
-         FROM employee_disciplinary_records dr
-         JOIN employees e ON e.id = dr.employee_id
-         JOIN users u ON u.id = e.user_id
-         LEFT JOIN users rec ON rec.id = dr.recorded_by_user_id
-         WHERE dr.business_id = ?
-         ORDER BY dr.created_at DESC LIMIT 60`
-      )
-      .all(businessId),
-    db
-      .prepare(`SELECT * FROM payroll_runs WHERE business_id = ? ORDER BY created_at DESC LIMIT 30`)
-      .all(businessId),
-  ]);
+  const [employees, attendance, rawSchedules, leaveRequests, disciplinaryRecords, payrollRuns, departments] =
+    await Promise.all([
+      db
+        .prepare(
+          `SELECT e.id, e.user_id, e.employee_code, e.role, e.job_title, e.emergency_contact, e.employment_type,
+                  e.base_salary, e.pay_frequency, e.tax_rate_pct, e.default_allowance, e.default_deduction,
+                  e.status, e.branch_id, e.department_id, u.full_name, u.email, u.phone,
+                  b.name AS branch_name, b.timezone AS branch_timezone, d.name AS department_name
+           FROM employees e
+           JOIN users u ON u.id = e.user_id
+           JOIN branches b ON b.id = e.branch_id
+           LEFT JOIN departments d ON d.id = e.department_id
+           WHERE e.business_id = ?
+           ORDER BY u.full_name ASC`
+        )
+        .all(businessId),
+      db
+        .prepare(
+          `SELECT a.*, u.full_name, e.employee_code, e.role, b.name AS branch_name
+           FROM employee_attendance a
+           JOIN employees e ON e.id = a.employee_id
+           JOIN users u ON u.id = a.user_id
+           JOIN branches b ON b.id = a.branch_id
+           WHERE a.business_id = ?
+           ORDER BY a.attendance_date DESC, a.clock_in_at DESC LIMIT 100`
+        )
+        .all(businessId),
+      db
+        .prepare(
+          `SELECT s.*, u.full_name, e.user_id AS employee_user_id, e.role AS employee_role, e.employee_code,
+                  b.name AS branch_name, b.timezone AS branch_timezone, d.name AS department_name
+           FROM employee_shift_schedules s
+           JOIN employees e ON e.id = s.employee_id
+           JOIN users u ON u.id = e.user_id
+           JOIN branches b ON b.id = s.branch_id
+           LEFT JOIN departments d ON d.id = s.department_id
+           WHERE s.business_id = ?
+           ORDER BY s.shift_date DESC, s.start_time ASC LIMIT 160`
+        )
+        .all(businessId),
+      db
+        .prepare(
+          `SELECT lr.*, u.full_name, e.employee_code, e.role, e.branch_id
+           FROM employee_leave_requests lr
+           JOIN employees e ON e.id = lr.employee_id
+           JOIN users u ON u.id = lr.user_id
+           WHERE lr.business_id = ?
+           ORDER BY lr.created_at DESC LIMIT 80`
+        )
+        .all(businessId),
+      db
+        .prepare(
+          `SELECT dr.*, u.full_name AS employee_name, e.employee_code, e.branch_id, rec.full_name AS recorded_by_name
+           FROM employee_disciplinary_records dr
+           JOIN employees e ON e.id = dr.employee_id
+           JOIN users u ON u.id = e.user_id
+           LEFT JOIN users rec ON rec.id = dr.recorded_by_user_id
+           WHERE dr.business_id = ?
+           ORDER BY dr.created_at DESC LIMIT 60`
+        )
+        .all(businessId),
+      db
+        .prepare(`SELECT * FROM payroll_runs WHERE business_id = ? ORDER BY created_at DESC LIMIT 30`)
+        .all(businessId),
+      db
+        .prepare(
+          `SELECT id, branch_id, name, type FROM departments WHERE business_id = ? AND is_active = 1 ORDER BY name ASC`
+        )
+        .all(businessId),
+    ]);
 
-  return { employees, attendance, schedules, leaveRequests, disciplinaryRecords, payrollRuns };
+  const schedules = enrichAndSortEmployeeShifts(rawSchedules as Array<Record<string, unknown>>);
+  return { employees, attendance, schedules, leaveRequests, disciplinaryRecords, payrollRuns, departments };
 }
 
 export async function runConfigurablePayroll(

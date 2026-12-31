@@ -280,6 +280,25 @@ export function CashierDrawerPanel({
   );
 }
 
+interface ApprovalProductOption {
+  id: string;
+  name: string;
+  sku?: string;
+  current_qty: number;
+  selling_price: number;
+  unit: string;
+}
+
+interface ApprovalOrderOption {
+  id: string;
+  order_ref: string;
+  customer_name?: string;
+  total_amount?: number;
+  amount_paid?: number;
+  payment_status?: string;
+  status?: string;
+}
+
 export function StaffApprovalsAndCountPanel({
   departmentId,
   products,
@@ -295,9 +314,22 @@ export function StaffApprovalsAndCountPanel({
 }) {
   const [requests, setRequests] = useState<Array<Record<string, unknown>>>([]);
   const [audits, setAudits] = useState<Array<Record<string, unknown>>>([]);
+  const [targetOptions, setTargetOptions] = useState<{
+    products: ApprovalProductOption[];
+    refundOrders: ApprovalOrderOption[];
+    reversalOrders: ApprovalOrderOption[];
+    branchId: string;
+  }>({
+    products: [],
+    refundOrders: [],
+    reversalOrders: [],
+    branchId: '',
+  });
+  const [loadingTargets, setLoadingTargets] = useState(true);
+  const [targetsError, setTargetsError] = useState('');
   const [reqForm, setReqForm] = useState({
     requestType: 'inventory_adjustment',
-    entityId: products[0]?.id || '',
+    entityId: '',
     value: '',
     reason: '',
   });
@@ -306,24 +338,148 @@ export function StaffApprovalsAndCountPanel({
     countedQty: '',
     notes: '',
   });
+  const [submittingReq, setSubmittingReq] = useState(false);
   const [msg, setMsg] = useState('');
+  const [reqErr, setReqErr] = useState('');
 
   const loadData = useCallback(async () => {
-    const [aRes, cRes] = await Promise.all([
-      fetch('/api/staff/approvals'),
-      fetch(`/api/staff/inventory/count?departmentId=${encodeURIComponent(departmentId)}`),
-    ]);
-    if (aRes.ok) setRequests((await aRes.json()).requests || []);
-    if (cRes.ok) setAudits((await cRes.json()).audits || []);
+    setLoadingTargets(true);
+    setTargetsError('');
+    try {
+      const deptQs = departmentId ? `?departmentId=${encodeURIComponent(departmentId)}` : '';
+      const [aRes, cRes] = await Promise.all([
+        fetch(`/api/staff/approvals${deptQs}`, { cache: 'no-store' }),
+        fetch(`/api/staff/inventory/count?departmentId=${encodeURIComponent(departmentId)}`, {
+          cache: 'no-store',
+        }),
+      ]);
+      if (!aRes.ok) {
+        const errJson = (await aRes.json().catch(() => ({}))) as { error?: string };
+        setTargetsError(errJson.error || 'Failed to load management approval options.');
+      } else {
+        const aJson = (await aRes.json()) as {
+          requests?: Array<Record<string, unknown>>;
+          targets?: {
+            products?: ApprovalProductOption[];
+            refundOrders?: ApprovalOrderOption[];
+            reversalOrders?: ApprovalOrderOption[];
+          };
+          context?: { branchId?: string | null };
+        };
+        setRequests(aJson.requests || []);
+        setTargetOptions({
+          products: Array.isArray(aJson.targets?.products) ? aJson.targets.products : [],
+          refundOrders: Array.isArray(aJson.targets?.refundOrders) ? aJson.targets.refundOrders : [],
+          reversalOrders: Array.isArray(aJson.targets?.reversalOrders) ? aJson.targets.reversalOrders : [],
+          branchId: String(aJson.context?.branchId || ''),
+        });
+      }
+      if (cRes.ok) setAudits((await cRes.json()).audits || []);
+    } catch {
+      setTargetsError('Network error while loading target records for approval.');
+    } finally {
+      setLoadingTargets(false);
+    }
   }, [departmentId]);
 
   useEffect(() => {
     loadData();
   }, [loadData]);
 
+  // Keep Physical Stock Count product selector in sync when department/products change
+  useEffect(() => {
+    setCountForm((c) => {
+      if (c.productId && products.some((p) => p.id === c.productId)) return c;
+      return { ...c, productId: products[0]?.id || '' };
+    });
+  }, [products, departmentId]);
+
+  const effectiveProducts: ApprovalProductOption[] =
+    targetOptions.products.length > 0 ? targetOptions.products : loadingTargets ? products : [];
+
+  const fallbackOrders: ApprovalOrderOption[] = (() => {
+    const seen = new Set<string>();
+    const list: ApprovalOrderOption[] = [];
+    for (const o of orders) {
+      const ordId = String(o.order_id || o.id || '').trim();
+      if (!ordId || seen.has(ordId)) continue;
+      seen.add(ordId);
+      list.push({
+        id: ordId,
+        order_ref: String(o.order_ref || ordId),
+        total_amount: Number(o.subtotal || 0),
+        amount_paid: Number(o.subtotal || 0),
+      });
+    }
+    return list;
+  })();
+
+  const isOrderCategory =
+    reqForm.requestType === 'refund' || reqForm.requestType === 'sale_reversal';
+
+  const currentCategoryTargets: Array<ApprovalProductOption | ApprovalOrderOption> =
+    reqForm.requestType === 'refund'
+      ? targetOptions.refundOrders.length > 0
+        ? targetOptions.refundOrders
+        : loadingTargets
+          ? fallbackOrders
+          : []
+      : reqForm.requestType === 'sale_reversal'
+        ? targetOptions.reversalOrders.length > 0
+          ? targetOptions.reversalOrders
+          : loadingTargets
+            ? fallbackOrders
+            : []
+        : effectiveProducts;
+
+  // Clear invalid/stale targetEntityId whenever category, department, or options list updates
+  useEffect(() => {
+    const validIds = new Set(currentCategoryTargets.map((item) => String(item.id)));
+    setReqForm((prev) => {
+      if (prev.entityId && validIds.has(prev.entityId)) return prev;
+      if (prev.entityId) return { ...prev, entityId: '' };
+      return prev;
+    });
+  }, [reqForm.requestType, departmentId, currentCategoryTargets]);
+
   const handleRequestSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setMsg('');
+    setReqErr('');
+
+    const targetEntityId = String(reqForm.entityId || '').trim();
+    const validTarget = currentCategoryTargets.find((item) => String(item.id) === targetEntityId);
+    if (!targetEntityId || !validTarget) {
+      setReqErr('Please select a valid target record from the dropdown before submitting.');
+      return;
+    }
+
+    if (!reqForm.reason.trim()) {
+      setReqErr('Please enter a reason for management authorization.');
+      return;
+    }
+
     const isOrderReq = reqForm.requestType === 'refund' || reqForm.requestType === 'sale_reversal';
+    if (reqForm.requestType === 'price_change') {
+      const p = Number(reqForm.value);
+      if (!Number.isFinite(p) || p < 0) {
+        setReqErr('Please enter a valid proposed selling price.');
+        return;
+      }
+    } else if (reqForm.requestType === 'inventory_adjustment') {
+      const d = Number(reqForm.value);
+      if (!Number.isFinite(d) || d === 0) {
+        setReqErr('Please enter a non-zero quantity delta.');
+        return;
+      }
+    } else if (reqForm.requestType === 'refund') {
+      const amt = Number(reqForm.value);
+      if (!Number.isFinite(amt) || amt <= 0) {
+        setReqErr('Please enter a valid positive refund amount.');
+        return;
+      }
+    }
+
     const payload =
       reqForm.requestType === 'price_change'
         ? { newSellingPrice: Number(reqForm.value) }
@@ -333,23 +489,34 @@ export function StaffApprovalsAndCountPanel({
         ? { amount: Number(reqForm.value), departmentId, paymentMethod: 'cash' }
         : { departmentId };
 
-    const res = await fetch('/api/staff/approvals', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        departmentId,
-        requestType: reqForm.requestType,
-        entityType: isOrderReq ? 'order' : 'product',
-        entityId: reqForm.entityId,
-        payload,
-        reason: reqForm.reason,
-      }),
-    });
-    const json = await res.json();
-    setMsg(res.ok ? `Approval request sent to management (${json.id}).` : json.error);
-    if (res.ok) {
+    setSubmittingReq(true);
+    try {
+      const res = await fetch('/api/staff/approvals', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          departmentId,
+          branchId: targetOptions.branchId || undefined,
+          requestType: reqForm.requestType,
+          entityType: isOrderReq ? 'order' : 'product',
+          targetEntityId,
+          entityId: targetEntityId,
+          payload,
+          reason: reqForm.reason.trim(),
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as { id?: string; error?: string };
+      if (!res.ok) {
+        setReqErr(json.error || 'Failed to submit management authorization request.');
+        return;
+      }
+      setMsg(`Approval request sent to management (${json.id}).`);
       setReqForm((f) => ({ ...f, value: '', reason: '' }));
       loadData();
+    } catch {
+      setReqErr('Network error while submitting authorization request.');
+    } finally {
+      setSubmittingReq(false);
     }
   };
 
@@ -426,56 +593,110 @@ export function StaffApprovalsAndCountPanel({
 
         {/* Management Approval Request Form */}
         <form onSubmit={handleRequestSubmit} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">
-          <h3 className="text-sm font-semibold flex items-center gap-2">
-            <Send className="w-4 h-4 text-sky-400" /> Request Management Authorization
-          </h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold flex items-center gap-2">
+              <Send className="w-4 h-4 text-sky-400" /> Request Management Authorization
+            </h3>
+            <button
+              type="button"
+              onClick={loadData}
+              disabled={loadingTargets}
+              className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] hover:border-sky-500 disabled:opacity-50"
+            >
+              {loadingTargets ? 'Loading...' : 'Refresh Targets'}
+            </button>
+          </div>
           <p className="text-[var(--text-secondary)]">
             Price changes, refunds, sale reversals, and stock adjustments require CEO/Manager approval.
           </p>
-          <select
-            value={reqForm.requestType}
-            onChange={(e) => {
-              const nextType = e.target.value;
-              const isOrder = nextType === 'refund' || nextType === 'sale_reversal';
-              setReqForm((f) => ({
-                ...f,
-                requestType: nextType,
-                entityId: isOrder ? orders[0]?.order_id || '' : products[0]?.id || '',
-              }));
-            }}
-            className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-          >
-            <option value="inventory_adjustment">Inventory Adjustment</option>
-            <option value="price_change">Product Price Change</option>
-            <option value="refund">Customer Refund</option>
-            <option value="sale_reversal">Void / Reverse Sale</option>
-          </select>
-
-          {reqForm.requestType === 'refund' || reqForm.requestType === 'sale_reversal' ? (
-            <select
-              value={reqForm.entityId}
-              onChange={(e) => setReqForm((f) => ({ ...f, entityId: e.target.value }))}
-              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-            >
-              {orders.map((o) => (
-                <option key={o.id} value={o.order_id}>
-                  {o.order_ref} ({formatMoney(o.subtotal, currency)})
-                </option>
-              ))}
-            </select>
-          ) : (
-            <select
-              value={reqForm.entityId}
-              onChange={(e) => setReqForm((f) => ({ ...f, entityId: e.target.value }))}
-              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
-            >
-              {products.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} (Price: {formatMoney(p.selling_price, currency)}, Qty: {p.current_qty})
-                </option>
-              ))}
-            </select>
+          {reqErr && (
+            <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-2.5 text-rose-300">
+              {reqErr}
+            </div>
           )}
+          {targetsError && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-2.5 text-amber-300 flex items-center justify-between gap-2">
+              <span>{targetsError}</span>
+              <button type="button" onClick={loadData} className="underline font-semibold shrink-0">
+                Retry
+              </button>
+            </div>
+          )}
+
+          <div>
+            <label className="block text-[11px] text-[var(--text-secondary)] mb-1">
+              Approval Category *
+            </label>
+            <select
+              aria-label="Approval Category"
+              value={reqForm.requestType}
+              onChange={(e) => {
+                const nextType = e.target.value;
+                setReqErr('');
+                setReqForm((f) => ({
+                  ...f,
+                  requestType: nextType,
+                  entityId: '',
+                  value: '',
+                }));
+              }}
+              className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+            >
+              <option value="inventory_adjustment">Inventory Adjustment</option>
+              <option value="price_change">Product Price Change</option>
+              <option value="refund">Customer Refund</option>
+              <option value="sale_reversal">Void / Reverse Sale</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[11px] text-[var(--text-secondary)] mb-1">
+              {isOrderCategory ? 'Target Order *' : 'Target Product *'}
+            </label>
+            {loadingTargets && currentCategoryTargets.length === 0 ? (
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 text-[var(--text-secondary)]">
+                Loading eligible {isOrderCategory ? 'orders' : 'products'}...
+              </div>
+            ) : currentCategoryTargets.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2.5 text-[var(--text-secondary)]">
+                {reqForm.requestType === 'refund'
+                  ? 'No paid non-cancelled orders found for customer refund in this scope.'
+                  : reqForm.requestType === 'sale_reversal'
+                    ? 'No active non-cancelled orders found to void/reverse in this scope.'
+                    : 'No active products found in this department.'}
+              </div>
+            ) : (
+              <select
+                required
+                aria-label="Target Entity"
+                value={reqForm.entityId}
+                onChange={(e) => {
+                  setReqErr('');
+                  setReqForm((f) => ({ ...f, entityId: e.target.value }));
+                }}
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+              >
+                <option value="">
+                  {isOrderCategory ? '-- Select an order --' : '-- Select a product --'}
+                </option>
+                {reqForm.requestType === 'refund' || reqForm.requestType === 'sale_reversal'
+                  ? (currentCategoryTargets as ApprovalOrderOption[]).map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {o.order_ref}
+                        {o.customer_name ? ` • ${o.customer_name}` : ''}
+                        {` • Paid ${formatMoney(Number(o.amount_paid ?? 0), currency)} / ${formatMoney(Number(o.total_amount ?? 0), currency)}`}
+                      </option>
+                    ))
+                  : (currentCategoryTargets as ApprovalProductOption[]).map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                        {p.sku ? ` (${p.sku})` : ''}
+                        {` • Price: ${formatMoney(p.selling_price, currency)}, Qty: ${p.current_qty} ${p.unit}`}
+                      </option>
+                    ))}
+              </select>
+            )}
+          </div>
 
           {reqForm.requestType !== 'sale_reversal' && (
             <input
@@ -502,8 +723,12 @@ export function StaffApprovalsAndCountPanel({
             onChange={(e) => setReqForm((f) => ({ ...f, reason: e.target.value }))}
             className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
           />
-          <button type="submit" className="w-full rounded-xl bg-sky-600 hover:bg-sky-500 text-white py-2 font-semibold">
-            Submit to Management
+          <button
+            type="submit"
+            disabled={submittingReq || loadingTargets || !reqForm.entityId || currentCategoryTargets.length === 0}
+            className="w-full rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 disabled:cursor-not-allowed text-white py-2 font-semibold"
+          >
+            {submittingReq ? 'Submitting...' : 'Submit to Management'}
           </button>
         </form>
       </div>

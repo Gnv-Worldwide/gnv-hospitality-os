@@ -55,13 +55,31 @@ export async function submitApprovalRequest(
     params.requestType === 'sale_reversal'
   ) {
     const order = (await db
-      .prepare(`SELECT id, branch_id FROM orders WHERE id = ? AND business_id = ? LIMIT 1`)
-      .get(params.entityId, params.businessId)) as { id: string; branch_id: string } | undefined;
+      .prepare(`SELECT id, branch_id, status, amount_paid FROM orders WHERE id = ? AND business_id = ? LIMIT 1`)
+      .get(params.entityId, params.businessId)) as
+      | { id: string; branch_id: string; status?: string; amount_paid?: number }
+      | undefined;
     if (!order) {
       throw new DomainError('Referenced order not found for this business', 404);
     }
     if (String(order.branch_id) !== params.branchId) {
       throw new DomainError('Referenced order belongs to another branch', 403, 'FORBIDDEN_BRANCH');
+    }
+    if (String(order.status || '') === 'cancelled') {
+      throw new DomainError('Order is already cancelled/reversed', 409);
+    }
+    if (params.requestType === 'refund') {
+      const paid = roundMoney(Number(order.amount_paid || 0));
+      const requestedRefund = roundMoney(Number(params.payload?.amount || 0));
+      if (paid <= 0) {
+        throw new DomainError('Referenced order has no paid amount available to refund', 400);
+      }
+      if (requestedRefund > paid + 0.01) {
+        throw new DomainError(
+          `Refund (${requestedRefund}) cannot exceed total paid on this order (${paid})`,
+          400
+        );
+      }
     }
   }
 

@@ -39,6 +39,11 @@ const AddCustomerBillPanel = dynamic(() => import('@/components/staff/AddCustome
 const ReceiptPreviewModal = dynamic(() => import('@/components/receipts/ReceiptPreviewModal').then((m) => m.ReceiptPreviewModal));
 const DeviceSessionsPanel = dynamic(() => import('@/components/ui/DeviceSessionsPanel').then((m) => m.DeviceSessionsPanel), { loading: () => <PanelSkeleton /> });
 const SecurityOperationsPanel = dynamic(() => import('@/components/staff/SecurityOperationsPanel').then((m) => m.SecurityOperationsPanel), { loading: () => <PanelSkeleton /> });
+import type { StaffAssignedShiftItem, StaffShiftsSummary } from '@/components/staff/StaffAssignedShiftsPanel';
+const StaffAssignedShiftsPanel = dynamic(
+  () => import('@/components/staff/StaffAssignedShiftsPanel').then((m) => m.StaffAssignedShiftsPanel),
+  { loading: () => <PanelSkeleton /> }
+);
 import {
   DepartmentOrderRespondModal,
   NotificationPrefsBar,
@@ -174,6 +179,10 @@ export default function StaffPortalPage() {
   const [damageReports, setDamageReports] = useState<Array<Record<string, unknown>>>([]);
   const [staffTables, setStaffTables] = useState<Array<Record<string, unknown>>>([]);
   const [tableForm, setTableForm] = useState({ id: '', tableNumber: '', zone: '', seats: '4' });
+  const [staffSchedules, setStaffSchedules] = useState<StaffAssignedShiftItem[]>([]);
+  const [staffShiftSummary, setStaffShiftSummary] = useState<StaffShiftsSummary | null>(null);
+  const [shiftsLoading, setShiftsLoading] = useState(false);
+  const [shiftsError, setShiftsError] = useState('');
   const [staffMenu, setStaffMenu] = useState<{
     localClock?: { weekdayName?: string; localDate: string; currentHHmm?: string; timezone: string };
     items: Array<{
@@ -225,11 +234,25 @@ export default function StaffPortalPage() {
       }
 
       setWorkspaceError(null);
+      setShiftsLoading(true);
+      setShiftsError('');
       const qs = selectedDeptId ? `?departmentId=${encodeURIComponent(selectedDeptId)}` : '';
-      const [res, menuRes] = await Promise.all([
-        fetch(`/api/staff/workspace${qs}`),
-        fetch(`/api/staff/menu${qs}`),
+      const [res, menuRes, hrRes] = await Promise.all([
+        fetch(`/api/staff/workspace${qs}`, { cache: 'no-store' }),
+        fetch(`/api/staff/menu${qs}`, { cache: 'no-store' }),
+        fetch('/api/staff/hr', { cache: 'no-store' }),
       ]);
+      if (hrRes.ok) {
+        const hrJson = (await hrRes.json().catch(() => ({}))) as {
+          schedules?: StaffAssignedShiftItem[];
+          summary?: StaffShiftsSummary;
+        };
+        setStaffSchedules(Array.isArray(hrJson.schedules) ? hrJson.schedules : []);
+        setStaffShiftSummary(hrJson.summary || null);
+      } else {
+        setShiftsError('Unable to refresh your assigned shifts.');
+      }
+      setShiftsLoading(false);
       if (res.status === 401) {
         const verified = await confirmSessionStillAuthenticated();
         if (verified === 'invalid') {
@@ -292,8 +315,32 @@ export default function StaffPortalPage() {
       ]);
       if (cached) setWorkspace(cached);
       if (cachedMenu) setStaffMenu(cachedMenu);
+      setShiftsLoading(false);
     }
   }, [router, selectedDeptId]);
+
+  const loadAssignedShifts = useCallback(async () => {
+    setShiftsLoading(true);
+    setShiftsError('');
+    try {
+      const hrRes = await fetch('/api/staff/hr', { cache: 'no-store' });
+      if (!hrRes.ok) {
+        const j = (await hrRes.json().catch(() => ({}))) as { error?: string };
+        setShiftsError(j.error || 'Could not load assigned shifts.');
+        return;
+      }
+      const hrJson = (await hrRes.json()) as {
+        schedules?: StaffAssignedShiftItem[];
+        summary?: StaffShiftsSummary;
+      };
+      setStaffSchedules(Array.isArray(hrJson.schedules) ? hrJson.schedules : []);
+      setStaffShiftSummary(hrJson.summary || null);
+    } catch {
+      setShiftsError('Network error while refreshing shifts.');
+    } finally {
+      setShiftsLoading(false);
+    }
+  }, []);
 
   const hasWorkspace = Boolean(workspace);
 
@@ -800,6 +847,13 @@ export default function StaffPortalPage() {
         {/* DASHBOARD */}
         {activeTab === 'dashboard' && (
           <div className="space-y-6">
+            <StaffAssignedShiftsPanel
+              schedules={staffSchedules}
+              summary={staffShiftSummary}
+              loading={shiftsLoading}
+              error={shiftsError}
+              onRefresh={loadAssignedShifts}
+            />
             {isSecurityRole ? (
               <SecurityOperationsPanel branchId={branch.id} />
             ) : isReception ? (

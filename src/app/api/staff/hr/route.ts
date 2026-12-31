@@ -2,6 +2,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { newId, nowIso, withTenantTransaction } from '@/lib/db/client';
 import { assertBranchAccessOrAlert, assertNotCeoOperationalWrite, requireSession, requireTenantStaffSession } from '@/lib/auth/session';
 import { assertBranchOperational } from '@/lib/domain/branches';
+import {
+  DEFAULT_HOSPITALITY_TIMEZONE,
+  enrichAndSortEmployeeShifts,
+  formatLagosDate,
+  getNowInTimezone,
+} from '@/lib/domain/hr-shifts';
 import { assertSubscriptionAccess } from '@/lib/saas/subscriptions';
 import { handleApiError, parseBoundedJson } from '@/lib/utils/format';
 
@@ -10,10 +16,25 @@ export async function GET(req: NextRequest) {
     const rawSession = await requireSession(req);
     const session = requireTenantStaffSession(rawSession);
 
+    const { searchParams } = new URL(req.url);
+    const statusFilter = (searchParams.get('status') || '').trim().toLowerCase();
+
     const result = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);
-      const employeeScopeId = session.employeeId || '';
-      const [attendance, schedules, leaveRequests] = await Promise.all([
+      const empRow = (await tx
+        .prepare(
+          `SELECT id, user_id, branch_id, department_id
+           FROM employees
+           WHERE business_id = ? AND (id = ? OR user_id = ?)
+           ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END
+           LIMIT 1`
+        )
+        .get(session.businessId, session.employeeId || '', session.userId, session.employeeId || '')) as
+        | { id: string; user_id: string; branch_id: string; department_id: string | null }
+        | undefined;
+      const employeeScopeId = empRow?.id || session.employeeId || '';
+
+      const [attendance, rawSchedules, leaveRequests] = await Promise.all([
         tx
           .prepare(
             `SELECT * FROM employee_attendance
@@ -23,14 +44,16 @@ export async function GET(req: NextRequest) {
           .all(employeeScopeId, session.businessId),
         tx
           .prepare(
-            `SELECT s.*, d.name AS department_name, b.name AS branch_name
+            `SELECT s.*, d.name AS department_name, b.name AS branch_name, b.timezone AS branch_timezone,
+                    e.user_id AS employee_user_id, e.role AS employee_role
              FROM employee_shift_schedules s
+             JOIN employees e ON e.id = s.employee_id AND e.business_id = s.business_id
              JOIN branches b ON b.id = s.branch_id
              LEFT JOIN departments d ON d.id = s.department_id
-             WHERE s.employee_id = ? AND s.business_id = ?
-             ORDER BY s.shift_date DESC LIMIT 30`
+             WHERE s.employee_id = ? AND s.business_id = ? AND e.user_id = ?
+             ORDER BY s.shift_date ASC, s.start_time ASC LIMIT 100`
           )
-          .all(employeeScopeId, session.businessId),
+          .all(employeeScopeId, session.businessId, session.userId),
         tx
           .prepare(
             `SELECT * FROM employee_leave_requests
@@ -39,7 +62,28 @@ export async function GET(req: NextRequest) {
           )
           .all(employeeScopeId, session.businessId),
       ]);
-      return { attendance, schedules, leaveRequests };
+
+      const enriched = enrichAndSortEmployeeShifts(rawSchedules as Array<Record<string, unknown>>);
+      const schedules =
+        statusFilter === 'active_upcoming'
+          ? enriched.filter((s) => s.shiftStatus === 'active' || s.shiftStatus === 'upcoming')
+          : statusFilter && ['active', 'upcoming', 'completed', 'cancelled'].includes(statusFilter)
+          ? enriched.filter((s) => s.shiftStatus === statusFilter)
+          : enriched;
+
+      const lagosClock = getNowInTimezone(DEFAULT_HOSPITALITY_TIMEZONE);
+      const summary = {
+        activeCount: enriched.filter((s) => s.shiftStatus === 'active').length,
+        upcomingCount: enriched.filter((s) => s.shiftStatus === 'upcoming').length,
+        completedCount: enriched.filter((s) => s.shiftStatus === 'completed').length,
+        cancelledCount: enriched.filter((s) => s.shiftStatus === 'cancelled').length,
+        totalCount: enriched.length,
+        timezone: DEFAULT_HOSPITALITY_TIMEZONE,
+        lagosToday: lagosClock.localDate,
+        lagosNowTime: lagosClock.localHHmm,
+      };
+
+      return { attendance, schedules, leaveRequests, summary };
     });
 
     return NextResponse.json(result);
@@ -54,7 +98,7 @@ export async function POST(req: NextRequest) {
     const session = requireTenantStaffSession(rawSession);
     const body = await parseBoundedJson<Record<string, any>>(req, 16 * 1024);
     const now = nowIso();
-    const today = now.slice(0, 10);
+    const today = formatLagosDate();
 
     const result = await withTenantTransaction(session.businessId, async (tx) => {
       await assertSubscriptionAccess(tx, session.businessId);

@@ -10,6 +10,7 @@ export interface LiveFinancialEvent {
     | 'reservation'
     | 'order_status'
     | 'shift_closed'
+    | 'shift_schedule_updated'
     | 'delivery_update'
     | 'rider_location';
   businessId: string;

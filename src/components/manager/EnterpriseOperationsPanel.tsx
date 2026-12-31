@@ -14,6 +14,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { formatMoney } from '@/lib/utils/format';
+import { formatLagosDate } from '@/lib/domain/hr-shifts';
 
 export function EnterpriseOperationsPanel({
   currency = 'NGN',
@@ -38,10 +39,13 @@ export function EnterpriseOperationsPanel({
   });
   const [schedForm, setSchedForm] = useState({
     employeeId: '',
-    shiftDate: new Date().toISOString().slice(0, 10),
+    departmentId: '',
+    shiftDate: formatLagosDate(),
     startTime: '08:00',
     endTime: '17:00',
+    notes: '',
   });
+  const [editingShiftId, setEditingShiftId] = useState<string>('');
   const [prForm, setPrForm] = useState({
     branchId: '',
     title: '',
@@ -71,8 +75,19 @@ export function EnterpriseOperationsPanel({
     if (hrR.ok) {
       const h = await hrR.json();
       setHrData(h);
-      if (h.employees?.length > 0) {
-        setSchedForm((s) => (s.employeeId ? s : { ...s, employeeId: h.employees[0].id }));
+      const activeEmps = ((h.employees || []) as Array<Record<string, unknown>>).filter(
+        (em) => String(em.status || 'active') === 'active'
+      );
+      if (activeEmps.length > 0) {
+        setSchedForm((s) =>
+          s.employeeId
+            ? s
+            : {
+                ...s,
+                employeeId: String(activeEmps[0].id),
+                departmentId: String(activeEmps[0].department_id || ''),
+              }
+        );
       }
     }
     if (procR.ok) setProcData(await procR.json());
@@ -102,9 +117,16 @@ export function EnterpriseOperationsPanel({
   }, [loadAll]);
 
   const employees = (hrData?.employees || []) as Array<Record<string, unknown>>;
+  const activeEmployees = employees.filter((em) => String(em.status || 'active') === 'active');
+  const departments = (hrData?.departments || []) as Array<Record<string, unknown>>;
+  const schedules = (hrData?.schedules || []) as Array<Record<string, unknown>>;
   const leaves = (hrData?.leaveRequests || []) as Array<Record<string, unknown>>;
   const payrollRuns = (hrData?.payrollRuns || []) as Array<Record<string, unknown>>;
   const attendance = (hrData?.attendance || []) as Array<Record<string, unknown>>;
+  const selectedSchedEmp = activeEmployees.find((em) => String(em.id) === schedForm.employeeId);
+  const shiftDepartments = departments.filter(
+    (d) => !selectedSchedEmp || String(d.branch_id) === String(selectedSchedEmp.branch_id)
+  );
 
   const requests = (procData?.requests || []) as Array<Record<string, unknown>>;
   const invoices = (procData?.invoices || []) as Array<Record<string, unknown>>;
@@ -205,30 +227,133 @@ export function EnterpriseOperationsPanel({
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
+                setErr('');
+                setMsg('');
+                const isEditing = Boolean(editingShiftId);
                 const res = await fetch('/api/manager/hr', {
-                  method: 'POST',
+                  method: isEditing ? 'PATCH' : 'POST',
                   headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ kind: 'shift_schedule', ...schedForm }),
+                  body: JSON.stringify(
+                    isEditing
+                      ? {
+                          kind: 'update_shift_schedule',
+                          shiftId: editingShiftId,
+                          departmentId: schedForm.departmentId || null,
+                          shiftDate: schedForm.shiftDate,
+                          startTime: schedForm.startTime,
+                          endTime: schedForm.endTime,
+                          notes: schedForm.notes,
+                        }
+                      : {
+                          kind: 'shift_schedule',
+                          ...schedForm,
+                          departmentId: schedForm.departmentId || undefined,
+                        }
+                  ),
                 });
-                if (res.ok) {
-                  setMsg('Employee shift scheduled.');
-                  loadAll();
+                const json = (await res.json().catch(() => ({}))) as { error?: string };
+                if (!res.ok) {
+                  setErr(json.error || 'Could not save staff shift.');
+                  return;
                 }
+                setMsg(isEditing ? 'Employee shift updated.' : 'Employee shift scheduled.');
+                setEditingShiftId('');
+                setSchedForm((s) => ({ ...s, notes: '' }));
+                loadAll();
               }}
               className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2.5"
             >
-              <h3 className="font-bold text-sm">Assign Staff Shift</h3>
-              <select value={schedForm.employeeId} onChange={(e) => setSchedForm((s) => ({ ...s, employeeId: e.target.value }))} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2">
-                {employees.map((em) => (
-                  <option key={String(em.id)} value={String(em.id)}>{String(em.full_name)} ({String(em.role)})</option>
+              <h3 className="font-bold text-sm">
+                {editingShiftId ? 'Reschedule Staff Shift' : 'Assign Staff Shift (Africa/Lagos)'}
+              </h3>
+              <select
+                disabled={Boolean(editingShiftId)}
+                value={schedForm.employeeId}
+                onChange={(e) => {
+                  const nextEmp = activeEmployees.find((em) => String(em.id) === e.target.value);
+                  setSchedForm((s) => ({
+                    ...s,
+                    employeeId: e.target.value,
+                    departmentId: String(nextEmp?.department_id || ''),
+                  }));
+                }}
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 disabled:opacity-60"
+              >
+                {activeEmployees.length === 0 && <option value="">No active staff found</option>}
+                {activeEmployees.map((em) => (
+                  <option key={String(em.id)} value={String(em.id)}>
+                    {String(em.full_name)} ({String(em.role)}) — {String(em.branch_name || '')}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={schedForm.departmentId}
+                onChange={(e) => setSchedForm((s) => ({ ...s, departmentId: e.target.value }))}
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+              >
+                <option value="">Employee Default / Branch Scope</option>
+                {shiftDepartments.map((d) => (
+                  <option key={String(d.id)} value={String(d.id)}>
+                    {String(d.name)}
+                  </option>
                 ))}
               </select>
               <div className="grid grid-cols-3 gap-2">
-                <input type="date" value={schedForm.shiftDate} onChange={(e) => setSchedForm((s) => ({ ...s, shiftDate: e.target.value }))} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2 py-2" />
-                <input type="time" value={schedForm.startTime} onChange={(e) => setSchedForm((s) => ({ ...s, startTime: e.target.value }))} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2 py-2" />
-                <input type="time" value={schedForm.endTime} onChange={(e) => setSchedForm((s) => ({ ...s, endTime: e.target.value }))} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2 py-2" />
+                <input
+                  type="date"
+                  required
+                  value={schedForm.shiftDate}
+                  onChange={(e) => setSchedForm((s) => ({ ...s, shiftDate: e.target.value }))}
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2 py-2"
+                />
+                <input
+                  type="time"
+                  required
+                  value={schedForm.startTime}
+                  onChange={(e) => setSchedForm((s) => ({ ...s, startTime: e.target.value }))}
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2 py-2"
+                />
+                <input
+                  type="time"
+                  required
+                  value={schedForm.endTime}
+                  onChange={(e) => setSchedForm((s) => ({ ...s, endTime: e.target.value }))}
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2 py-2"
+                />
               </div>
-              <button type="submit" className="w-full rounded-xl bg-sky-600 text-white py-2 font-bold">Schedule Shift</button>
+              <input
+                placeholder="Shift notes / station (optional)"
+                value={schedForm.notes}
+                onChange={(e) => setSchedForm((s) => ({ ...s, notes: e.target.value }))}
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2"
+              />
+              <div className="flex gap-2">
+                <button
+                  type="submit"
+                  disabled={!schedForm.employeeId}
+                  className="flex-1 rounded-xl bg-sky-600 disabled:opacity-50 text-white py-2 font-bold"
+                >
+                  {editingShiftId ? 'Save Shift Changes' : 'Schedule Shift'}
+                </button>
+                {editingShiftId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingShiftId('');
+                      setSchedForm((s) => ({
+                        ...s,
+                        shiftDate: formatLagosDate(),
+                        startTime: '08:00',
+                        endTime: '17:00',
+                        notes: '',
+                      }));
+                    }}
+                    className="rounded-xl border border-[var(--border-subtle)] px-3 py-2"
+                  >
+                    Cancel Edit
+                  </button>
+                )}
+              </div>
             </form>
           </div>
 
@@ -270,6 +395,110 @@ export function EnterpriseOperationsPanel({
                   </div>
                 ))}
               </div>
+            </div>
+
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2">
+              <h3 className="font-bold text-sm">Assigned Staff Shift Roster ({schedules.length})</h3>
+              {schedules.length === 0 ? (
+                <div className="py-4 text-center text-[11px] text-[var(--text-secondary)]">
+                  No staff shifts scheduled yet.
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                  {schedules.slice(0, 40).map((sc) => {
+                    const st = String(sc.shiftStatus || sc.status || 'upcoming');
+                    return (
+                      <div
+                        key={String(sc.id)}
+                        className="rounded-xl bg-[var(--bg-elevated)]/40 p-2.5 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div>
+                          <div className="font-semibold flex flex-wrap items-center gap-1.5">
+                            <span>{String(sc.full_name)}</span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                st === 'active'
+                                  ? 'bg-emerald-500/15 text-emerald-400'
+                                  : st === 'cancelled'
+                                    ? 'bg-rose-500/15 text-rose-400'
+                                    : st === 'completed'
+                                      ? 'bg-slate-500/15 text-slate-300'
+                                      : 'bg-sky-500/15 text-sky-400'
+                              }`}
+                            >
+                              {st}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[var(--text-secondary)]">
+                            {String(sc.shift_date)} • {String(sc.start_time)}–{String(sc.end_time)} ({String(sc.timezone || 'Africa/Lagos')}) • {String(sc.department_name || 'Branch Scope')} • {String(sc.branch_name)}
+                          </div>
+                          {String(sc.cleanNotes || sc.notes || '') && (
+                            <div className="text-[10px] text-[var(--text-secondary)]">
+                              Note: {String(sc.cleanNotes || sc.notes)}
+                            </div>
+                          )}
+                          {st === 'cancelled' && Boolean(sc.cancellationReason) && (
+                            <div className="text-[10px] text-rose-300">
+                              Cancelled: {String(sc.cancellationReason)}
+                            </div>
+                          )}
+                        </div>
+                        {st !== 'cancelled' && (
+                          <div className="flex gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingShiftId(String(sc.id));
+                                setSchedForm({
+                                  employeeId: String(sc.employee_id),
+                                  departmentId: String(sc.department_id || ''),
+                                  shiftDate: String(sc.shift_date),
+                                  startTime: String(sc.start_time),
+                                  endTime: String(sc.end_time),
+                                  notes: String(sc.cleanNotes || sc.notes || ''),
+                                });
+                              }}
+                              className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[10px] hover:border-sky-500"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const reason = window.prompt(
+                                  `Reason for cancelling ${String(sc.full_name)}'s shift on ${String(sc.shift_date)}:`,
+                                  'Roster adjusted'
+                                );
+                                if (reason === null) return;
+                                setErr('');
+                                const res = await fetch('/api/manager/hr', {
+                                  method: 'PATCH',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({
+                                    kind: 'cancel_shift_schedule',
+                                    shiftId: sc.id,
+                                    reason: reason.trim() || 'Cancelled by management',
+                                  }),
+                                });
+                                const json = (await res.json().catch(() => ({}))) as { error?: string };
+                                if (!res.ok) {
+                                  setErr(json.error || 'Could not cancel shift.');
+                                  return;
+                                }
+                                setMsg('Shift cancelled.');
+                                loadAll();
+                              }}
+                              className="rounded-lg border border-rose-500/40 text-rose-400 px-2.5 py-1 text-[10px]"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -438,6 +667,110 @@ export function EnterpriseOperationsPanel({
                   )}
                 </div>
               ))}
+            </div>
+
+            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2">
+              <h3 className="font-bold text-sm">Assigned Staff Shift Roster ({schedules.length})</h3>
+              {schedules.length === 0 ? (
+                <div className="py-4 text-center text-[11px] text-[var(--text-secondary)]">
+                  No staff shifts scheduled yet.
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                  {schedules.slice(0, 40).map((sc) => {
+                    const st = String(sc.shiftStatus || sc.status || 'upcoming');
+                    return (
+                      <div
+                        key={String(sc.id)}
+                        className="rounded-xl bg-[var(--bg-elevated)]/40 p-2.5 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div>
+                          <div className="font-semibold flex flex-wrap items-center gap-1.5">
+                            <span>{String(sc.full_name)}</span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                st === 'active'
+                                  ? 'bg-emerald-500/15 text-emerald-400'
+                                  : st === 'cancelled'
+                                    ? 'bg-rose-500/15 text-rose-400'
+                                    : st === 'completed'
+                                      ? 'bg-slate-500/15 text-slate-300'
+                                      : 'bg-sky-500/15 text-sky-400'
+                              }`}
+                            >
+                              {st}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[var(--text-secondary)]">
+                            {String(sc.shift_date)} • {String(sc.start_time)}–{String(sc.end_time)} ({String(sc.timezone || 'Africa/Lagos')}) • {String(sc.department_name || 'Branch Scope')} • {String(sc.branch_name)}
+                          </div>
+                          {String(sc.cleanNotes || sc.notes || '') && (
+                            <div className="text-[10px] text-[var(--text-secondary)]">
+                              Note: {String(sc.cleanNotes || sc.notes)}
+                            </div>
+                          )}
+                          {st === 'cancelled' && Boolean(sc.cancellationReason) && (
+                            <div className="text-[10px] text-rose-300">
+                              Cancelled: {String(sc.cancellationReason)}
+                            </div>
+                          )}
+                        </div>
+                        {st !== 'cancelled' && (
+                          <div className="flex gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingShiftId(String(sc.id));
+                                setSchedForm({
+                                  employeeId: String(sc.employee_id),
+                                  departmentId: String(sc.department_id || ''),
+                                  shiftDate: String(sc.shift_date),
+                                  startTime: String(sc.start_time),
+                                  endTime: String(sc.end_time),
+                                  notes: String(sc.cleanNotes || sc.notes || ''),
+                                });
+                              }}
+                              className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[10px] hover:border-sky-500"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const reason = window.prompt(
+                                  `Reason for cancelling ${String(sc.full_name)}'s shift on ${String(sc.shift_date)}:`,
+                                  'Roster adjusted'
+                                );
+                                if (reason === null) return;
+                                setErr('');
+                                const res = await fetch('/api/manager/hr', {
+                                  method: 'PATCH',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({
+                                    kind: 'cancel_shift_schedule',
+                                    shiftId: sc.id,
+                                    reason: reason.trim() || 'Cancelled by management',
+                                  }),
+                                });
+                                const json = (await res.json().catch(() => ({}))) as { error?: string };
+                                if (!res.ok) {
+                                  setErr(json.error || 'Could not cancel shift.');
+                                  return;
+                                }
+                                setMsg('Shift cancelled.');
+                                loadAll();
+                              }}
+                              className="rounded-lg border border-rose-500/40 text-rose-400 px-2.5 py-1 text-[10px]"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
